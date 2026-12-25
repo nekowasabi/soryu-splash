@@ -1,0 +1,26 @@
+name: check
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install ruff==0.17.7
+      # Why: the Linux worker box needs bwrap and unprivileged user namespaces (Ubuntu restricts them via AppArmor).
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          npm install -g @earendil-works/pi-coding-agent@1.10.0
+      # Why: fail instead of skipping the real-box tests when the box is unusable.
+      - run: python -c "import sys, engines; r = engines.box_error('pi'); print(r or 'box ok'); sys.exit(bool(r))"
+      - run: ruff check && ruff format --check && python -m unittest -v

@@ -1,0 +1,19 @@
+#!/bin/sh
+# pilocal: no args chats with pi on Studio's model; "pilocal code-1" runs a task (also the dispatcher seat).
+# First run installs uv without sudo and links this script onto PATH; the rest is in engines.prepare.
+set -eu
+self=$(realpath "$0")
+if ! command -v uv >/dev/null 2>&1; then
+  PATH="$HOME/.local/bin:$PATH"
+  command -v uv >/dev/null 2>&1 || {
+    echo "pilocal: installing uv" >&2
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >&2
+  }
+fi
+if ! command -v pilocal >/dev/null 2>&1 && [ ! -e "$HOME/.local/bin/pilocal" ] && [ ! -L "$HOME/.local/bin/pilocal" ]; then
+  mkdir -p "$HOME/.local/bin" && ln -s "$self" "$HOME/.local/bin/pilocal"
+  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *)
+    echo "pilocal: linked into ~/.local/bin; add it to PATH to type just pilocal" >&2 ;;
+  esac
+fi
+exec uv run --quiet --no-project --python '>=3.13' python "$(dirname "$self")/../supervisor.py" "$@"
