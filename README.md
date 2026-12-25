@@ -152,10 +152,12 @@ python3 bench/tbench41/report.py ~/.local/state/local-llm-hub/tbench-jobs/tb41-s
 
 ```sh
 scripts/start-splash-soryu.sh --context 262144 -- sh -ec '
-  python3 -B bench/practical.py --socket "$SORYU_SPLASH_SOCKET" --model glimmer_1_5 --effort high --stream --budget 12288
+  python3 -B bench/practical.py --socket "$SORYU_SPLASH_SOCKET" --model glimmer_1_5 --effort high --stream
   python3 -B bench/concurrency_probe.py --socket "$SORYU_SPLASH_SOCKET" --tokens 32768 --sessions 8 --stream
 '
 ```
+
+実務問題の出力枠は既定で 16,384 トークン。`high` と `xhigh` では出力枠が 16,384 以上の場合、思考上限を 12,288 とする。`--budget` で変更できる。`--cache-salt` を省略すると毎問異なる値を使う。
 
 中継と集計のテスト。
 

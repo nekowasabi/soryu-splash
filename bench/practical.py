@@ -37,7 +37,11 @@ def options(argv=None, *, probe=False):
         "--effort", choices=["low", "medium", "high", "xhigh"], default="high"
     )
     parser.add_argument("--stream", action="store_true")
-    parser.add_argument("--budget", type=int)
+    parser.add_argument(
+        "--budget",
+        type=int,
+        help="思考上限。high 以上で出力枠が 16,384 以上なら既定は 12,288",
+    )
     parser.add_argument("--max-tokens", type=int, default=32 if probe else 16384)
     if probe:
         parser.add_argument("--tokens", type=int, required=True)
@@ -51,6 +55,12 @@ def options(argv=None, *, probe=False):
         parser.error("隔離ソケットまたは本番以外のループバックポートを指定してください")
     if getattr(args, "cache_salt", None) == "":
         parser.error("cache_salt が空です")
+    if (
+        args.budget is None
+        and args.effort in ("high", "xhigh")
+        and args.max_tokens >= 16384
+    ):
+        args.budget = 12288
     if args.max_tokens <= 0 or (
         args.budget is not None and not 0 < args.budget <= args.max_tokens
     ):
