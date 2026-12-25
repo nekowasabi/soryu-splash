@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from contracts import check, proposal
 import engines
+from contracts import check, proposal
 from supervisor import digest, eligible, main, run
 
 OK = {"answer.py": "def score(x): return x*x+2*x-3", "README.md": "score(0) = -3"}
@@ -139,7 +139,7 @@ class Print(unittest.TestCase):
             patch.object(engines, "prepare", return_value=None),
             patch.object(engines, "box_error", return_value=None),
             patch.object(engines, "ask", ask),
-            patch.object(sys, "argv", ["pilocal", "--print", *argv]),
+            patch.object(sys, "argv", ["soryu", "--print", *argv]),
             patch.object(sys, "stdin", io.StringIO("要約して")),
             patch.object(sys, "stdout", out),
             patch.object(sys, "stderr", io.StringIO()),
@@ -157,7 +157,9 @@ class Print(unittest.TestCase):
         self.assertEqual(ask.call_args.args[2], "要約して")
 
     def test_failure(self):
-        self.assertEqual(self.main(Mock(side_effect=RuntimeError("worker failed")))[0], 1)
+        self.assertEqual(
+            self.main(Mock(side_effect=RuntimeError("worker failed")))[0], 1
+        )
 
     def test_no_task(self):
         ask = Mock()

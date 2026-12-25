@@ -509,7 +509,7 @@ class TestEngines(unittest.TestCase):
         "requires a worker box with Pi",
     )
     def test_long_prompt(self):
-        # Why: pilocal advertises 1M tokens, so a prompt past 128K tokens and 4 MB must reach upstream.
+        # Why: soryu advertises 1M tokens, so a prompt past 128K tokens and 4 MB must reach upstream.
         prompt = "長" * 1_500_000
         with HTTPServer(("127.0.0.1", 0), Fake) as server:
             server.reason, server.auth, server.requests = "stop", [], []
@@ -526,7 +526,7 @@ class TestEngines(unittest.TestCase):
         "requires a worker box with Pi",
     )
     def test_chat(self):
-        # Why: plain pilocal must give a working chat whose model Ctrl+P switches.
+        # Why: plain soryu must give a working chat whose model Ctrl+P switches.
         import pty
         import select
         import time

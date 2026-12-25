@@ -1,5 +1,5 @@
 #!/bin/sh
-# Terminal-Bench 4.1 を pi-local-coding + 本番 muse-glimmer で直列に測る。同じ名前で再実行すると残りから続ける。
+# Terminal-Bench 4.1 を このリポジトリの中継 + 本番 muse-glimmer で直列に測る。同じ名前で再実行すると残りから続ける。
 # 使い方: run.sh <job-name> [harbor run の追加引数 (例: -i terminal-bench/gsea-proteomics)]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

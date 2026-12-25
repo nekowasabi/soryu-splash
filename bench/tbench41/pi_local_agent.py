@@ -1,6 +1,6 @@
-"""Harbor agent that runs pi-local-coding's boxed pi against the production muse-glimmer endpoint.
+"""Harbor agent that runs this repo's boxed pi against the production muse-glimmer endpoint.
 
-pi stays on the host inside pi-local-coding's sandbox and relay. Its four tools run only inside the
+pi stays on the host inside the sandbox and relay of engines.py. Its four tools run only inside the
 task container, through one extra relay route (/tool).
 """
 
@@ -21,10 +21,9 @@ from pathlib import Path
 from harbor.agents.base import BaseAgent
 
 HERE = Path(__file__).resolve().parent
-PI_LOCAL = Path(
-    os.environ.get("PI_LOCAL_CODING_DIR") or Path.home() / "repos/pi-local-coding"
-)
-sys.path.insert(0, str(PI_LOCAL))
+# Why: the relay under test is the one in this checkout, never the installed pi-local-coding.
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT))
 import engines
 
 # Why: _drive replaces engines._Relay per trial; subclassing that name would chain to the last trial.
@@ -163,19 +162,19 @@ def headless(extension):
 
 def source_version():
     head = subprocess.run(
-        ["git", "-C", str(PI_LOCAL), "rev-parse", "--short", "HEAD"],
+        ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
         check=False,
         capture_output=True,
         text=True,
     ).stdout.strip()
-    digest = hashlib.sha256((PI_LOCAL / "engines.py").read_bytes()).hexdigest()[:12]
+    digest = hashlib.sha256((ROOT / "engines.py").read_bytes()).hexdigest()[:12]
     return f"{head}+engines.{digest}"
 
 
 class PiLocalAgent(BaseAgent):
     @staticmethod
     def name():
-        return "pi-local-coding"
+        return "soryu-splash"
 
     def version(self):
         return source_version()
@@ -227,7 +226,7 @@ class PiLocalAgent(BaseAgent):
                 "pi", PORT, SESSION_SEC, engines.MUSE, False, work
             ) as (proc, server, _):
                 bridge.proc = proc
-                # Why: tools, resumed answers and 5xx retries belong to pi-local-coding's chat relay.
+                # Why: tools, resumed answers and 5xx retries belong to the chat relay.
                 # pi sends nothing before its prompt arrives, so setting this now is in time.
                 server.interactive = True
                 if bridge.stopped:

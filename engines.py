@@ -170,7 +170,7 @@ def prepare(target):
         if not shutil.which("pi"):
             if not shutil.which("brew"):
                 return 'install Homebrew first: /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
-            print("pilocal: installing pi (brew)", file=sys.stderr)
+            print("soryu: installing pi (brew)", file=sys.stderr)
             subprocess.run(["brew", "install", "pi-coding-agent"], check=False)
     elif sys.platform.startswith("linux"):
         if not shutil.which("node"):
@@ -182,12 +182,12 @@ def prepare(target):
             sudo.append("sudo apt-get install -y bubblewrap")
         if not shutil.which("pi"):
             if shutil.which("node") and _npm_writable():
-                print("pilocal: installing pi (npm)", file=sys.stderr)
+                print("soryu: installing pi (npm)", file=sys.stderr)
                 subprocess.run(["npm", "install", "-g", PI_NPM], check=False)
             else:
                 sudo.append(f"sudo npm install -g {PI_NPM}")
     if sudo:
-        return "run this once, then pilocal again:\n  " + " && ".join(sudo)
+        return "run this once, then soryu again:\n  " + " && ".join(sudo)
     if not shutil.which("pi"):
         return "pi was not installed; see the install output above"
     host = (_upstream(target) or ("", "127.0.0.1"))[1]
@@ -200,11 +200,9 @@ def prepare(target):
     if not _fetch_key(host):
         return (
             f"no hub key and `ssh {host}` did not work without prompts. Run once:\n"
-            f"  ssh {host} true\n(accept the host key; set User in ~/.ssh/config if your Studio login differs), then pilocal again"
+            f"  ssh {host} true\n(accept the host key; set User in ~/.ssh/config if your Studio login differs), then soryu again"
         )
-    print(
-        f"pilocal: fetched the hub key from {host} into {_key_path()}", file=sys.stderr
-    )
+    print(f"soryu: fetched the hub key from {host} into {_key_path()}", file=sys.stderr)
     return None
 
 
@@ -815,11 +813,11 @@ def ask(engine: str, port: int, prompt: str, timeout: float, model: str = MODEL)
 def chat(target, model=MODEL):
     """Interactive pi in the same box as ask; returns pi's exit code."""
     if not os.isatty(0):
-        raise SystemExit("pilocal: chat needs a terminal; give a task such as code-1")
+        raise SystemExit("soryu: chat needs a terminal; give a task such as code-1")
     work = Path.cwd().resolve()
     if not _exposable(work):
         print(
-            f"pilocal: {work} is home, above it, or holds secrets; pi gets an empty dir instead",
+            f"soryu: {work} is home, above it, or holds secrets; pi gets an empty dir instead",
             file=sys.stderr,
         )
         work = None

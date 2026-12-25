@@ -53,7 +53,7 @@ class TestPrepare(unittest.TestCase):
         return result, calls, out.getvalue(), path, have
 
     def test_every_first_run(self):
-        # Why: pilocal must start only when nothing is missing, never run sudo itself,
+        # Why: soryu must start only when nothing is missing, never run sudo itself,
         # get the key only over an existing BatchMode ssh route, and never show it.
         tools = ("pi", "node", "bwrap", "brew")
         for platform, n, npm_ok, key, resolvable, ssh_ok, target in itertools.product(
@@ -98,9 +98,9 @@ class TestPrepare(unittest.TestCase):
 
     def test_cli_defaults(self):
         for argv, model in (
-            (["pilocal"], "muse-glimmer"),
-            (["pilocal", "--nemo"], MODELS[1]),
-            (["pilocal", "--model", "muse-glimmer"], "muse-glimmer"),
+            (["soryu"], "muse-glimmer"),
+            (["soryu", "--nemo"], MODELS[1]),
+            (["soryu", "--model", "muse-glimmer"], "muse-glimmer"),
         ):
             with (
                 patch.object(sys, "argv", argv),
@@ -112,7 +112,7 @@ class TestPrepare(unittest.TestCase):
             chat.assert_called_once_with(HUB, model)
         err = io.StringIO()
         with (
-            patch.object(sys, "argv", ["pilocal", "code-1"]),
+            patch.object(sys, "argv", ["soryu", "code-1"]),
             patch("engines.prepare", return_value="run this once: sudo x"),
             contextlib.redirect_stderr(err),
             self.assertRaises(SystemExit) as stop,

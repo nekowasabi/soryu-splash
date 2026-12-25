@@ -58,7 +58,7 @@ def seconds(span):
 def note(meta, last):
     error = meta.get("pi_error") or ""
     if "Error code: 400" in error:
-        return f"pilocal の中継が応答を拒否 (最後の応答は {last.get('finish')}、出力 {last.get('completion_tokens')})"
+        return f"中継が応答を拒否 (最後の応答は {last.get('finish')}、出力 {last.get('completion_tokens')})"
     return " ".join(error.split())[:160]
 
 

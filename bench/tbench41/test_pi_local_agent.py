@@ -1,4 +1,4 @@
-"""Offline: real pi and the real pi-local-coding relay, a fake upstream, a temp dir as the container."""
+"""Offline: real pi and the real relay, a fake upstream, a temp dir as the container."""
 
 import asyncio
 import json
@@ -152,7 +152,7 @@ class AgentTest(unittest.TestCase):
         self.assertIn(str(self.root), system)
         self.assertNotIn("/private/tmp/tmp", system)
         self.assertEqual(first["model"], "muse-glimmer")
-        # pilocal's own default level: this suite must notice if the measured effort changes
+        # soryu's own default level: this suite must notice if the measured effort changes
         self.assertEqual(
             (first["reasoning_effort"], first["max_tokens"]), ("medium", 6000)
         )

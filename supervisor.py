@@ -238,7 +238,7 @@ def main():
     from engines import HUB, MODEL, MODELS, ask, box_error, chat, prepare
 
     p = argparse.ArgumentParser(
-        prog="pilocal",
+        prog="soryu",
         description="No task: chat with pi on Studio's model. A task (code-1): run it.",
     )
     p.add_argument("task", nargs="?")
@@ -262,7 +262,7 @@ def main():
         p.error("--print reads its prompt on stdin and takes no task")
     target = a.url or a.port or HUB
     if todo := prepare(target):
-        p.exit(2, f"pilocal: {todo}\n")
+        p.exit(2, f"soryu: {todo}\n")
     if reason := box_error(a.engine if a.task else "pi"):
         p.error(reason)
     if a.prompt:
@@ -271,7 +271,7 @@ def main():
         try:
             print(ask("pi", target, sys.stdin.read(), 3600, model=a.model))
         except (RuntimeError, TimeoutError) as e:
-            p.exit(1, f"pilocal: {e}\n")
+            p.exit(1, f"soryu: {e}\n")
         return 0
     if not a.task:
         return chat(target, a.model)
