@@ -40,7 +40,12 @@ class ReportTest(unittest.TestCase):
 
     def test_cuts_tell_the_limit_from_the_window(self):
         def call(finish, tokens, **more):
-            row = {"finish": finish, "completion_tokens": tokens, "sec": 2.0}
+            row = {
+                "finish": finish,
+                "prompt_tokens": 100,
+                "completion_tokens": tokens,
+                "sec": 2.0,
+            }
             return row | more
 
         new = {"max_tokens": 32768, "thinking_token_budget": 6000}
@@ -49,6 +54,11 @@ class ReportTest(unittest.TestCase):
             "new__b": [
                 call("length", 32768, **new, reasoning_tokens=6000),
                 call("tool_calls", 6100, **new, reasoning_tokens=6000),
+                # 47216 tokens in leave 18320 of room, and Splash ended the thinking at 4519
+                call("stop", 4653, **new, reasoning_tokens=4519)
+                | {"prompt_tokens": 47216},
+                call("stop", 4653, **new, reasoning_tokens=4518)
+                | {"prompt_tokens": 47216},
                 call("length", 16384, **new, reasoning_tokens=5),
             ],
         }
@@ -68,7 +78,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(
             [new[k] for k in ("cuts", "cuts_at_limit", "cuts_at_window")], [2, 1, 1]
         )
-        self.assertEqual((new["thinking_capped"], new["capped_then_answered"]), (2, 1))
+        self.assertEqual((new["thinking_capped"], new["capped_then_answered"]), (3, 2))
         self.assertEqual((total["ended_on_cut"], total["cut_sec"]), (1, 6))
 
 

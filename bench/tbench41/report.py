@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 TOTAL = 66
+CONTEXT = 65536  # muse-glimmer's window
 GPU = "H100 が必要"
 COMPOSE = "docker compose の別サービスが必要"
 # Apple container (the only container runtime here) has neither.
@@ -101,6 +102,17 @@ def load(job):
     ]
 
 
+def thinking_capped(call):
+    """Splash shrinks the budget with the room the window leaves (its _thinking_budget in backend.py)."""
+    budget, limit = call.get("thinking_token_budget"), call.get("max_tokens")
+    if not budget or call.get("reasoning_tokens") is None:
+        return False
+    room = CONTEXT - call["prompt_tokens"]
+    if room < limit:
+        budget = budget * room // min(limit, budget + room)
+    return call["reasoning_tokens"] >= budget
+
+
 def cuts(job):
     """How answers were cut, per trial; a trial without a result still counts."""
     rows = []
@@ -112,12 +124,7 @@ def cuts(job):
         cut = [c for c in calls if c.get("finish") == "length"]
         # Why: rows from the relay before stage 1 carry no limit; it always asked for 6000.
         full = [c for c in cut if c["completion_tokens"] >= c.get("max_tokens", 6000)]
-        capped = [
-            c
-            for c in calls
-            if c.get("thinking_token_budget")
-            and (c.get("reasoning_tokens") or 0) >= c["thinking_token_budget"]
-        ]
+        capped = [c for c in calls if thinking_capped(c)]
         rows.append(
             {
                 "task": end["task"],
