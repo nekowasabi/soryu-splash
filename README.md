@@ -148,11 +148,13 @@ sh bench/tbench41/run.sh tb41-soryu-stage1 --agent-timeout-multiplier 0.0625 \
 python3 bench/tbench41/report.py ~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-stage1 --cuts
 ```
 
-実務 14 問。問題と採点は `~/repos/local-llm-hub` のものを読み込む。
+実務 14 問。問題と採点は `~/repos/local-llm-hub` から読み込む。起動スクリプトがハブと同じ GPU ロックを取り、一時 Unix ソケットに Splash を起動する。検証コマンドが終了するとサーバーも停止する。接続先は `--socket` または `--port` で明示し、8080 と 5800 は使えない。
 
 ```sh
-uv run --no-project --python '>=3.13' python -B bench/practical.py                # 思考上限なし
-uv run --no-project --python '>=3.13' python -B bench/practical.py --budget 6000
+scripts/start-splash-soryu.sh --context 262144 -- sh -ec '
+  python3 -B bench/practical.py --socket "$SORYU_SPLASH_SOCKET" --model glimmer_1_5 --effort high --stream --budget 12288
+  python3 -B bench/concurrency_probe.py --socket "$SORYU_SPLASH_SOCKET" --tokens 32768 --sessions 8 --stream
+'
 ```
 
 中継と集計のテスト。
