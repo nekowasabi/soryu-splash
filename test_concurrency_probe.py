@@ -94,7 +94,7 @@ class ProbeTest(unittest.TestCase):
             {
                 "prompt_ms": ms,
                 "cached_tokens": cached,
-                "prompt": 32768,
+                "prompt": 32808,
                 "reuse_end": end,
             }
             for ms, cached, end in [
@@ -103,7 +103,7 @@ class ProbeTest(unittest.TestCase):
                 (999, 0, "kv_without_state"),
             ]
         ]
-        summary = probe.summary(rows, 3)
+        summary = probe.summary(rows, 3, 32768)
         self.assertEqual(summary["median_ms"], 200)
         self.assertEqual(summary["kv_without_state"], 1)
         self.assertEqual(summary["evictions"], 3)

@@ -48,12 +48,14 @@ def history(args, index):
     raise ValueError("指定長に調整できませんでした")
 
 
-def summary(rows, evictions):
+def summary(rows, evictions, original_tokens):
+    # Why: Instead of charging new turn tokens to cache loss, compare with the previous replay boundary.
+    boundary = (original_tokens - 1) // 32 * 32
     return {
         "sessions": len(rows),
         "median_ms": median(r["prompt_ms"] for r in rows),
         "kv_without_state": sum(r["reuse_end"] == "kv_without_state" for r in rows),
-        "hot": sum(r["cached_tokens"] >= r["prompt"] - 64 for r in rows),
+        "hot": sum(r["cached_tokens"] >= boundary for r in rows),
         "evictions": evictions,
     }
 
@@ -101,7 +103,10 @@ def main():
             )
         after = practical.call(args, "/status")
         evicted = after["state"]["evictions"] - status["state"]["evictions"]
-        print(json.dumps(dict(round=round_no, **summary(rows, evicted))), flush=True)
+        print(
+            json.dumps(dict(round=round_no, **summary(rows, evicted, args.tokens))),
+            flush=True,
+        )
         status = after
 
 
