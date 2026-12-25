@@ -14,7 +14,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import types
 from pathlib import Path
 
@@ -117,21 +116,8 @@ def relay_class(bridge):
         def _complete(self, payload):
             if bridge.stopped:
                 raise OSError("stopped")
-            row = {"at": time.time(), "effort": payload.get("reasoning_effort")}
-            before = dict(self.server.usage)
-            try:
-                choice = super()._complete(payload)
-                row["finish"] = choice.get("finish_reason")
-                bridge.last = choice
-                return choice
-            except Exception as e:
-                row["error"] = f"{type(e).__name__}: {e}"[:500]
-                raise
-            finally:
-                row["sec"] = round(time.time() - row["at"], 2)
-                for k in ("prompt_tokens", "completion_tokens"):
-                    row[k] = self.server.usage.get(k, 0) - before.get(k, 0)
-                bridge.record(row)
+            bridge.last = super()._complete(payload)
+            return bridge.last
 
     return Relay
 
@@ -229,6 +215,7 @@ class PiLocalAgent(BaseAgent):
                 # Why: tools, resumed answers and 5xx retries belong to the chat relay.
                 # pi sends nothing before its prompt arrives, so setting this now is in time.
                 server.interactive = True
+                server.record = bridge.record
                 if bridge.stopped:
                     bridge.stop()
                 with contextlib.suppress(BrokenPipeError):

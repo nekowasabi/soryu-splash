@@ -23,4 +23,4 @@ jobs:
           npm install -g @earendil-works/pi-coding-agent@1.10.0
       # Why: fail instead of skipping the real-box tests when the box is unusable.
       - run: python -c "import sys, engines; r = engines.box_error('pi'); print(r or 'box ok'); sys.exit(bool(r))"
-      - run: ruff check && ruff format --check && python -m unittest -v
+      - run: ruff check && ruff format --check && python -m unittest -v && python -m unittest discover -s bench/tbench41 -p test_report.py
