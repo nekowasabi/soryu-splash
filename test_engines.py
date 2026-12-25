@@ -24,6 +24,7 @@ from engines import (
     _bwrap,
     _exposable,
     _git_dirs,
+    _record,
     _Relay,
     _skill_dirs,
     ask,
@@ -31,6 +32,9 @@ from engines import (
     chat,
 )
 from supervisor import main, run
+
+# Why: tests must not add rows to the user's own request log.
+os.environ["SORYU_REQUEST_LOG"] = os.devnull
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -72,7 +76,9 @@ class Fake(BaseHTTPRequestHandler):
                         "prompt_tokens": getattr(self.server, "prompt_tokens", 45),
                         "completion_tokens": 3,
                         "ignored": 0,
-                    },
+                    }
+                    | getattr(self.server, "details", {}),
+                    "timings": {"prompt_ms": 12.5, "predicted_ms": 34.5},
                 }
             ).encode()
         )
@@ -90,6 +96,7 @@ class TestEngines(unittest.TestCase):
             relay.key, relay.timeout, relay.model, relay.token = "", 8, MODEL, "t"
             relay.interactive, relay.closing, relay.upstream = True, False, None
             relay.used = relay.success = False
+            relay.record = _record
             for srv in (up, relay):
                 threading.Thread(
                     target=srv.serve_forever, args=(0.01,), daemon=True
@@ -123,9 +130,15 @@ class TestEngines(unittest.TestCase):
                         self.assertEqual(status, 200)
                         sent = up.requests[0][1]
                         self.assertEqual(sent.get("reasoning_effort"), effort)
+                        limits = {"max_tokens": 6000}
+                        if model == "muse-glimmer":
+                            limits = {
+                                "max_tokens": 32768,
+                                "thinking_token_budget": 6000,
+                            }
                         self.assertEqual(
-                            set(sent) - {"reasoning_effort"},
-                            {"model", "messages", "stream", "max_tokens"},
+                            {k: sent[k] for k in set(sent) - {"reasoning_effort"}},
+                            {"model": model, "messages": [], "stream": False} | limits,
                         )
                     else:
                         self.assertEqual((status, up.requests), (403, []))
@@ -143,6 +156,7 @@ class TestEngines(unittest.TestCase):
             relay.key, relay.timeout, relay.model, relay.token = "", 8, MODEL, "t"
             relay.closing, relay.upstream = False, None
             relay.used = relay.success = False
+            relay.record = _record
             for srv in (up, relay):
                 threading.Thread(
                     target=srv.serve_forever, args=(0.01,), daemon=True
@@ -264,6 +278,101 @@ class TestEngines(unittest.TestCase):
                         self.assertEqual(
                             up.requests[-1][1]["messages"][-1]["content"], last
                         )
+            up.shutdown()
+            relay.shutdown()
+
+    def test_relay_measures(self):
+        # Why: the log tells a cut at max_tokens from one at the window's end and keeps no text.
+        with (
+            HTTPServer(("127.0.0.1", 0), Fake) as up,
+            HTTPServer(("127.0.0.1", 0), _Relay) as relay,
+            tempfile.TemporaryDirectory() as d,
+        ):
+            up.auth, up.requests = [], []
+            relay.upstream_url = ("http", "127.0.0.1", up.server_port, "")
+            relay.key, relay.timeout, relay.model, relay.token = "", 8, MODEL, "t"
+            relay.interactive, relay.closing, relay.upstream = True, False, None
+            relay.used = relay.success = False
+            relay.record = _record
+            for srv in (up, relay):
+                threading.Thread(
+                    target=srv.serve_forever, args=(0.01,), daemon=True
+                ).start()
+            up.details = {
+                "prompt_tokens_details": {
+                    "cached_tokens": 40,
+                    "state_source": "ram",
+                    "reuse_end": "diverged",
+                },
+                "completion_tokens_details": {"reasoning_tokens": 2},
+            }
+            log = Path(d, "new", "requests.jsonl")
+            with patch.dict(os.environ, {"SORYU_REQUEST_LOG": str(log)}):
+                for reasons, content, prompt, refused in (
+                    (["stop"], "SECRET", 45, [None]),
+                    (["length", "stop"], "SECRET", 45, [None, None]),
+                    (["length"], "", 32768, ["length"]),
+                    (["length"], "", 32769, ["context"]),
+                    (["stop"], "", 45, ["empty"]),
+                    (["stop"], "SECRET<think>", 45, ["think tag"]),
+                    (["content_filter"], "SECRET", 45, ["finish"]),
+                ):
+                    with self.subTest(reasons=reasons, prompt=prompt, refused=refused):
+                        log.unlink(missing_ok=True)
+                        up.reasons, up.content = list(reasons), content
+                        up.prompt_tokens = prompt
+                        conn = http.client.HTTPConnection(
+                            "127.0.0.1", relay.server_port, timeout=8
+                        )
+                        message = {"role": "user", "content": "SECRET"}
+                        conn.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            json.dumps(
+                                {"model": MODEL, "messages": [message], "stream": True}
+                            ),
+                            {"Authorization": "Bearer t"},
+                        )
+                        conn.getresponse().read()
+                        conn.close()
+                        # Why: rows are written after the answer; one more request waits for that.
+                        conn = http.client.HTTPConnection(
+                            "127.0.0.1", relay.server_port, timeout=8
+                        )
+                        conn.request("POST", "/other")
+                        conn.getresponse().read()
+                        conn.close()
+                        text = log.read_text()
+                        self.assertNotIn("SECRET", text)
+                        rows = [json.loads(line) for line in text.splitlines()]
+                        self.assertEqual([r.get("refused") for r in rows], refused)
+                        self.assertEqual([r["finish"] for r in rows], reasons)
+                        self.assertEqual(
+                            [r["part"] for r in rows], list(range(len(rows)))
+                        )
+            row = rows[0]
+            self.assertEqual(
+                {k: row[k] for k in row if k not in ("at", "sec")},
+                {
+                    "model": MODEL,
+                    "effort": None,
+                    "max_tokens": 32768,
+                    "thinking_token_budget": 6000,
+                    "part": 0,
+                    "finish": "content_filter",
+                    "prompt_tokens": 45,
+                    "completion_tokens": 3,
+                    "reasoning_tokens": 2,
+                    "cached_tokens": 40,
+                    "state_source": "ram",
+                    "reuse_end": "diverged",
+                    "prompt_ms": 12.5,
+                    "predicted_ms": 34.5,
+                    "text": True,
+                    "calls": 0,
+                    "refused": "finish",
+                },
+            )
             up.shutdown()
             relay.shutdown()
 
@@ -465,7 +574,7 @@ class TestEngines(unittest.TestCase):
                     ((path, request),) = server.requests
                     self.assertEqual(path, "/v1/chat/completions")
                     self.assertEqual(request["model"], MODEL)
-                    self.assertEqual(request["max_tokens"], 6000)
+                    self.assertEqual(request["max_tokens"], 32768)
                     self.assertNotIn("tools", request)
                     # Why: pi's default level is medium, which Splash also uses when none is sent.
                     self.assertEqual(

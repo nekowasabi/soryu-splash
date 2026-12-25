@@ -101,6 +101,50 @@ def load(job):
     ]
 
 
+def cuts(job):
+    """How answers were cut, per trial; a trial without a result still counts."""
+    rows = []
+    for log in sorted(Path(job).glob("*/agent/requests.jsonl")):
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        trial = log.parents[1]
+        done = trial / "result.json"
+        end = row(done) if done.exists() else {"task": trial.name.split("__")[0]}
+        cut = [c for c in calls if c.get("finish") == "length"]
+        # Why: rows from the relay before stage 1 carry no limit; it always asked for 6000.
+        full = [c for c in cut if c["completion_tokens"] >= c.get("max_tokens", 6000)]
+        capped = [
+            c
+            for c in calls
+            if c.get("thinking_token_budget")
+            and (c.get("reasoning_tokens") or 0) >= c["thinking_token_budget"]
+        ]
+        rows.append(
+            {
+                "task": end["task"],
+                "result": end.get("result", "no-result"),
+                "requests": len(calls),
+                "cuts": len(cut),
+                "cuts_at_limit": len(full),
+                "cuts_at_window": len(cut) - len(full),
+                "ended_on_cut": int(
+                    end.get("stop") == "error" and calls[-1].get("finish") == "length"
+                ),
+                "window_refusals": sum(
+                    "context window" in c.get("error", "") for c in calls
+                ),
+                "thinking_capped": len(capped),
+                "capped_then_answered": sum(
+                    c["finish"] in ("stop", "tool_calls") for c in capped
+                ),
+                "timeout": int(end.get("exception") == "AgentTimeoutError"),
+                "model_sec": round(sum(c["sec"] for c in calls)),
+                "cut_sec": round(sum(c["sec"] for c in cut)),
+            }
+        )
+    total = {k: sum(r[k] for r in rows) for k in rows[0] if k not in ("task", "result")}
+    return [*rows, {"task": "total", "result": "", **total}]
+
+
 def progress(rows):
     ran = [r for r in rows if r["result"] != "not-run"]
     solved = sum(r["result"] == "solved" for r in ran)
@@ -114,6 +158,12 @@ def progress(rows):
 def main(args):
     if args == ["--exclude-args"]:
         print(" ".join(f"-x terminal-bench/{t}" for t in EXCLUDED))
+        return
+    if args[1:] == ["--cuts"]:
+        rows = cuts(args[0])
+        out = csv.DictWriter(sys.stdout, list(rows[0]), lineterminator="\n")
+        out.writeheader()
+        out.writerows(rows)
         return
     rows = load(args[0])
     if args[1:] == ["--progress"]:

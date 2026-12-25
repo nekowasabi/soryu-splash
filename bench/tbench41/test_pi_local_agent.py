@@ -154,11 +154,18 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(first["model"], "muse-glimmer")
         # soryu's own default level: this suite must notice if the measured effort changes
         self.assertEqual(
-            (first["reasoning_effort"], first["max_tokens"]), ("medium", 6000)
+            (
+                first["reasoning_effort"],
+                first["max_tokens"],
+                first["thinking_token_budget"],
+            ),
+            ("medium", 32768, 6000),
         )
         self.assertEqual(
             (self.context.n_input_tokens, self.context.n_output_tokens), (500, 35)
         )
+        rows = (self.logs / "requests.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(r)["max_tokens"] for r in rows], [32768] * 5)
         self.assertEqual(self.context.metadata["requests"], 5)
         self.assertEqual(self.context.metadata["pi_exit"], 0)
 

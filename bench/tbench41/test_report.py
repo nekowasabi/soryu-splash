@@ -38,6 +38,39 @@ class ReportTest(unittest.TestCase):
             "実行済み 3 / 残り 49 / 環境非対応 14 / 解題 1 (66件中 1.5%)",
         )
 
+    def test_cuts_tell_the_limit_from_the_window(self):
+        def call(finish, tokens, **more):
+            row = {"finish": finish, "completion_tokens": tokens, "sec": 2.0}
+            return row | more
+
+        new = {"max_tokens": 32768, "thinking_token_budget": 6000}
+        trials = {
+            "old__a": [call("length", 6000)],
+            "new__b": [
+                call("length", 32768, **new, reasoning_tokens=6000),
+                call("tool_calls", 6100, **new, reasoning_tokens=6000),
+                call("length", 16384, **new, reasoning_tokens=5),
+            ],
+        }
+        with tempfile.TemporaryDirectory() as job:
+            for name, calls in trials.items():
+                agent = Path(job, name, "agent")
+                agent.mkdir(parents=True)
+                (agent / "requests.jsonl").write_text("\n".join(map(json.dumps, calls)))
+            result = {
+                "task_name": "terminal-bench/b",
+                "verifier_result": {"rewards": {"reward": 0.0}},
+                "agent_result": {"metadata": {"pi_stop": "error"}},
+            }
+            Path(job, "new__b", "result.json").write_text(json.dumps(result))
+            new, old, total = report.cuts(job)
+        self.assertEqual((old["result"], old["cuts_at_limit"]), ("no-result", 1))
+        self.assertEqual(
+            [new[k] for k in ("cuts", "cuts_at_limit", "cuts_at_window")], [2, 1, 1]
+        )
+        self.assertEqual((new["thinking_capped"], new["capped_then_answered"]), (2, 1))
+        self.assertEqual((total["ended_on_cut"], total["cut_sec"]), (1, 6))
+
 
 if __name__ == "__main__":
     unittest.main()

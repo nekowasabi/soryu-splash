@@ -31,7 +31,10 @@ LEVELS = {
 }
 EFFORTS = ("none", "minimal", "low", "medium", "high", "max")
 MUSE_EFFORTS = ("low", "medium", "high", "xhigh")
-MUSE_LIMITS = {"context": 65536, "output": 16384}
+# Why: at 6000 tokens, 9 of 13 long tasks ended on an answer cut before any text (local-llm-hub PR #60).
+MUSE_LIMITS = {"context": 65536, "output": 32768}
+# Why: Splash closes the reasoning here, so the rest of the output is left for the answer or call.
+MUSE_THINKING = 6000
 # Why: one default upstream for every machine; Studio itself also reaches it (PR #5).
 HUB = "https://mac-studio.tail942aaa.ts.net:8443"
 PI_NPM = "@earendil-works/pi-coding-agent@1.10.0"
@@ -312,6 +315,19 @@ class _Refused(Exception):
         self.status = status
 
 
+def _record(row):
+    """One line per upstream answer: counts, times and how it ended, never what was said."""
+    path = Path(
+        os.environ.get("SORYU_REQUEST_LOG")
+        or Path.home() / ".local/state/soryu-splash/requests.jsonl"
+    )
+    # Why: a full disk must not cost the user an answer.
+    with suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+
+
 def _json_object(text):
     with suppress(TypeError, ValueError):
         return isinstance(json.loads(text), dict)
@@ -320,7 +336,47 @@ def _json_object(text):
 
 class _Relay(BaseHTTPRequestHandler):
     def _complete(self, payload):
-        """One upstream completion; returns its first choice and adds up its usage."""
+        """One upstream completion; returns its first choice, adds up its usage and measures it."""
+        row = {
+            "at": time.time(),
+            "model": payload["model"],
+            "effort": payload.get("reasoning_effort"),
+            "max_tokens": payload["max_tokens"],
+            "thinking_token_budget": payload.get("thinking_token_budget"),
+            "part": len(self.rows),  # above 0: asked to continue a cut answer
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
+        self.rows.append(row)
+        try:
+            result = self._post(payload)
+            choice = result["choices"][0]
+            usage = result.get("usage") or {}
+            reuse = usage.get("prompt_tokens_details") or {}
+            timings = result.get("timings") or {}
+            row |= {
+                "finish": choice["finish_reason"],
+                "prompt_tokens": usage.get("prompt_tokens") or 0,
+                "completion_tokens": usage.get("completion_tokens") or 0,
+                "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get(
+                    "reasoning_tokens"
+                ),
+                **{
+                    k: reuse.get(k)
+                    for k in ("cached_tokens", "state_source", "reuse_end")
+                },
+                **{k: timings.get(k) for k in ("prompt_ms", "predicted_ms")},
+                "text": bool(choice["message"].get("content")),
+                "calls": len(choice["message"].get("tool_calls") or []),
+            }
+            return choice
+        except Exception as e:
+            row["error"] = f"{type(e).__name__}: {e}"[:300]
+            raise
+        finally:
+            row["sec"] = round(time.time() - row["at"], 2)
+
+    def _post(self, payload):
         scheme, host, port, prefix = self.server.upstream_url
         connect = (
             http.client.HTTPSConnection
@@ -347,7 +403,7 @@ class _Relay(BaseHTTPRequestHandler):
         for k in ("prompt_tokens", "completion_tokens"):
             if type(usage.get(k)) is int and usage[k] >= 0:
                 self.server.usage[k] = self.server.usage.get(k, 0) + usage[k]
-        return result["choices"][0]
+        return result
 
     def setup(self):
         self.request.settimeout(2)
@@ -357,6 +413,18 @@ class _Relay(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        self.rows = []
+        try:
+            self._answer()
+        finally:
+            for row in self.rows:
+                self.server.record(row)
+
+    def _refuse(self, reason):
+        self.rows[-1]["refused"] = reason
+        self.send_error(400)
+
+    def _answer(self):
         try:
             if (
                 self.path != "/v1/chat/completions"
@@ -381,12 +449,15 @@ class _Relay(BaseHTTPRequestHandler):
             ):
                 return self.send_error(403)
             self.server.used = True
+            limit = MUSE_LIMITS["output"] if model == MUSE else MAX_TOKENS
             payload = {
                 "model": model,
                 "messages": body["messages"],
                 "stream": False,
-                "max_tokens": MAX_TOKENS,
+                "max_tokens": limit,
             }
+            if model == MUSE:
+                payload["thinking_token_budget"] = MUSE_THINKING
             if effort:
                 payload["reasoning_effort"] = effort
             # Why: chat pi works through read/bash/edit calls. Without tools upstream, models write the
@@ -404,7 +475,7 @@ class _Relay(BaseHTTPRequestHandler):
                 part = choice["message"].get("content") or ""
                 calls = choice["message"].get("tool_calls") or []
                 if not isinstance(part, str):
-                    return self.send_error(400)
+                    return self._refuse("content")
                 content += part
                 # Why: cut text is resumed. A cut call is unusable (Splash drops it), and an empty
                 # reply asked again did not help NemoChonk (0/1, 1046 s), so both fail as before.
@@ -427,28 +498,29 @@ class _Relay(BaseHTTPRequestHandler):
                 }
                 for i, c in enumerate(calls)
             ]
-            if (
-                any(
-                    c["function"]["name"] not in names
-                    or not _json_object(c["function"]["arguments"])
-                    for c in calls
-                )
-                or choice["finish_reason"] not in ("stop", "tool_calls")
-                or not (calls or content.strip())
-                or "<think>" in content.lower()
-                or "</think>" in content.lower()
-            ):
+            if choice["finish_reason"] == "length":
                 prompt = self.server.prompt
-                if (
-                    choice["finish_reason"] == "length"
-                    and type(prompt) is int
-                    and prompt > CONTEXT[model] - MAX_TOKENS
-                ):
+                # Why: Splash cuts the output to what the window has left, so past this point the
+                # window ended the answer, not max_tokens.
+                if type(prompt) is int and prompt > CONTEXT[model] - limit:
                     # Why: upstream filled the window and wrote nothing; pi compacts only on
                     # overflow text (j20261219-edf748: 1,048,567 prompt tokens, empty reply).
+                    self.rows[-1]["refused"] = "context"
                     message = f"prompt exceeds the context window: {prompt} tokens"
                     raise _Refused(400, json.dumps({"error": {"message": message}}))
-                return self.send_error(400)
+                return self._refuse("length")
+            if any(
+                c["function"]["name"] not in names
+                or not _json_object(c["function"]["arguments"])
+                for c in calls
+            ):
+                return self._refuse("call")
+            if choice["finish_reason"] not in ("stop", "tool_calls"):
+                return self._refuse("finish")
+            if not (calls or content.strip()):
+                return self._refuse("empty")
+            if "<think>" in content.lower() or "</think>" in content.lower():
+                return self._refuse("think tag")
             # Why: Only forward final text and calls so CLI session stores never receive reasoning.
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -755,6 +827,7 @@ def _session(engine, target, timeout, model, interactive=False, work=None):
         server.success = server.used = server.closing = False
         server.interactive = interactive
         server.upstream = None
+        server.record = _record
         server.usage = {}
         server.token = os.urandom(24).hex()
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
