@@ -27,7 +27,9 @@ pi（サンドボックス内） ⇔ 中継 engines.py ⇔ llama-swap ⇔ Splash
 
 既定は 2 か所で決めている。pi は何もしなければ medium を送るので、pi の設定（`modelThinkingLevels`）で muse-glimmer だけ xhigh にする。強度を送らない OpenCode には、中継が xhigh を補う。補わないと、本番の Splash の既定である low で動く。対話中に Shift+Tab で選んだ強度は、これまでどおりそのまま送る。Ctrl+P でほかのモデルに切り替えると、そのモデルの従来の既定（Qwen は medium、NemoChonk は high）になる。
 
-思考上限を 24,576 に上げたのは、6,000 のままでは xhigh の思考を切るためである。実務 14 問では、上限なしの xhigh の推論が最長 17,006 トークンになり、7 問が 6,000 を超えた。上限を外さなかったのは、推論だけで出力上限を使い切り、本文の無い応答で終わるのを防ぐためである。出力上限の 4 分の 1（8,192）が回答に残る。
+思考上限を 24,576 に上げたのは、6,000 のままでは xhigh の思考を切るためである。実務 14 問では、上限なしの xhigh の推論が最長 17,006 トークンになり、7 問が 6,000 を超えた。上限を外さなかったのは、推論だけで出力上限を使い切り、本文の無い応答で終わるのを防ぐためである。文脈の残りが 32,768 トークン以上あれば、推論が上限に達しても 8,192 トークンが回答に残る。
+
+会話が長くなって残りがそれを切ると、Splash は思考上限を縮め、回答に残る分は文脈の残りの 4 分の 1 以下になる。残り 16,000 なら 4,000 で、第一段の約 11,600 より少ない。第一段の 13 課題で完了した 1,672 応答のうち、回答がこの分より長かったものは 120 件ある（思考上限 6,000 で同じ計算をすると 50 件）。長い会話で xhigh の推論が上限に達すると、ツール呼び出しが途中で切れるおそれがある。実際にどれだけ起きるかは測っていない。
 
 思考上限に達すると、Splash が推論を閉じて回答へ進ませる。出力上限は推論と回答の合計に掛かる。Splash は出力を「65,536 − 入力」までに切り詰めるので、入力が 32,768 トークンを超えると 32,768 までは出せない。このとき長さ切れになった応答は文脈あふれとして pi に返し、pi に会話を圧縮させる。
 
@@ -141,10 +143,10 @@ vllm-deepseek-streaming の従来の原因は推測だったが、同じ課題�
 
 ## 測り直す
 
-13 課題。止まったら 1 行目のコマンドをジョブ名だけで実行すると、残りから続く。
+13 課題。止まったら 1 行目のコマンドをジョブ名だけで実行すると、残りから続く。設定を変えて測るときは、ジョブ名も変える。
 
 ```sh
-sh bench/tbench41/run.sh tb41-soryu-stage1 --agent-timeout-multiplier 0.0625 \
+sh bench/tbench41/run.sh tb41-soryu-xhigh --agent-timeout-multiplier 0.0625 \
   -i terminal-bench/biped-contact-dynamics \
   -i terminal-bench/foodstuff-beta-activity \
   -i terminal-bench/formal-crypto \
@@ -158,7 +160,7 @@ sh bench/tbench41/run.sh tb41-soryu-stage1 --agent-timeout-multiplier 0.0625 \
   -i terminal-bench/telecom-entity-resolution \
   -i terminal-bench/vf2-speedup-networkx \
   -i terminal-bench/vllm-deepseek-streaming
-python3 bench/tbench41/report.py ~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-stage1 --cuts
+python3 bench/tbench41/report.py ~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-xhigh --cuts
 ```
 
 実務 14 問。問題と採点は `~/repos/local-llm-hub` のものを読み込む。
