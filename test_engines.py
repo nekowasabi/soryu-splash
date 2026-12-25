@@ -129,13 +129,14 @@ class TestEngines(unittest.TestCase):
                     if effort in allowed:
                         self.assertEqual(status, 200)
                         sent = up.requests[0][1]
-                        self.assertEqual(sent.get("reasoning_effort"), effort)
                         limits = {"max_tokens": 6000}
                         if model == "muse-glimmer":
+                            effort = effort or "xhigh"
                             limits = {
                                 "max_tokens": 32768,
-                                "thinking_token_budget": 6000,
+                                "thinking_token_budget": 24576,
                             }
+                        self.assertEqual(sent.get("reasoning_effort"), effort)
                         self.assertEqual(
                             {k: sent[k] for k in set(sent) - {"reasoning_effort"}},
                             {"model": model, "messages": [], "stream": False} | limits,
@@ -355,9 +356,9 @@ class TestEngines(unittest.TestCase):
                 {k: row[k] for k in row if k not in ("at", "sec")},
                 {
                     "model": MODEL,
-                    "effort": None,
+                    "effort": "xhigh",
                     "max_tokens": 32768,
-                    "thinking_token_budget": 6000,
+                    "thinking_token_budget": 24576,
                     "part": 0,
                     "finish": "content_filter",
                     "prompt_tokens": 45,
@@ -576,11 +577,8 @@ class TestEngines(unittest.TestCase):
                     self.assertEqual(request["model"], MODEL)
                     self.assertEqual(request["max_tokens"], 32768)
                     self.assertNotIn("tools", request)
-                    # Why: pi's default level is medium, which Splash also uses when none is sent.
-                    self.assertEqual(
-                        request.get("reasoning_effort"),
-                        "medium" if engine == "pi" else None,
-                    )
+                    # Why: pi must pick xhigh itself; OpenCode sends none and the relay fills it in.
+                    self.assertEqual(request.get("reasoning_effort"), "xhigh")
                     self.assertIn("greeting", str(request["messages"]))
             with patch.dict(os.environ, {"LLM_HUB_KEY": "k1"}):
                 server.requests = []
@@ -672,7 +670,9 @@ class TestEngines(unittest.TestCase):
             server.shutdown()
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
         self.assertEqual(
-            [r["model"] for _, r in server.requests], [MODEL, MODELS[0], MODELS[1]]
+            [(r["model"], r.get("reasoning_effort")) for _, r in server.requests],
+            # Why: muse's xhigh must not follow the user to the other models.
+            [(MODEL, "xhigh"), (MODELS[0], "medium"), (MODELS[1], "high")],
         )
         self.assertEqual(server.auth, ["Bearer k"] * 3)
         self.assertIn(b"answer", seen)
