@@ -1,0 +1,306 @@
+use crate::{
+    stream_guard::{Reply, StreamGuard, Trip},
+    types::TurnEnvelope,
+};
+use anyhow::{Context, Result, bail, ensure};
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode, body::Incoming, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{net::Shutdown, os::unix::net::UnixStream as Socket, path::PathBuf, time::Duration};
+use tokio::{
+    net::UnixStream,
+    time::{Instant, sleep, timeout, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
+
+const CHAT: &str = "/v1/chat/completions";
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+const LIMIT: Duration = Duration::from_secs(1200);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Event {
+    #[serde(flatten)]
+    pub turn: TurnEnvelope,
+    pub kind: &'static str,
+    pub data: Value,
+}
+pub type Observer<'a> = dyn FnMut(Event) + Send + 'a;
+fn emit(turn: &mut TurnEnvelope, observer: &mut Observer<'_>, kind: &'static str, data: Value) {
+    turn.event_seq += 1;
+    observer(Event {
+        turn: turn.clone(),
+        kind,
+        data,
+    });
+}
+
+pub trait InferenceBackend: Send + Sync {
+    fn count(&self, body: &Value) -> impl Future<Output = Result<u32>> + Send;
+    fn infer(
+        &self,
+        body: Value,
+        turn: &mut TurnEnvelope,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> impl Future<Output = Result<Reply>> + Send;
+}
+
+#[derive(Clone)]
+pub struct Splash {
+    path: PathBuf,
+}
+
+struct Exchange {
+    socket: Socket,
+    body: Incoming,
+}
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        // Why: Instead of waiting for the HTTP driver to drop, shut down the socket synchronously on cancellation.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+impl Splash {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    async fn send(&self, path: &str, body: Option<&Value>) -> Result<Exchange> {
+        let payload = body
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        let payload = Bytes::from(payload);
+        for retry in 0..=5 {
+            let socket = UnixStream::connect(&self.path).await?.into_std()?;
+            let io = UnixStream::from_std(socket.try_clone()?)?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let request = Request::builder()
+                .method(if body.is_some() { "POST" } else { "GET" })
+                .uri(path)
+                .header("Host", "localhost")
+                .header("Content-Type", "application/json")
+                .header("Connection", "close")
+                .body(Full::new(payload.clone()))?;
+            let response = sender.send_request(request).await?;
+            let code = response.status();
+            if code == StatusCode::SERVICE_UNAVAILABLE && retry < 5 {
+                drop(response);
+                sleep(Duration::from_millis(20 * (retry + 1))).await;
+                continue;
+            }
+            let mut exchange = Exchange {
+                socket,
+                body: response.into_body(),
+            };
+            if !code.is_success() {
+                let mut msg = String::new();
+                if let Some(Ok(f)) = exchange.body.frame().await
+                    && let Some(bytes) = f.data_ref()
+                {
+                    msg = String::from_utf8_lossy(&bytes[..bytes.len().min(500)]).into_owned();
+                }
+                bail!("Splash HTTP {code}: {msg}")
+            }
+            return Ok(exchange);
+        }
+        unreachable!()
+    }
+
+    pub async fn json(&self, path: &str, body: Option<&Value>) -> Result<Value> {
+        timeout(Duration::from_secs(120), async {
+            let mut response = self.send(path, body).await?;
+            let mut buf = BytesMut::new();
+            while let Some(frame) = response.body.frame().await {
+                if let Some(data) = frame?.data_ref() {
+                    ensure!(buf.len() + data.len() <= MAX_FRAME, "oversize response");
+                    buf.extend_from_slice(data)
+                }
+            }
+            Ok(serde_json::from_slice(&buf)?)
+        })
+        .await?
+    }
+
+    async fn settle(&self) -> Option<f64> {
+        let start = Instant::now();
+        timeout(Duration::from_millis(500), async {
+            loop {
+                let status = self.json("/status", None).await.ok()?;
+                if status["state"]["active_lanes"] == 0
+                    && status["active_requests"].as_array()?.is_empty()
+                {
+                    return Some(start.elapsed().as_secs_f64() * 1000.);
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn attempt(
+        &self,
+        body: &Value,
+        turn: &mut TurnEnvelope,
+        observer: &mut Observer<'_>,
+    ) -> Result<std::result::Result<Reply, Trip>> {
+        let mut stream = self.send(CHAT, Some(body)).await?;
+        if turn.attempt_id > 0 {
+            emit(turn, observer, "retry_accepted", Value::Null);
+        }
+        let mut buf = BytesMut::new();
+        let mut guard = StreamGuard::default();
+        let trip = 'frames: loop {
+            let next = stream.body.frame();
+            let frame = if let Some(deadline) = guard.deadline() {
+                match timeout_at(deadline, next).await {
+                    Ok(f) => f,
+                    Err(_) => break Trip::Silence,
+                }
+            } else {
+                next.await
+            };
+            let frame = frame.context("missing [DONE]")??;
+            let Some(data) = frame.data_ref() else {
+                continue;
+            };
+            buf.extend_from_slice(data);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                ensure!(i <= MAX_FRAME, "oversize SSE frame");
+                let line = buf.split_to(i + 1);
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                if data.trim_ascii() == b"[DONE]" {
+                    let reply = guard.complete(&body["tools"])?;
+                    ensure!(
+                        reply.usage["completion_tokens"].as_u64() <= body["max_tokens"].as_u64(),
+                        "over output limit"
+                    );
+                    return Ok(Ok(reply));
+                }
+                let event: Value = serde_json::from_slice(data)?;
+                if let Some(t) = guard.push(&event, Instant::now())? {
+                    break 'frames t;
+                }
+                let delta = &event["choices"][0]["delta"];
+                if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                    emit(turn, observer, "text", Value::String(text.into()));
+                }
+            }
+            ensure!(buf.len() <= MAX_FRAME, "unterminated SSE frame");
+        };
+        let detected = Instant::now();
+        drop(stream);
+        let disconnect_ms = detected.elapsed().as_secs_f64() * 1000.;
+        let settle_ms = self.settle().await;
+        emit(
+            turn,
+            observer,
+            "guard",
+            json!({"trip":trip,"usage_incomplete":true,"disconnect_ms":disconnect_ms,"settle_ms":settle_ms}),
+        );
+        Ok(Err(trip))
+    }
+}
+
+fn prepare(body: &mut Value, turn: &TurnEnvelope) -> Result<()> {
+    ensure!(!turn.cache_salt.is_empty(), "empty trust scope");
+    ensure!(
+        body["messages"].as_array().is_some_and(|a| !a.is_empty()),
+        "messages required"
+    );
+    body["cache_salt"] = turn.cache_salt.clone().into();
+    body["stream"] = true.into();
+    body["stream_options"] = json!({"include_usage":true});
+    let obj = body.as_object_mut().context("expected request")?;
+    obj.entry("model").or_insert(json!("glimmer_1_5"));
+    obj.entry("reasoning_effort").or_insert(json!("high"));
+    obj.entry("temperature").or_insert(json!(0));
+    let max = obj
+        .entry("max_tokens")
+        .or_insert(json!(16384))
+        .as_u64()
+        .context("invalid output limit")?;
+    ensure!((1..=16384).contains(&max), "invalid output limit");
+    if max == 16384 && matches!(obj["reasoning_effort"].as_str(), Some("high" | "xhigh")) {
+        obj.entry("thinking_token_budget").or_insert(json!(12288));
+    }
+    Ok(())
+}
+
+pub fn intervene(body: &mut Value) -> Result<()> {
+    body["messages"].as_array_mut().context("messages required")?.push(json!({"role":"user","content":"Repeated or stalled output was interrupted. Change strategy and continue briefly without repeating earlier text."}));
+    body["repetition_penalty"] = json!(1.08);
+    Ok(())
+}
+
+impl InferenceBackend for Splash {
+    async fn count(&self, body: &Value) -> Result<u32> {
+        let v = self
+            .json("/v1/chat/completions/count_tokens", Some(body))
+            .await?;
+        Ok(u32::try_from(
+            v["input_tokens"].as_u64().context("invalid token count")?,
+        )?)
+    }
+    async fn infer(
+        &self,
+        mut body: Value,
+        turn: &mut TurnEnvelope,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Reply> {
+        prepare(&mut body, turn)?;
+        let deadline = Instant::now() + LIMIT;
+        for i in 0..=1 {
+            let result = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
+                r=timeout_at(deadline,self.attempt(&body,turn,observer))=>r.context("turn timed out").and_then(|v|v)
+            };
+            match result {
+                Ok(Ok(reply)) => {
+                    emit(
+                        turn,
+                        observer,
+                        "usage",
+                        json!({"usage":reply.usage,"timings":reply.timings,"finish_reason":reply.finish_reason}),
+                    );
+                    return Ok(reply);
+                }
+                Ok(Err(_)) if i == 0 => {
+                    turn.attempt_id += 1;
+                    intervene(&mut body)?;
+                    let tokens = tokio::select! {
+                        _=cancel.cancelled()=>bail!("cancelled"),
+                        result=timeout_at(deadline,self.count(&body))=>result.context("turn timed out")??
+                    };
+                    ensure!(
+                        u64::from(tokens) + body["max_tokens"].as_u64().unwrap() <= 262144,
+                        "retry would overflow context"
+                    );
+                }
+                Ok(Err(t)) => bail!("stream guard repeated: {t:?}"),
+                Err(e) => {
+                    emit(
+                        turn,
+                        observer,
+                        "incomplete",
+                        json!({"usage_incomplete":true}),
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!()
+    }
+}
