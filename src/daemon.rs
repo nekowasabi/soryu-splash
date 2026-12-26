@@ -24,7 +24,7 @@ use std::{
     convert::Infallible,
     env, fs,
     io::Write,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -42,23 +42,30 @@ pub struct Endpoint {
     pub token: String,
 }
 impl Endpoint {
-    pub fn load(server: bool) -> Result<Self> {
+    pub(crate) fn paths(create: bool) -> Result<(PathBuf, PathBuf)> {
         let home = env::var_os("SORYU_HOME").map(PathBuf::from).unwrap_or(
             env::home_dir()
                 .context("no home")?
                 .join(".local/state/soryu"),
         );
-        if server && !home.try_exists()? {
-            fs::create_dir_all(&home)?;
-            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        if create {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&home)?;
         }
-        let home = home
-            .canonicalize()
-            .context("soryu serve を起動してください")?;
+        let home = home.canonicalize()?;
         ensure!(
             home.is_dir() && home.metadata()?.permissions().mode() & 0o077 == 0,
             "SORYU_HOME must be private (0700)"
         );
+        let socket = env::var_os("SORYU_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("api.sock"));
+        Ok((home, socket))
+    }
+    pub fn load(server: bool) -> Result<Self> {
+        let (home, socket) = Self::paths(server)?;
         let file = home.join("token");
         let token = if let Ok(value) = env::var("SORYU_TOKEN") {
             value
@@ -78,9 +85,6 @@ impl Endpoint {
             token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
             "bad SORYU_TOKEN"
         );
-        let socket = env::var_os("SORYU_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("api.sock"));
         Ok(Self {
             home,
             socket,
@@ -466,12 +470,17 @@ async fn messages(
     stream(rx)
 }
 
-pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()> {
+pub(crate) fn allowed_root(home: &Path, root: &Path) -> Result<PathBuf> {
     let root = allowed(root)?;
     ensure!(
-        !endpoint.home.starts_with(&root) && !root.starts_with(&endpoint.home),
+        !home.starts_with(&root) && !root.starts_with(home),
         "private state and workspace must be separate"
     );
+    Ok(root)
+}
+
+pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()> {
+    let root = allowed_root(&endpoint.home, root)?;
     let secret = blake3::hash(endpoint.token.as_bytes());
     let scope = blake3::keyed_hash(secret.as_bytes(), root.as_os_str().as_encoded_bytes());
     let data = endpoint.home.join(scope.to_hex().as_str());
@@ -508,7 +517,16 @@ pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()>
         sessions: Mutex::new(HashMap::new()),
         contracts: AsyncMutex::new(()),
     });
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
     let app = Router::new()
+        .route(
+            "/v1/shutdown",
+            post(move || async move {
+                stop.cancel();
+                Json(json!({"stopping":true}))
+            }),
+        )
         .route("/v1/sessions", post(create).get(list))
         .route("/v1/sessions/{id}", get(info))
         .route("/v1/sessions/{id}/fork", post(fork))
@@ -524,8 +542,11 @@ pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()>
     let inode = endpoint.socket.symlink_metadata()?.ino();
     eprintln!("soryu ready: {}", endpoint.socket.display());
     let result = axum::serve(socket, app)
-        .with_graceful_shutdown(async {
-            crate::cli::signal_exit().await;
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _=crate::cli::signal_exit()=>{},
+                _=shutdown.cancelled()=>{},
+            }
         })
         .await;
     if endpoint

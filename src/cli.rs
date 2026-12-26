@@ -10,9 +10,14 @@ use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
-    env,
+    env, fs,
     io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
+    os::unix::{
+        fs::{FileTypeExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::{
@@ -24,6 +29,132 @@ use uuid::Uuid;
 pub async fn signal_exit() -> u8 {
     let mut term = signal(SignalKind::terminate()).expect("signal handler");
     tokio::select! {_ =tokio::signal::ctrl_c()=>130,_=term.recv()=>143}
+}
+
+async fn listening(socket: &Path) -> Result<bool> {
+    match UnixStream::connect(socket).await {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn startup_lock(home: &Path) -> Result<fs::File> {
+    let file = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(home.join("startup.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+async fn stop_server() -> Result<()> {
+    let (home, socket) = Endpoint::paths(true)?;
+    let _lock = startup_lock(&home)?;
+    if !listening(&socket).await? {
+        return Ok(());
+    }
+    Endpoint::load(false)?
+        .api("/v1/shutdown", Some(json!({})))
+        .await?;
+    let log = fs::File::open(home.join("server.log")).ok();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while socket.try_exists()?
+            || log
+                .as_ref()
+                .is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await
+    .context("停止を要求しましたが、終了処理が続いています")??;
+    Ok(())
+}
+
+async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8>> {
+    use tokio::time::{sleep, timeout};
+    let (home, socket) = Endpoint::paths(true)?;
+    if listening(&socket).await? {
+        return Ok(None);
+    }
+    // Why: Instead of racing two GPU launches, serialize cold starts until the API accepts connections.
+    let _lock = startup_lock(&home)?;
+    if listening(&socket).await? {
+        return Ok(None);
+    }
+    if let Ok(meta) = socket.symlink_metadata() {
+        ensure!(
+            meta.file_type().is_socket() && socket.parent() == Some(home.as_path()),
+            "使用できないソケットです {}",
+            socket.display()
+        );
+    }
+    let root = daemon::allowed_root(&home, root)?;
+    if let Some(path) = splash {
+        ensure!(
+            listening(path).await?,
+            "指定された Splash に接続できません {}",
+            path.display()
+        );
+    }
+    let path = home.join("server.log");
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    // Why: Instead of treating socket removal as GPU release, track the launcher until its last log descriptor closes.
+    log.lock()?;
+    eprintln!("soryu サーバーを起動しています。ログ {}", path.display());
+    let mut child = tokio::process::Command::new(env::current_exe()?)
+        .args(["serve", "--root"])
+        .arg(root)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()?;
+    let ready = async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                bail!(
+                    "サーバーが起動できませんでした（{status}）。ログ {}",
+                    path.display()
+                );
+            }
+            if listening(&socket).await? {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let outcome = tokio::select! {
+        result = timeout(Duration::from_secs(270), ready) => match result {
+            Ok(Ok(())) => return Ok(None),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow::anyhow!("サーバーの起動が時間切れです。ログ {}", path.display()))
+        },
+        code = signal_exit() => Ok(Some(code))
+    };
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGTERM);
+        }
+        let _ = timeout(Duration::from_secs(25), child.wait()).await;
+    }
+    outcome
 }
 
 impl Endpoint {
@@ -122,7 +253,7 @@ impl Endpoint {
     }
 }
 
-pub const HELP: &str = "soryu serve [--root DIR] [--splash-socket PATH]\nsoryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]\nsoryu --print < 指示.txt\nsoryu code-N  (1〜15)\n接続には SORYU_HOME または SORYU_SOCKET と SORYU_TOKEN を使用します。";
+pub const HELP: &str = "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]\nsoryu --print < 指示.txt\nsoryu code-N  (1〜15)\nsoryu serve [--root DIR] [--splash-socket PATH]\nsoryu stop\nサーバーが未起動の場合は現在のディレクトリを作業範囲にして自動起動します。";
 
 fn input() -> Result<String> {
     let mut prompt = String::new();
@@ -137,6 +268,10 @@ fn input() -> Result<String> {
 }
 
 pub async fn run(args: Vec<String>) -> Result<u8> {
+    if args == ["stop"] {
+        stop_server().await?;
+        return Ok(0);
+    }
     let server = args.first().is_some_and(|a| a == "serve");
     let mut args = args.into_iter().skip(usize::from(server));
     let mut root = env::current_dir()?;
@@ -187,9 +322,20 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         resume.is_none() || session.is_none(),
         "--resume と --session-id は同時指定できません"
     );
-    let endpoint = Endpoint::load(server)?;
     if server {
-        let socket = splash.context("SORYU_SPLASH_SOCKET または --splash-socket が必要です")?;
+        let endpoint = Endpoint::load(true)?;
+        let Some(socket) = splash else {
+            let root = daemon::allowed_root(&endpoint.home, &root)?;
+            let script =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/start-splash-soryu.sh");
+            return Err(Command::new(script)
+                .args(["--wait-gpu-sec", "0", "--"])
+                .arg(env::current_exe()?)
+                .args(["serve", "--root"])
+                .arg(root)
+                .exec()
+                .into());
+        };
         daemon::serve(endpoint, &root, &socket).await?;
         return Ok(0);
     }
@@ -198,8 +344,16 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             prompt.is_none() && resume.is_none() && session.is_none(),
             "--print は標準入力用です"
         );
-        let body =
-            json!({"messages":[{"role":"user","content":input()?}],"reasoning_effort":effort});
+    }
+    if prompt.is_none() && (print || !io::stdin().is_terminal()) {
+        prompt = Some(input()?)
+    }
+    if let Some(exit) = start_if_needed(&root, splash.as_deref()).await? {
+        return Ok(exit);
+    }
+    let endpoint = Endpoint::load(false)?;
+    if print {
+        let body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort});
         let v = endpoint.api("/v1/chat/completions", Some(body)).await?;
         let c = &v["choices"][0];
         ensure!(c["finish_reason"] == "stop", "incomplete response");
@@ -212,9 +366,6 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             )
         }
         return Ok(0);
-    }
-    if prompt.is_none() && !io::stdin().is_terminal() {
-        prompt = Some(input()?)
     }
     let info = if let Some(id) = resume {
         endpoint.api(&format!("/v1/sessions/{id}"), None).await?

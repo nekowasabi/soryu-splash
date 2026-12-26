@@ -89,6 +89,7 @@ def run(args, fd):
         SPLASH_MUSE_DRAFT_MAP=str(models / "muse-glimmer-1.5-mixed/draft.ids"),
     )
     env.pop("LLM_HUB_KEY", None)
+    env.pop("SORYU_TOKEN", None)
     server = subprocess.Popen(
         command(args.context, args.max_memory, args.socket, models),
         env=env,

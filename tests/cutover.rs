@@ -139,6 +139,41 @@ fn internal_failures_never_succeed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn concurrent_clients_start_and_reuse_one_daemon() -> Result<()> {
+    let f = Fixture::new()?;
+    f.upstream()?;
+    for args in [&["--help"][..], &["--version"], &["stop"]] {
+        assert!(f.client(args).await?.status.success());
+        assert!(!f.socket.exists());
+    }
+    let id = Uuid::new_v4().to_string();
+    let first = ["--session-id", &id, "-p", "hello"];
+    let (one, two) = tokio::join!(f.client(&first), f.client(&["-p", "other"]));
+    let one = one?;
+    let two = two?;
+    let mut denied = tokio::process::Command::from(f.command());
+    let rejected = denied
+        .env("SORYU_TOKEN", "x".repeat(40))
+        .arg("stop")
+        .output()
+        .await?;
+    let resumed = f.client(&["--resume", &id, "-p", "more"]).await?;
+    let stopped = f.client(&["stop"]).await?;
+    for output in [one, two, stopped] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(String::from_utf8(resumed.stdout)?.trim(), "history 4");
+    assert!(!f.socket.exists());
+    assert!(f.splash.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn code_one_resume_and_failure_exits() -> Result<()> {
     let mut f = Fixture::new()?;
     f.upstream()?;
