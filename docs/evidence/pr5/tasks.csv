@@ -1,0 +1,12 @@
+task,status,exit,reward,requests,tools,max_same_bash,max_unchanged,rejected,blocked,guards,tool_timeouts,cuts,cut_sec,max_input,cache_pct,prompt_sec,total_sec,prompt_pct
+biped-contact-dynamics,complete,0,0.0,74,80,1,1,0,0,0,0,0,0,181583,98.151,84.26,1131.768,7.445
+foodstuff-beta-activity,complete,0,0.0,18,18,1,1,0,0,0,0,0,0,43651,97.446,8.463,277.49,3.05
+freecad-platform-drawing,complete,0,0.0,158,139,3,3,0,1,0,0,0,0,189839,99.13,110.069,726.289,15.155
+gsea-proteomics,partial,2,0.0,256,258,10,2,0,0,1,0,0,0,189060,98.86,228.612,584.1,39.139
+ks-solver-cpp,complete,0,0.0,42,42,2,1,0,0,1,0,0,0,69946,99.745,19.652,402.993,4.877
+react-lead-form,complete,0,1.0,89,100,2,1,0,0,0,0,0,0,87694,99.563,39.961,365.402,10.936
+roy-polymorph-cn,complete,0,0.0,32,30,2,2,0,1,0,0,0,0,52943,98.003,21.159,195.194,10.84
+sound-change-cascade,complete,0,0.0,105,108,1,1,0,0,4,0,0,0,109775,99.164,90.142,1152.276,7.823
+telecom-entity-resolution,complete,0,1.0,120,120,2,1,0,0,0,1,0,0,187713,99.568,92.087,823.864,11.178
+vf2-speedup-networkx,complete,0,0.0,105,105,2,1,0,0,0,1,0,0,99745,99.801,29.687,525.114,5.653
+vllm-deepseek-streaming,complete,0,1.0,102,103,1,1,0,0,0,0,0,0,119906,99.203,68.683,460.356,14.919
