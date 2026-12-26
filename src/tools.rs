@@ -1,0 +1,229 @@
+use crate::skills::Catalog;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Seek, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
+
+pub const CAP: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+impl ToolOutput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            code: 0,
+            stdout: text.into(),
+            stderr: String::new(),
+        }
+    }
+    pub fn failure(e: impl std::fmt::Display) -> Self {
+        Self {
+            code: 1,
+            stdout: String::new(),
+            stderr: e.to_string(),
+        }
+    }
+    pub fn content(self) -> String {
+        if self.code == 0 && self.stderr.is_empty() {
+            self.stdout
+        } else {
+            format!("exit {}\n{}\n{}", self.code, self.stdout, self.stderr)
+        }
+    }
+}
+
+pub trait ToolExecutor: Send + Sync {
+    fn execute(&self, name: &str, args: &Value) -> impl Future<Output = Result<ToolOutput>> + Send;
+}
+
+pub fn definition(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"type":"function","function":{"name":name,"description":description,
+        "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
+}
+pub fn definitions() -> Vec<Value> {
+    let text = json!({"type":"string"});
+    let n = json!({"type":"integer","minimum":1});
+    vec![
+        definition(
+            "read",
+            "Read a file. Optional one-based starting line and line count.",
+            json!({"path":text,"offset":n,"limit":n}),
+            &["path"],
+        ),
+        definition(
+            "write",
+            "Create or overwrite a file, including parent directories.",
+            json!({"path":text,"content":text}),
+            &["path", "content"],
+        ),
+        definition(
+            "edit",
+            "Replace unique literal strings in a file. All edits must match.",
+            json!({"path":text,"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":text,"newText":text},"required":["oldText","newText"],"additionalProperties":false}}}),
+            &["path", "edits"],
+        ),
+        definition(
+            "bash",
+            "Run a shell command. Timeout in seconds, default 120, maximum 600.",
+            json!({"command":text,"timeout":{"type":"integer","minimum":1,"maximum":600}}),
+            &["command"],
+        ),
+        definition(
+            "grep",
+            "Search files with a regular expression.",
+            json!({"pattern":text,"path":text}),
+            &["pattern"],
+        ),
+        definition(
+            "glob",
+            "List files matching a glob.",
+            json!({"pattern":text,"path":text}),
+            &["pattern"],
+        ),
+        definition("ls", "List directory entries.", json!({"path":text}), &[]),
+        definition(
+            "todolist",
+            "Replace the session checklist. Supply all tasks and current statuses.",
+            json!({"todos":{"type":"array","items":{"type":"object","properties":{"content":text,"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]}}}),
+            &["todos"],
+        ),
+    ]
+}
+
+pub fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args[key].as_str().with_context(|| format!("missing {key}"))
+}
+pub fn seconds(args: &Value) -> u64 {
+    args["timeout"].as_u64().unwrap_or(120).clamp(1, 600)
+}
+
+pub fn edited(mut text: String, args: &Value) -> Result<String> {
+    let edits = args["edits"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .context("missing edits")?;
+    for e in edits {
+        let old = arg(e, "oldText")?;
+        ensure!(
+            !old.is_empty() && text.matches(old).take(2).count() == 1,
+            "expected one literal match"
+        );
+        text = text.replacen(old, arg(e, "newText")?, 1);
+    }
+    Ok(text)
+}
+pub fn lines(text: String, args: &Value) -> String {
+    let offset = args["offset"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+    if offset == 0 && args["limit"].is_null() {
+        return text;
+    }
+    text.split_inclusive('\n')
+        .skip(offset)
+        .take(args["limit"].as_u64().unwrap_or(u64::MAX) as usize)
+        .collect()
+}
+
+pub(crate) fn captured(mut file: fs::File, limit: u64) -> Result<Vec<u8>> {
+    file.rewind()?;
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= limit, "output limit exceeded");
+    Ok(buf)
+}
+
+fn command(mut command: Command) -> Result<ToolOutput> {
+    // Why: Instead of waiting for pipe EOF, use files so a background grandchild cannot block completion.
+    let out = tempfile::tempfile()?;
+    let err = tempfile::tempfile()?;
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?)
+        .status()?;
+    Ok(ToolOutput {
+        code: status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&captured(out, CAP)?).into_owned(),
+        stderr: String::from_utf8_lossy(&captured(err, CAP)?).into_owned(),
+    })
+}
+
+fn local(name: &str, a: &Value) -> Result<ToolOutput> {
+    let path = Path::new(a["path"].as_str().unwrap_or("."));
+    let result = match name {
+        "read" => {
+            let data = captured(fs::File::open(path)?, CAP)?;
+            lines(String::from_utf8_lossy(&data).into_owned(), a)
+        }
+        "edit" | "write" => {
+            let text = if name == "edit" {
+                edited(fs::read_to_string(path)?, a)?
+            } else {
+                arg(a, "content")?.to_owned()
+            };
+            ensure!(text.len() as u64 <= CAP, "file too large");
+            let parent = path.parent().context("missing parent")?;
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            fs::create_dir_all(parent)?;
+            ensure!(!path.is_symlink(), "refusing to replace a symlink");
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(text.as_bytes())?;
+            if let Ok(meta) = path.metadata() {
+                file.as_file().set_permissions(meta.permissions())?;
+            }
+            file.persist(path)?;
+            format!("Wrote {} bytes to {}", text.len(), path.display())
+        }
+        "ls" => {
+            let mut names = fs::read_dir(path)?
+                .map(|r| Ok(r?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>>>()?;
+            names.sort();
+            names.join("\n")
+        }
+        "grep" | "glob" => {
+            let mut cmd = Command::new("rg");
+            if name == "grep" {
+                cmd.args(["-n", "-e", arg(a, "pattern")?]);
+            } else {
+                cmd.args(["--files", "--glob", arg(a, "pattern")?]);
+            }
+            cmd.arg("--").arg(path);
+            return command(cmd);
+        }
+        "bash" => {
+            let mut cmd = Command::new("/bin/bash");
+            cmd.args(["--noprofile", "--norc", "-c", arg(a, "command")?]);
+            return command(cmd);
+        }
+        "todolist" => serde_json::to_string(&a["todos"])?,
+        "_snapshot" => crate::worktree::snapshot()?,
+        "_apply" => crate::worktree::apply(arg(a, "patch")?)?,
+        "_project_skills" => serde_json::to_string(&Catalog::load(Path::new(".agents/skills"))?)?,
+        _ => bail!("unknown tool {name}"),
+    };
+    Ok(ToolOutput::text(result))
+}
+
+pub fn worker() -> Result<()> {
+    ensure!(
+        std::env::var_os("SORYU_BOXED").is_some(),
+        "exec-tool requires the isolated launcher"
+    );
+    let req: Value = serde_json::from_reader(std::io::stdin().lock().take(CAP))?;
+    let output = local(arg(&req, "name")?, &req["arguments"]).unwrap_or_else(ToolOutput::failure);
+    serde_json::to_writer(std::io::stdout().lock(), &output)?;
+    Ok(())
+}
