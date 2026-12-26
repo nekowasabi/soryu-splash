@@ -92,6 +92,7 @@ impl HarborBridgeExecutor {
         let path = quote(a["path"].as_str().unwrap_or("."));
         let cmd = match name {
             "bash" => arg(a, "command")?.to_owned(),
+            "_digest" => "set -o pipefail; find . -type d \\( -name .git -o -name .audit -o -name .worktree -o -name target -o -name __pycache__ -o -name .pytest_cache -o -name node_modules \\) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum".into(),
             "ls" => format!("ls -A -- {path}"),
             "glob" => format!("find {path} -type f -name {}", quote(arg(a, "pattern")?)),
             "grep" => format!("grep -rnE -- {} {path}", quote(arg(a, "pattern")?)),
@@ -104,11 +105,13 @@ impl HarborBridgeExecutor {
                     current.stdout = lines(current.stdout, a);
                     return Ok(current);
                 }
-                ensure!(
-                    !current.stdout.contains("[Output truncated"),
-                    "refusing edit of incomplete file"
-                );
-                return self.write(&path, &edited(current.stdout, a)?, limit).await;
+                if current.stdout.contains("[Output truncated") || current.stdout.contains(['\0','�']){
+                    return Ok(ToolOutput::failure("refusing edit of incomplete or binary file"));
+                }
+                return match edited(current.stdout,a) {
+                    Ok(text)=>self.write(&path,&text,limit).await,
+                    Err(error)=>Ok(ToolOutput::failure(error)),
+                };
             }
             "write" => return self.write(&path, arg(a, "content")?, limit).await,
             "todolist" => format!("printf %s {}", quote(&a["todos"].to_string())),
@@ -135,6 +138,34 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    #[tokio::test]
+    async fn ambiguous_edit_is_a_tool_failure_without_a_write() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
+        let fake = async {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = c.read(&mut bytes).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes[..n]).contains("cat --"));
+            let body = json!({"code":0,"stdout":"match match","stderr":""}).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let a = json!({"path":"target","edits":[{"oldText":"match","newText":"value"}]});
+        let (r, ()) = tokio::join!(bridge.execute("edit", &a), fake);
+        let output = r?;
+        assert_eq!(output.code, 1);
+        assert!(output.stderr.contains("one literal match"));
+        assert!(
+            timeout(Duration::from_millis(10), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
     #[tokio::test]
     async fn auth_and_fail_closed() -> Result<()> {
         let token = "x".repeat(48);

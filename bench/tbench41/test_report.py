@@ -38,6 +38,16 @@ class ReportTest(unittest.TestCase):
             "実行済み 3 / 残り 49 / 環境非対応 14 / 解題 1 (66件中 1.5%)",
         )
 
+    def test_native_context_does_not_shrink_budget_at_65k(self):
+        call = {
+            "max_tokens": 16384,
+            "context_limit": 262144,
+            "prompt_tokens": 64000,
+            "thinking_token_budget": 12288,
+            "reasoning_tokens": 6000,
+        }
+        self.assertFalse(report.thinking_capped(call))
+
     def test_cuts_tell_the_limit_from_the_window(self):
         def call(finish, tokens, **more):
             row = {

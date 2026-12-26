@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 TOTAL = 66
-CONTEXT = 65536  # muse-glimmer's window
+LEGACY_CONTEXT = 65536
 GPU = "H100 が必要"
 COMPOSE = "docker compose の別サービスが必要"
 # Apple container (the only container runtime here) has neither.
@@ -107,7 +107,7 @@ def thinking_capped(call):
     budget, limit = call.get("thinking_token_budget"), call.get("max_tokens")
     if not budget or call.get("reasoning_tokens") is None:
         return False
-    room = CONTEXT - call["prompt_tokens"]
+    room = call.get("context_limit", LEGACY_CONTEXT) - call["prompt_tokens"]
     if room < limit:
         budget = budget * room // min(limit, budget + room)
     return call["reasoning_tokens"] >= budget

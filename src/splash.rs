@@ -28,7 +28,12 @@ pub struct Event {
     pub data: Value,
 }
 pub type Observer<'a> = dyn FnMut(Event) + Send + 'a;
-fn emit(turn: &mut TurnEnvelope, observer: &mut Observer<'_>, kind: &'static str, data: Value) {
+pub(crate) fn emit(
+    turn: &mut TurnEnvelope,
+    observer: &mut Observer<'_>,
+    kind: &'static str,
+    data: Value,
+) {
     turn.event_seq += 1;
     observer(Event {
         turn: turn.clone(),
@@ -273,7 +278,7 @@ impl InferenceBackend for Splash {
                         turn,
                         observer,
                         "usage",
-                        json!({"usage":reply.usage,"timings":reply.timings,"finish_reason":reply.finish_reason}),
+                        json!({"usage":reply.usage,"timings":reply.timings,"finish_reason":reply.finish_reason,"effort":body["reasoning_effort"],"max_tokens":body["max_tokens"],"thinking_token_budget":body["thinking_token_budget"]}),
                     );
                     return Ok(reply);
                 }

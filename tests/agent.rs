@@ -1,0 +1,297 @@
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use soryu::{
+    agent::{Agent, History, Session, Status},
+    scheduler::TurnScheduler,
+    splash::{InferenceBackend, Observer},
+    stream_guard::{Reply, ToolCall},
+    tools::{ToolExecutor, ToolOutput},
+    types::{Priority, SessionId, TurnEnvelope},
+    vcm::WINDOW,
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct Probe {
+    sent: Mutex<Vec<Value>>,
+    counts: Mutex<Vec<u32>>,
+    script: Mutex<Vec<&'static str>>,
+}
+impl InferenceBackend for Probe {
+    async fn count(&self, _: &Value) -> Result<u32> {
+        Ok(self.counts.lock().unwrap().pop().unwrap_or(1000))
+    }
+    async fn infer(
+        &self,
+        body: Value,
+        _: &mut TurnEnvelope,
+        _: &CancellationToken,
+        _: &mut Observer<'_>,
+    ) -> Result<Reply> {
+        self.sent.lock().unwrap().push(body);
+        let action = self.script.lock().unwrap().pop().unwrap_or("done");
+        let mut calls = vec![];
+        let mut message =
+            json!({"role":"assistant","content":"answer","reasoning_content":"reason"});
+        if action == "invalid" {
+            return Ok(Reply {
+                message: json!({"content":"invalid arguments for edit"}),
+                calls: vec![],
+                finish_reason: "invalid_tool".into(),
+                usage: Value::Null,
+                timings: Value::Null,
+                metrics: Value::Null,
+            });
+        }
+        if action != "done" {
+            let (name, args) = match action {
+                "verify" => ("bash", json!({"command":"cargo test","verify":true})),
+                "inspect" => ("bash", json!({"command":"printf 'cargo test'"})),
+                "child" => ("task", json!({"prompt":"work"})),
+                "memory" => ("mem_read", json!({"id":1})),
+                _ => ("read", json!({"path":"file"})),
+            };
+            message["tool_calls"] = json!([{"id":"x","type":"function","function":{"name":name,"arguments":args.to_string()}}]);
+            calls.push(ToolCall {
+                id: "x".into(),
+                name: name.into(),
+                arguments: args,
+            });
+        }
+        Ok(Reply {
+            message,
+            finish_reason: if calls.is_empty() {
+                "stop"
+            } else {
+                "tool_calls"
+            }
+            .into(),
+            calls,
+            usage: Value::Null,
+            timings: Value::Null,
+            metrics: Value::Null,
+        })
+    }
+}
+struct Tools {
+    lane: Arc<TurnScheduler>,
+    calls: Mutex<Vec<String>>,
+}
+impl ToolExecutor for Tools {
+    async fn execute(&self, name: &str, _: &Value) -> Result<ToolOutput> {
+        if name == "_digest" {
+            return Ok(ToolOutput::text("same"));
+        }
+        let _slot = timeout(
+            Duration::from_millis(100),
+            self.lane.acquire(Priority::Background),
+        )
+        .await?;
+        self.calls.lock().unwrap().push(name.to_owned());
+        Ok(ToolOutput::text("ok"))
+    }
+}
+fn setup(script: &[&'static str]) -> (Agent<Probe>, Tools, History) {
+    let a = Agent::new(Probe::default());
+    *a.backend.script.lock().unwrap() = script.iter().copied().rev().collect();
+    let t = Tools {
+        lane: a.scheduler.clone(),
+        calls: Mutex::new(vec![]),
+    };
+    let h = History::new(
+        SessionId("test".into()),
+        "scope".into(),
+        vec![
+            json!({"role":"system","content":"sys"}),
+            json!({"role":"user","content":"goal"}),
+        ],
+    );
+    (a, t, h)
+}
+
+#[tokio::test]
+async fn invalid_batch_is_not_run_and_the_model_gets_feedback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["invalid", "verify", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash"]);
+    let sent = agent.backend.sent.lock().unwrap();
+    assert_eq!(sent[1]["repetition_penalty"], 1.08);
+    assert!(
+        sent[1]["messages"]
+            .to_string()
+            .contains("invalid arguments for edit")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_text_alone_is_not_verification() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["inspect", "done", "verify", "done"]);
+    let out = a
+        .run(
+            &Session::new(h, tmp.path())?,
+            &t,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.version.0, 4);
+    assert_eq!(out.status, Status::Complete);
+    Ok(())
+}
+#[tokio::test]
+async fn child_wait_releases_slot_and_unverified_completion_is_deferred() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["child", "done", "verify", "done"]);
+    let session = Session::new(h, d.path())?;
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(out.version.0, 4);
+    assert_eq!(*t.calls.lock().unwrap(), ["task", "bash"]);
+    Ok(())
+}
+#[tokio::test]
+async fn no_recursive_memory_or_repeated_side_effects() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["read", "read", "read", "memory", "verify", "done"]);
+    let session = Session::new(h, d.path())?;
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*t.calls.lock().unwrap(), ["read", "bash"]);
+    assert_eq!(session.snapshot().memory.refs().len(), 2);
+    let sent = a.backend.sent.lock().unwrap();
+    assert_eq!(sent[3]["repetition_penalty"], 1.08);
+    assert_eq!(sent[3]["reasoning_effort"], "xhigh");
+    Ok(())
+}
+#[tokio::test]
+async fn rebuild_and_recount_before_inference() -> Result<()> {
+    for overflow in [true, false] {
+        let d = tempfile::tempdir()?;
+        let (a, t, mut h) = setup(&[]);
+        h.require_verification = false;
+        h.messages
+            .push(json!({"role":"tool","name":"read","content":"s".repeat(500_000)}));
+        *a.backend.counts.lock().unwrap() = vec![if overflow { 245761 } else { 245760 }, WINDOW];
+        let r = a
+            .run(
+                &Session::new(h, d.path())?,
+                &t,
+                None,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await;
+        let sent = a.backend.sent.lock().unwrap();
+        if overflow {
+            ensure!(r.is_err() && sent.is_empty());
+        } else {
+            assert_eq!(r?.status, Status::Complete);
+            assert!(sent[0].to_string().len() < 10000);
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn same_session_serialized_and_fork_version_checked() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let (a, t, mut h) = setup(&[]);
+    h.require_verification = false;
+    let session = Session::new(h, d.path())?;
+    let token = CancellationToken::new();
+    let mut one = |_| {};
+    let mut two = |_| {};
+    let (r, s) = tokio::join!(
+        a.run(&session, &t, Some("a".into()), &token, &mut one),
+        a.run(&session, &t, Some("b".into()), &token, &mut two)
+    );
+    assert_ne!(r?.version, s?.version);
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.history.version.0, 2);
+    assert!(
+        snapshot
+            .fork(SessionId("stale".into()), soryu::types::HistoryVersion(1))
+            .is_err()
+    );
+    assert_eq!(
+        snapshot
+            .fork(SessionId("child".into()), snapshot.history.version)?
+            .history
+            .salt,
+        "scope"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deadline_is_visible_before_verification_and_blocks_late_calls() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut a, t, h) = setup(&["verify", "done"]);
+    a.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(100));
+    let s = Session::new(h, tmp.path())?;
+    let out = a
+        .run(&s, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    let body = a.backend.sent.lock().unwrap()[0].to_string();
+    assert!(body.contains("seconds remain"));
+    a.deadline = Some(tokio::time::Instant::now());
+    let out = a
+        .run(
+            &s,
+            &t,
+            Some("late".into()),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(a.backend.sent.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_edit_changes_the_workspace_digest() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    let mut previous = String::new();
+    for text in ["abc", "xyz"] {
+        let output = worker
+            .execute("write", &json!({"path":"data","content":text}))
+            .await?;
+        assert_eq!(output.code, 0);
+        let digest = worker.execute("_digest", &Value::Null).await?;
+        assert_eq!(digest.code, 0);
+        assert_ne!(previous, digest.stdout);
+        previous = digest.stdout;
+    }
+    Ok(())
+}

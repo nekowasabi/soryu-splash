@@ -1,0 +1,6 @@
+task,status,exit,reward,requests,tools,max_same_bash,blocked,guards,tool_timeouts,cuts,cut_sec,max_input,cache_pct,prompt_sec,total_sec,prompt_pct
+biped-contact-dynamics,partial,2,0.0,127,134,1,0,0,0,0,0,189502,99.229,113.547,1611.486,7.046
+ks-solver-cpp,partial,2,0.0,135,137,2,0,0,0,0,0,182300,99.8,60.518,1244.378,4.863
+roy-polymorph-cn,complete,0,0.0,24,24,1,0,0,0,0,0,59589,97.296,21.206,262.745,8.071
+vf2-speedup-networkx,RuntimeError,1,0.0,116,117,2,0,0,0,0,0,113312,99.771,36.302,575.302,6.31
+vllm-deepseek-streaming,RuntimeError,1,1.0,60,58,1,0,0,0,0,0,83218,97.657,45.973,282.547,16.271

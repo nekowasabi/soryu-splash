@@ -42,6 +42,9 @@ impl ToolOutput {
 }
 
 pub trait ToolExecutor: Send + Sync {
+    fn extra_tools(&self) -> Vec<Value> {
+        vec![]
+    }
     fn execute(&self, name: &str, args: &Value) -> impl Future<Output = Result<ToolOutput>> + Send;
 }
 
@@ -73,8 +76,8 @@ pub fn definitions() -> Vec<Value> {
         ),
         definition(
             "bash",
-            "Run a shell command. Timeout in seconds, default 120, maximum 600.",
-            json!({"command":text,"timeout":{"type":"integer","minimum":1,"maximum":600}}),
+            "Run a shell command. Set verify=true for an actual test of your work. Timeout in seconds, default 120, maximum 600.",
+            json!({"command":text,"verify":{"type":"boolean"},"timeout":{"type":"integer","minimum":1,"maximum":600}}),
             &["command"],
         ),
         definition(
@@ -209,6 +212,7 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
             return command(cmd);
         }
         "todolist" => serde_json::to_string(&a["todos"])?,
+        "_digest" => crate::action_guard::digest()?,
         "_snapshot" => crate::worktree::snapshot()?,
         "_apply" => crate::worktree::apply(arg(a, "patch")?)?,
         "_project_skills" => serde_json::to_string(&Catalog::load(Path::new(".agents/skills"))?)?,
