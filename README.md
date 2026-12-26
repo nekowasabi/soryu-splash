@@ -2,27 +2,32 @@
 
 Mac Studio の Splash と Unix ソケットで通信する Rust 製コーディングエージェント。セッション管理、ツールの隔離実行、対話、バッチ実行を単一の `soryu` バイナリにまとめた。実行時に pi、Node.js、Python 中継、llama-swap は使わない。ベンチマーク、隔離サーバーの起動、Harbor との接続には Python を使う。
 
-## 起動
+## インストールと起動
 
-`cargo build --release` でビルドする。`bin/soryu` はこのリポジトリの `target/release/soryu` を実行する。依存ソフトの自動導入やリンク作成は行わない。ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
+このリポジトリで `make` を実行すると、リリース版をビルドし、`~/.local/bin/soryu` から `bin/soryu` へのリンクを作る。更新時も同じコマンドを使う。既存の別ファイルやシェルの設定は変更しない。`~/.local/bin` が PATH にない環境では、シェルの起動設定に `export PATH="$HOME/.local/bin:$PATH"` を追加しておく。
 
-専用 Splash とデーモンを同時に起動する例。作業場所を許可範囲にする。
+作業したいリポジトリで `soryu` を実行する。サーバーが未起動なら、現在のディレクトリを許可範囲として専用 Splash とデーモンを起動し、接続できるまで待つ。次回からは起動中のサーバーを再利用する。ログは `~/.local/state/soryu/server.log` に残る。
 
 ```sh
-scripts/start-splash-soryu.sh --context 262144 -- bin/soryu serve --root "$PWD"
+soryu
 ```
 
-起動スクリプトは `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.1-muse-affine/splash`、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。コマンド終了時にサーバーを停止する。既に管理している専用サーバーには `soryu serve --splash-socket PATH --root DIR` で接続できる。
+`/exit` は対話だけを終了する。**自動起動したサーバーは GPU ロックを保持したまま常駐する。** GPU を解放する場合、許可範囲の外で作業する場合、更新したバイナリを使う場合は `soryu stop` で停止する。次の `soryu` で再び起動する。
 
-別端末からの利用例。
+ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
+
+専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.1-muse-affine/splash`、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。
+
+手動で起動するには `soryu serve --root DIR` を使う。既に管理している Splash があれば `SORYU_SPLASH_SOCKET` または `soryu serve --splash-socket PATH --root DIR` で指定できる。外部から指定した Splash は `soryu stop` でも停止しない。
+
+## 使用例
 
 ```sh
-bin/soryu
-bin/soryu -p '失敗するテストを再現し、直して確認して'
-bin/soryu --mode json -p 'README の記述と実装の差を列挙して'
-bin/soryu --resume "$SESSION_ID" -p '続きを実行して'
-bin/soryu --print < question.txt
-bin/soryu code-1
+soryu -p '失敗するテストを再現し、直して確認して'
+soryu --mode json -p 'README の記述と実装の差を列挙して'
+soryu --resume "$SESSION_ID" -p '続きを実行して'
+soryu --print < question.txt
+soryu code-1
 ```
 
 対話は `/exit` または入力の終端で終了。通常実行では再開に使える ID を標準エラーに出す。`--mode json` は各イベントを1行の JSON で出力する。`type=session` の `data.id` がセッション ID。`type=result` と終了コードで完了を判定する。`--print` は標準入力をツールなしで処理する。
@@ -56,6 +61,7 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 | `POST /v1/sessions/{id}/fork` | `{"history_version":2}` のように現在の確定版を指定する。不一致は409。履歴と VCM の確定分を共有し、以降は子固有の履歴になる |
 | `POST /v1/sessions/{id}/messages` | `{"content":"依頼内容"}`。任意で `base_version` を指定する。同じセッションへの要求は直列化。SSE で結果またはエラーを送り、`[DONE]` で終了 |
 | `POST /v1/sessions/{id}/cancel` | その時点の実行中および待機中の要求を中断 |
+| `POST /v1/shutdown` | 新規接続の受け付けを止め、処理中の要求が終わったらデーモンを停止 |
 | `POST /v1/chat/completions` | OpenAI 形式の単発要求。ストリーミング時の使用量は `stream_options.include_usage=true` で取得。ツール呼び出しの実行は呼び出し元が担当 |
 
 `--effort` は `low`、`medium`、`high`（既定）、`xhigh`。`--priority` は `foreground`、`normal`（既定）、`background`。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
