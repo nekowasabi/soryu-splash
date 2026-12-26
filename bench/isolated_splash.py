@@ -1,0 +1,187 @@
+"""GPU 排他を保持して隔離 Splash と検証コマンドを順に起動する。"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+if __package__:
+    from .practical import HUB, call
+else:
+    from practical import HUB, call
+
+
+def command(context, memory, sock, models):
+    binary = Path.home() / "opt/splash-1.9.1-muse-affine/splash"
+    return [
+        str(binary),
+        "serve",
+        "--host",
+        "unix:" + sock,
+        "--model",
+        "local/Muse-Glimmer-1.5-30B-Mixed",
+        "--model-dir",
+        str(models / "muse-glimmer-1.5-mixed"),
+        "--draft-model",
+        str(models / "muse-glimmer-1.5-assistant"),
+        "--served-model-name",
+        "glimmer_1_5",
+        "--announce-served-name",
+        "--no-webui",
+        "--offline",
+        "--language-only",
+        "--max-context",
+        str(context),
+        "--max-memory",
+        memory,
+        "--max-concurrent-requests",
+        "1",
+        "--max-cache-disk",
+        "0",
+        "--kv-format",
+        "bf16",
+        "--disable-ane",
+        "--activations",
+        "auto",
+        "--verify-rows",
+        "all",
+        "--default-reasoning-effort",
+        "low",
+        "--sampling-default",
+        "temperature=0",
+        "--sampling-default",
+        "top_k=0",
+        "--sampling-default",
+        "top_p=1",
+    ]
+
+
+def stop(child):
+    if child is None:
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        child.wait(20)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+def rss_kib(group):
+    rows = subprocess.check_output(["ps", "-axo", "pgid=,rss="], text=True)
+    return sum(
+        int(rss) for pg, rss in map(str.split, rows.splitlines()) if int(pg) == group
+    )
+
+
+def run(args, fd):
+    models = Path.home() / "models"
+    env = dict(
+        os.environ,
+        HOME=str(models / "muse-glimmer-home"),
+        SPLASH_MUSE_DRAFT_MAP=str(models / "muse-glimmer-1.5-mixed/draft.ids"),
+    )
+    env.pop("LLM_HUB_KEY", None)
+    server = subprocess.Popen(
+        command(args.context, args.max_memory, args.socket, models),
+        env=env,
+        stdout=sys.stderr,
+        start_new_session=True,
+        pass_fds=(fd,),
+    )
+    check = None
+    peak = 0
+    try:
+        deadline = time.monotonic() + 240
+        while server.poll() is None and time.monotonic() < deadline:
+            peak = max(peak, rss_kib(server.pid))
+            try:
+                status = call(args, "/status", timeout=5)
+                if status.get("ready") and status.get("capabilities", {}).get(
+                    "max_context_tokens"
+                ):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("Splash の起動失敗または時間切れ")
+        if status["capabilities"]["max_context_tokens"] != args.context:
+            raise RuntimeError("指定した文脈長を確保できません")
+        budget = status["memory_plan"]["budget"]
+        print(
+            json.dumps(
+                {
+                    "hard_budget_bytes": budget["hard_budget_bytes"],
+                    "kv_capacity_bytes": budget["kv_capacity_bytes"],
+                    "verify_rows": status["verify_rows"],
+                    "streamed_experts": status["streamed_experts"],
+                }
+            ),
+            file=sys.stderr,
+        )
+        check = subprocess.Popen(
+            args.check,
+            start_new_session=True,
+            env=dict(os.environ, SORYU_SPLASH_SOCKET=args.socket),
+        )
+        while check.poll() is None:
+            if server.poll() is not None:
+                raise RuntimeError("Splash が停止しました")
+            peak = max(peak, rss_kib(server.pid))
+            time.sleep(0.5)
+        return check.returncode
+    finally:
+        try:
+            stop(check)
+        finally:
+            stop(server)
+        print(
+            json.dumps(
+                {
+                    "context": args.context,
+                    "max_memory": args.max_memory,
+                    "peak_rss_kib": peak,
+                    "splash_exit": server.returncode,
+                }
+            ),
+            file=sys.stderr,
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--context", type=int, choices=[65536, 262144, 524288], default=262144
+    )
+    parser.add_argument("--max-memory", default="auto")
+    parser.add_argument("--wait-gpu-sec", type=int, default=600)
+    parser.add_argument("check", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.check[:1] == ["--"]:
+        args.check.pop(0)
+    if not args.check:
+        parser.error("-- の後に検証コマンドが必要です")
+    sys.path.insert(0, str(HUB / "bench"))
+    from gpu_guard import reserve_gpu
+
+    def interrupt(signum, frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="soryu-") as directory:
+        args.socket = directory + "/s.sock"
+        with reserve_gpu(args.wait_gpu_sec) as fd:
+            return run(args, fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
