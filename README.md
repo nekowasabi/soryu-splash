@@ -60,6 +60,8 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 
 `--effort` は `low`、`medium`、`high`（既定）、`xhigh`。`--priority` は `foreground`、`normal`（既定）、`background`。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
 
+[旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `high` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
+
 ## スキルと子タスク
 
 `~/.agents/skills` と作業ツリーの `.agents/skills` にある `SKILL.md` を読み取る。`disable-model-invocation: true` は一覧に自動掲載しない。`/<名前>` と `/skill:<名前>` で明示的に呼べる。同名の場合は作業側を優先する。
