@@ -1,0 +1,428 @@
+use crate::{
+    action_guard::{Action, ActionLoopGuard},
+    scheduler::TurnScheduler,
+    splash::{InferenceBackend, Observer, emit},
+    stream_guard::ToolCall,
+    tools::{self, ToolExecutor, ToolOutput},
+    types::{Effort, HistoryVersion, Priority, SessionId, TurnEnvelope},
+    vcm::{self, HIGH_WATER, OUTPUT, VcmStore, WINDOW, WorkingMemory},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningPolicy {
+    Lean,
+    #[default]
+    KeepRecentReasoning,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct History {
+    pub id: SessionId,
+    pub salt: String,
+    pub version: HistoryVersion,
+    pub messages: Vec<Value>,
+    pub effort: Effort,
+    pub priority: Priority,
+    pub reasoning: ReasoningPolicy,
+    pub require_verification: bool,
+    guard: ActionLoopGuard,
+    todos: Value,
+    turn: u64,
+}
+impl History {
+    pub fn new(id: SessionId, salt: String, messages: Vec<Value>) -> Self {
+        Self {
+            id,
+            salt,
+            messages,
+            version: HistoryVersion(0),
+            effort: Effort::High,
+            priority: Priority::Normal,
+            reasoning: ReasoningPolicy::default(),
+            require_verification: true,
+            guard: ActionLoopGuard::default(),
+            todos: Value::Null,
+            turn: 0,
+        }
+    }
+    fn request(&self, defs: &[Value], penalty: bool) -> Value {
+        let mut messages = self.messages.clone();
+        for m in &mut messages {
+            if let Some(m) = m.as_object_mut() {
+                m.remove("internal");
+            }
+        }
+        let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
+            "reasoning_effort":self.effort,"priority":self.priority,"max_tokens":OUTPUT,"thinking_token_budget":12288,"temperature":0});
+        if penalty {
+            body["repetition_penalty"] = json!(1.08)
+        }
+        body
+    }
+    fn instruct(&mut self, text: &str) {
+        self.messages
+            .push(json!({"role":"user","content":text,"internal":true}))
+    }
+}
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub history: History,
+    pub memory: VcmStore,
+}
+impl Snapshot {
+    pub fn fork(&self, id: SessionId, version: HistoryVersion) -> Result<Self> {
+        ensure!(self.history.version == version, "stale history version");
+        let mut history = self.history.clone();
+        history.id = id.clone();
+        history.guard = ActionLoopGuard::default();
+        Ok(Self {
+            history,
+            memory: self.memory.fork(id, version)?,
+        })
+    }
+}
+
+pub struct Session {
+    serial: Mutex<()>,
+    committed: RwLock<Snapshot>,
+    next: AtomicU64,
+}
+impl Session {
+    pub fn new(history: History, root: &Path) -> Result<Self> {
+        let memory = VcmStore::open(root, history.id.clone(), vec![])?;
+        Ok(Self::restore(Snapshot { history, memory }))
+    }
+    pub fn restore(snapshot: Snapshot) -> Self {
+        Self {
+            serial: Mutex::new(()),
+            next: AtomicU64::new(snapshot.history.turn),
+            committed: RwLock::new(snapshot),
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.committed.read().unwrap().clone()
+    }
+    fn commit(&self, s: &mut Snapshot) {
+        s.history.version.0 += 1;
+        *self.committed.write().unwrap() = s.clone();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Complete,
+    Partial,
+    Blocked,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Outcome {
+    pub session_id: SessionId,
+    pub version: HistoryVersion,
+    pub status: Status,
+    pub text: String,
+}
+impl Snapshot {
+    fn outcome(&self, status: Status, text: impl Into<String>) -> Outcome {
+        Outcome {
+            session_id: self.history.id.clone(),
+            version: self.history.version,
+            status,
+            text: text.into(),
+        }
+    }
+}
+
+pub struct Agent<B> {
+    pub backend: B,
+    pub scheduler: Arc<TurnScheduler>,
+    pub max_turns: usize,
+    pub deadline: Option<tokio::time::Instant>,
+}
+impl<B: InferenceBackend> Agent<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            scheduler: Arc::new(TurnScheduler::default()),
+            max_turns: 256,
+            deadline: None,
+        }
+    }
+
+    async fn prepare(
+        &self,
+        h: &mut History,
+        defs: &[Value],
+        penalty: bool,
+    ) -> Result<(Value, u32)> {
+        let mut body = h.request(defs, penalty);
+        let mut tokens = self.backend.count(&body).await?;
+        if tokens >= HIGH_WATER {
+            WorkingMemory::rebuild(&mut h.messages, &h.todos);
+            body = h.request(defs, penalty);
+            tokens = self.backend.count(&body).await?;
+        }
+        ensure!(
+            tokens <= WINDOW - OUTPUT,
+            "prompt plus reserved output exceeds window"
+        );
+        Ok((body, tokens))
+    }
+
+    pub async fn run<E: ToolExecutor>(
+        &self,
+        session: &Session,
+        tools: &E,
+        prompt: Option<String>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Outcome> {
+        let _serial = tokio::select! {
+            _=cancel.cancelled()=>bail!("cancelled"),
+            guard=session.serial.lock()=>guard
+        };
+        let mut s = session.snapshot();
+        if let Some(text) = prompt {
+            s.history
+                .messages
+                .push(json!({"role":"user","content":text}));
+        }
+        let mut defs = tools::definitions();
+        defs.extend(vcm::definitions());
+        defs.extend(tools.extra_tools());
+        let mut progress = Progress::default();
+        for _ in 0..self.max_turns {
+            let h = &mut s.history;
+            h.turn = session.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut turn = TurnEnvelope::new(h.id.clone(), h.version, h.turn, h.salt.clone());
+            if let Some(deadline) = self.deadline {
+                let seconds = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_secs();
+                if seconds == 0 {
+                    return Ok(s.outcome(Status::Partial, "deadline reached"));
+                }
+                let stage = if seconds <= 180 {
+                    2
+                } else if seconds <= 600 {
+                    1
+                } else {
+                    0
+                };
+                if stage > progress.warning {
+                    progress.warning = stage;
+                    h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
+                }
+            }
+            let pending = async {
+                let (body, tokens) = self.prepare(h, &defs, progress.penalty).await?;
+                let budget = self.scheduler.admit(tokens, OUTPUT).await?;
+                let lane = self.scheduler.acquire(h.priority).await;
+                Ok::<_, anyhow::Error>((body, budget, lane))
+            };
+            let reply = {
+                let (body, _budget, _lane) = tokio::select! {
+                    biased;
+                    _=cancel.cancelled()=>bail!("cancelled"),
+                    result=pending=>result?
+                };
+                self.backend
+                    .infer(body, &mut turn, cancel, observer)
+                    .await?
+            };
+            if reply.finish_reason == "invalid_tool" {
+                progress.invalid += 1;
+                let error = reply.message["content"].as_str().unwrap_or("bad call");
+                emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
+                h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
+                progress.penalty = true;
+                session.commit(&mut s);
+                if progress.invalid >= 3 {
+                    bail!("repeated invalid tool requests")
+                }
+                continue;
+            }
+            progress.invalid = 0;
+            progress.penalty = false;
+            if reply.finish_reason == "length" {
+                progress.cuts += 1;
+                h.instruct("Output was truncated. Break the next action into smaller steps. No partial tool was run.");
+                progress.penalty = true;
+                session.commit(&mut s);
+                if progress.cuts >= 2 {
+                    return Ok(s.outcome(Status::Partial, "output limit reached"));
+                }
+                continue;
+            }
+            let mut message = reply.message;
+            if h.reasoning == ReasoningPolicy::Lean {
+                message
+                    .as_object_mut()
+                    .context("invalid message")?
+                    .remove("reasoning_content");
+            }
+            h.messages.push(message);
+            if reply.calls.is_empty() {
+                if (h.require_verification || progress.changed) && !progress.verified {
+                    progress.unverified += 1;
+                    h.instruct("Before finishing, compare your proposed result with each original requirement. Identify the weakest assumption and run an independent regression or edge-case check against the actual deliverable using bash with verify=true. Inspect the result and fix failures. A printed claim or a build alone is insufficient.");
+                    session.commit(&mut s);
+                    if progress.unverified >= 3 {
+                        return Ok(s.outcome(Status::Partial, "verification missing"));
+                    }
+                    continue;
+                }
+                let text = h
+                    .messages
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .context("empty final reply")?
+                    .to_owned();
+                ensure!(!text.trim().is_empty(), "empty final reply");
+                session.commit(&mut s);
+                return Ok(s.outcome(Status::Complete, text));
+            }
+            let mut error = None;
+            for call in &reply.calls {
+                let result = if error.is_some() {
+                    Ok("Skipped after tool failure.".to_owned())
+                } else {
+                    tokio::select! {
+                        biased;
+                        _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
+                        result=progress.execute(&mut s,tools,call,&mut turn,observer)=>result
+                    }
+                };
+                let text = result.unwrap_or_else(|e| {
+                    error = Some(e);
+                    "Tool interrupted. Check the workspace before retrying.".to_owned()
+                });
+                s.history.messages.push(
+                    json!({"role":"tool","name":call.name,"tool_call_id":call.id,"content":text}),
+                );
+            }
+            if progress.penalty {
+                s.history.effort = match s.history.effort {
+                    Effort::Low | Effort::Medium => Effort::High,
+                    _ => Effort::XHigh,
+                };
+                s.history.instruct("Switch strategy. Do not repeat blocked operations. Make progress using a different hypothesis, change, or test.");
+            }
+            session.commit(&mut s);
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+        Ok(s.outcome(Status::Partial, "turn limit reached"))
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    verified: bool,
+    changed: bool,
+    penalty: bool,
+    cuts: u32,
+    unverified: u32,
+    invalid: u32,
+    warning: u8,
+}
+
+impl Progress {
+    async fn execute<E: ToolExecutor>(
+        &mut self,
+        s: &mut Snapshot,
+        executor: &E,
+        call: &ToolCall,
+        turn: &mut TurnEnvelope,
+        observer: &mut Observer<'_>,
+    ) -> Result<String> {
+        let name = call.name.as_str();
+        let args = &call.arguments;
+        if matches!(name, "mem_read" | "mem_grep") {
+            return Ok(s
+                .memory
+                .recall(name, args)
+                .unwrap_or_else(|e| format!("memory error: {e}")));
+        }
+        let id = s.memory.next_id()?;
+        let h = &mut s.history;
+        let mut digest = None;
+        if matches!(name, "read" | "grep" | "glob" | "ls" | "bash") {
+            let tree = executor.execute("_digest", &Value::Null).await?;
+            ensure!(
+                tree.code == 0 && !tree.stdout.trim().is_empty(),
+                "workspace digest failed: {}",
+                tree.stderr
+            );
+            digest = Some(tree.stdout.trim().to_owned());
+            if let Action::Block { source, escalate } =
+                h.guard.check(h.turn, name, args, tree.stdout, id)
+            {
+                self.penalty |= escalate;
+                emit(
+                    turn,
+                    observer,
+                    "blocked_repeat",
+                    json!({"name":name,"source":source,"escalate":escalate}),
+                );
+                return Ok(format!(
+                    "Unchanged workspace. Call blocked before execution. See #{} and use a different hypothesis or test.",
+                    source.0
+                ));
+            }
+        }
+        emit(
+            turn,
+            observer,
+            "tool_start",
+            json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str()}),
+        );
+        let output = executor.execute(name, args).await?;
+        self.observe(name, args, &output);
+        if name == "todolist" && output.code == 0 {
+            h.todos = args["todos"].clone()
+        }
+        let code = output.code;
+        let data = output.content();
+        let (_, preview) = s
+            .memory
+            .save(HistoryVersion(h.version.0 + 1), data.as_bytes())?;
+        emit(
+            turn,
+            observer,
+            "tool_end",
+            json!({"name":name,"segment":id,"code":code,"verified":self.verified}),
+        );
+        Ok(preview)
+    }
+
+    fn observe(&mut self, name: &str, args: &Value, output: &ToolOutput) {
+        if matches!(name, "edit" | "write" | "task") {
+            self.changed = true;
+            self.verified = false;
+        }
+        if name == "bash" {
+            let cmd = args["command"].as_str().unwrap_or_default().trim();
+            self.verified = args["verify"] == true
+                && output.code == 0
+                && !matches!(cmd, "" | "true" | ":")
+                && !cmd.starts_with("echo ")
+                && !cmd.starts_with("printf ");
+        }
+    }
+}
