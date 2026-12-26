@@ -67,6 +67,51 @@ fn repeated(text: &str) -> bool {
     false
 }
 
+fn validate_calls(
+    partial: BTreeMap<u64, PartialCall>,
+    tools: &Value,
+) -> Result<(Vec<ToolCall>, Vec<Value>)> {
+    let mut calls = Vec::new();
+    ensure!(!partial.is_empty(), "empty calls");
+    let mut seen = HashSet::new();
+    let mut wire = Vec::new();
+    for (index, c) in partial {
+        ensure!(
+            index == calls.len() as u64 && !c.id.is_empty() && seen.insert(c.id.clone()),
+            "invalid call id or index"
+        );
+        let args: Value = serde_json::from_str(&c.args).context("unfinished arguments")?;
+        let schema = tools
+            .as_array()
+            .and_then(|tools| tools.iter().find(|t| t["function"]["name"] == c.name))
+            .context("unknown tool")?["function"]
+            .get("parameters")
+            .context("missing tool schema")?;
+        ensure!(
+            args.is_object(),
+            "expected an argument object for {}",
+            c.name
+        );
+        if let Err(error) = jsonschema::validator_for(schema)?.validate(&args) {
+            bail!(
+                "invalid arguments for {} at {} (schema {})",
+                c.name,
+                error.instance_path(),
+                error.schema_path()
+            );
+        }
+        wire.push(
+            json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.args}}),
+        );
+        calls.push(ToolCall {
+            id: c.id,
+            name: c.name,
+            arguments: args,
+        });
+    }
+    Ok((calls, wire))
+}
+
 impl StreamGuard {
     pub fn deadline(&self) -> Option<Instant> {
         self.last.map(|t| t + SILENCE)
@@ -162,34 +207,22 @@ impl StreamGuard {
         }
         let mut calls = Vec::new();
         if reason == "tool_calls" {
-            ensure!(!self.calls.is_empty(), "empty calls");
-            let mut seen = HashSet::new();
-            let mut wire = Vec::new();
-            for (index, c) in self.calls {
-                ensure!(
-                    index == calls.len() as u64 && !c.id.is_empty() && seen.insert(c.id.clone()),
-                    "invalid call id or index"
-                );
-                let args: Value = serde_json::from_str(&c.args).context("unfinished arguments")?;
-                let schema = tools
-                    .as_array()
-                    .and_then(|tools| tools.iter().find(|t| t["function"]["name"] == c.name))
-                    .context("unknown tool")?["function"]
-                    .get("parameters")
-                    .context("missing tool schema")?;
-                ensure!(
-                    args.is_object() && jsonschema::validator_for(schema)?.is_valid(&args),
-                    "invalid arguments for {}",
-                    c.name
-                );
-                wire.push(json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.args}}));
-                calls.push(ToolCall {
-                    id: c.id,
-                    name: c.name,
-                    arguments: args,
-                });
+            match validate_calls(self.calls, tools) {
+                Ok((batch, wire)) => {
+                    calls = batch;
+                    message["tool_calls"] = wire.into();
+                }
+                Err(e) => {
+                    return Ok(Reply {
+                        message: json!({"role":"assistant","content":e.to_string()}),
+                        calls,
+                        finish_reason: "invalid_tool".into(),
+                        usage: self.usage,
+                        timings: self.timings,
+                        metrics: self.metrics,
+                    });
+                }
             }
-            message["tool_calls"] = wire.into();
         } else if reason == "stop" {
             ensure!(self.calls.is_empty(), "tool without tool_calls finish");
             ensure!(
@@ -306,6 +339,18 @@ mod tests {
         );
     }
     #[test]
+    fn malformed_second_call_rejects_whole_batch_but_keeps_usage() {
+        let mut guard = StreamGuard::default();
+        let args = json!({"edits":[]}).to_string();
+        guard.push(&tool(&args), Instant::now()).unwrap();
+        guard.push(&event(json!({"tool_calls":[{"index":1,"id":"next","function":{"name":"edit","arguments":"{}"}}]})),Instant::now()).unwrap();
+        finish(&mut guard, "tool_calls");
+        let r = guard.complete(&tools()).unwrap();
+        assert_eq!(r.finish_reason, "invalid_tool");
+        assert_eq!(r.usage["prompt_tokens"], 30);
+        assert!(r.calls.is_empty());
+    }
+    #[test]
     fn buffered_edits_and_firing_boundary() {
         let edits: Vec<_> = (0..500)
             .map(|i| json!({"from":format!("row-{i}"),"to":format!("new-{i}")}))
@@ -331,7 +376,17 @@ mod tests {
                 None
             );
             finish(&mut g, reason);
-            assert_eq!(g.complete(&tools()).is_ok(), ok)
+            let reply = g.complete(&tools());
+            if reason == "stop" {
+                assert!(reply.is_err());
+                continue;
+            }
+            let r = reply.unwrap();
+            assert_eq!(!r.calls.is_empty(), ok);
+            if !ok {
+                assert_eq!(r.finish_reason, "invalid_tool");
+                assert_eq!(r.usage["completion_tokens"], 5);
+            }
         }
         let mut g = StreamGuard::default();
         g.push(&tool(&args), Instant::now()).unwrap();

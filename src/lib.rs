@@ -1,3 +1,6 @@
+pub mod action_guard;
+pub mod agent;
+pub mod harbor;
 pub mod harbor_bridge;
 pub mod sandbox;
 pub mod scheduler;
@@ -6,4 +9,5 @@ pub mod splash;
 pub mod stream_guard;
 pub mod tools;
 pub mod types;
+pub mod vcm;
 pub mod worktree;
