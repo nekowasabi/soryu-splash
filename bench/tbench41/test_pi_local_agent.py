@@ -159,7 +159,7 @@ class AgentTest(unittest.TestCase):
                 first["max_tokens"],
                 first["thinking_token_budget"],
             ),
-            ("medium", 32768, 6000),
+            ("xhigh", 32768, 24576),
         )
         self.assertEqual(
             (self.context.n_input_tokens, self.context.n_output_tokens), (500, 35)

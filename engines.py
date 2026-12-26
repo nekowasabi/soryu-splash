@@ -27,14 +27,17 @@ MODEL = MUSE
 LEVELS = {
     MODELS[0]: {"off": "none"},
     MODELS[1]: {"off": None, "minimal": None, "medium": None, "max": "max"},
-    MUSE: {"off": None, "minimal": None, "max": "xhigh"},
+    MUSE: {"off": None, "minimal": None, "xhigh": "xhigh"},
 }
 EFFORTS = ("none", "minimal", "low", "medium", "high", "max")
 MUSE_EFFORTS = ("low", "medium", "high", "xhigh")
+# Why: the owner's default (issue #5). Unasked, pi sends medium and Splash runs at low.
+MUSE_EFFORT = "xhigh"
 # Why: at 6000 tokens, 9 of 13 long tasks ended on an answer cut before any text (local-llm-hub PR #60).
 MUSE_LIMITS = {"context": 65536, "output": 32768}
-# Why: Splash closes the reasoning here, so the rest of the output is left for the answer or call.
-MUSE_THINKING = 6000
+# Why: Splash closes the reasoning here, so the last quarter of the output is left for the answer or
+# call. xhigh reasoned for up to 17006 tokens on the 14 practical tasks; 6000 would cut 7 of them.
+MUSE_THINKING = 24576
 # Why: one default upstream for every machine; Studio itself also reaches it (PR #5).
 HUB = "https://mac-studio.tail942aaa.ts.net:8443"
 PI_NPM = "@earendil-works/pi-coding-agent@1.10.0"
@@ -458,6 +461,7 @@ class _Relay(BaseHTTPRequestHandler):
             }
             if model == MUSE:
                 payload["thinking_token_budget"] = MUSE_THINKING
+                effort = effort or MUSE_EFFORT
             if effort:
                 payload["reasoning_effort"] = effort
             # Why: chat pi works through read/bash/edit calls. Without tools upstream, models write the
@@ -647,9 +651,14 @@ def _launch(
         # Why: pi's default 3 retries from 2 s give up in ~14 s; llama-swap was down ~2 min (edf748).
         # 6 from 4 s wait 4+8+16+32+60+60 s (pi caps one wait at 60 s).
         retry = {"maxRetries": 6, "baseDelayMs": 4000, "provider": {"timeoutMs": wait}}
-        (home / "settings.json").write_text(
-            json.dumps({"httpIdleTimeoutMs": 0, "retry": retry})
-        )
+        settings = {
+            "httpIdleTimeoutMs": 0,
+            "retry": retry,
+            # Why: without a default, pi carries muse's xhigh over to the next model on Ctrl+P.
+            "defaultThinkingLevel": "medium",
+            "modelThinkingLevels": {"local/" + MUSE: MUSE_EFFORT},
+        }
+        (home / "settings.json").write_text(json.dumps(settings))
         args = [
             "pi" if sys.platform == "darwin" else os.path.realpath(shutil.which("pi")),
             *(

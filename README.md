@@ -10,15 +10,26 @@ pi（サンドボックス内） ⇔ 中継 engines.py ⇔ llama-swap ⇔ Splash
 
 ## 第一段で変えたこと
 
-どれも `engines.py` の中継にある。1 と 2 は `muse-glimmer` のときだけ効き、ほかのモデルは従来の値のままである。
+どれも `engines.py` にある。1〜3 は `muse-glimmer` のときだけ効き、ほかのモデルは従来の値のままである。
 
-| | 従来 | 設計書 | ここ |
-|---|---:|---:|---:|
-| 1. 思考上限 `thinking_token_budget` | 送らない | 3,000 | **6,000** |
-| 2. 出力上限 `max_tokens` | 6,000 | 16,384 | **32,768** |
-| 3. 要求ごとの計測 | なし | あり | あり |
+| | 従来 | 設計書 | 第一段 | 今 |
+|---|---:|---:|---:|---:|
+| 1. 推論強度 `reasoning_effort` の既定 | medium | 指定なし | medium | **xhigh** |
+| 2. 思考上限 `thinking_token_budget` | 送らない | 3,000 | 6,000 | **24,576** |
+| 3. 出力上限 `max_tokens` | 6,000 | 16,384 | 32,768 | 32,768 |
+| 4. 要求ごとの計測 | なし | あり | あり | あり |
 
-上限を設計書の倍にしたのは、大きくて長く動く作業を前提にするためである。
+出力上限を設計書の倍にしたのは、大きくて長く動く作業を前提にするためである。
+
+### 推論強度
+
+所有者の決定（[issue #5](https://github.com/nekowasabi/soryu-splash/issues/5)）で、既定を xhigh にした。Splash は `xhigh` をそのまま受け付け、モデルには `Reasoning strength: 512` と伝わる（medium は 32、high は 256）。別の段階への読み替えはしていない。
+
+既定は 2 か所で決めている。pi は何もしなければ medium を送るので、pi の設定（`modelThinkingLevels`）で muse-glimmer だけ xhigh にする。強度を送らない OpenCode には、中継が xhigh を補う。補わないと、本番の Splash の既定である low で動く。対話中に Shift+Tab で選んだ強度は、これまでどおりそのまま送る。Ctrl+P でほかのモデルに切り替えると、そのモデルの従来の既定（Qwen は medium、NemoChonk は high）になる。
+
+思考上限を 24,576 に上げたのは、6,000 のままでは xhigh の思考を切るためである。実務 14 問では、上限なしの xhigh の推論が最長 17,006 トークンになり、7 問が 6,000 を超えた。上限を外さなかったのは、推論だけで出力上限を使い切り、本文の無い応答で終わるのを防ぐためである。文脈の残りが 32,768 トークン以上あれば、推論が上限に達しても 8,192 トークンが回答に残る。
+
+会話が長くなって残りがそれを切ると、Splash は思考上限を縮め、回答に残る分は文脈の残りの 4 分の 1 以下になる。残り 16,000 なら 4,000 で、第一段の約 11,600 より少ない。第一段の 13 課題で完了した 1,672 応答のうち、回答がこの分より長かったものは 120 件ある（思考上限 6,000 で同じ計算をすると 50 件）。長い会話で xhigh の推論が上限に達すると、ツール呼び出しが途中で切れるおそれがある。実際にどれだけ起きるかは測っていない。
 
 思考上限に達すると、Splash が推論を閉じて回答へ進ませる。出力上限は推論と回答の合計に掛かる。Splash は出力を「65,536 − 入力」までに切り詰めるので、入力が 32,768 トークンを超えると 32,768 までは出せない。このとき長さ切れになった応答は文脈あふれとして pi に返し、pi に会話を圧縮させる。
 
@@ -50,7 +61,7 @@ bin/soryu --print < 指示.txt       # 標準入力の指示に、ツールな�
 
 ## 測定結果
 
-2026-12-25 に、従来の記録と同じ Terminal-Bench 4.1 の 13 課題を、本番の muse-glimmer で 1 回ずつ動かした。1 課題は 30 分で打ち切った。
+2026-12-25 に、従来の記録と同じ Terminal-Bench 4.1 の 13 課題を、本番の muse-glimmer で 1 回ずつ動かした。1 課題は 30 分で打ち切った。このときの設定は第一段（medium、思考上限 6,000）で、xhigh ではまだ測っていない。
 
 **設計書の合格条件（本文の無い長さ切れで終わる試行が 1 件以下）には届かなかった。** 9 件から 4 件に減ったが、上限を倍にしても途中のトークン切れは起きる。
 
@@ -111,27 +122,31 @@ vllm-deepseek-streaming の従来の原因は推測だったが、同じ課題�
 
 ### 実務 14 問
 
-思考上限で正解数が下がらないかを、推論強度 medium、出力上限 32,768 で 1 回ずつ確かめた。
+推論強度と思考上限を変えて、出力上限 32,768 で 1 回ずつ解かせた。medium の 3 行は第一段の記録、xhigh の 2 行は 2026-12-26 の測定である。
 
-| 思考上限 | 正解 | 上限に達した問題 |
-|---|---:|---:|
-| なし | 12 / 14 | 0（推論は最長 2,969） |
-| 6,000 | 13 / 14 | 0 |
-| 2,000 | 14 / 14 | 3（3 問とも正解） |
+| 推論強度 | 思考上限 | 正解 | 上限に達した問題 | 推論の合計 | 最長の推論 | 所要時間 |
+|---|---:|---:|---:|---:|---:|---:|
+| medium | なし | 12 / 14 | 0 | 21,501 | 2,969 | 225 秒 |
+| medium | 6,000 | 13 / 14 | 0 | 20,600 | 2,969 | 218 秒 |
+| medium | 2,000 | 14 / 14 | 3（3 問とも正解） | 18,995 | 2,000 | 204 秒 |
+| xhigh | なし | 14 / 14 | 0 | 112,938 | 17,006 | 819 秒 |
+| **xhigh** | **24,576** | **14 / 14** | 0 | 112,134 | 19,421 | 823 秒 |
 
-6,000 に達する問題が無いので、設計書の手順どおり、達する問題が出る 2,000 でも測った。正解数は下がらなかった。
+今の設定（最後の行）は全問正解だった。第一段の設定に比べて、推論は 5.4 倍、時間は 3.8 倍になる。同じ 14 問の問題文を `--print` で中継に通すと、`requests.jsonl` の `reasoning_tokens` は 14 問とも増え、合計は 18,030 から 66,095 になった。medium でも 12〜14 問は解けるので、14 問を 1 回ずつ解いた差だけでは、xhigh のほうが正しく解けるとは言えない。
 
-思考上限を送ると、上限に達しない問題でも 14 問中 8 問で回答の長さが変わった。上限なしをもう 1 回測ると、14 問とも前の回と同じ長さと正誤になった。違いは回ごとの揺れではなく、項目を送ったことで生じている。Splash の中で何が変わるのかは調べていない。
+第一段で思考上限 2,000 も測ったのは、6,000 に達する問題が無かったためである。
 
-記録は Mac Studio の `~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-stage1/` と `~/.local/state/local-llm-hub/evidence/j20261225-dac59b/` にある。応答の本文を含むので、このリポジトリには入れない。
+思考上限を送ると、上限に達しない問題でも回答の長さが変わることがある（14 問中、medium では 8 問、xhigh では 9 問）。上限なしの medium をもう 1 回測ると、14 問とも前の回と同じ長さと正誤になった。違いは回ごとの揺れではなく、項目を送ったことで生じている。Splash の中で何が変わるのかは調べていない。
+
+記録は Mac Studio の `~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-stage1/` と `~/.local/state/local-llm-hub/evidence/j20261225-dac59b/`、xhigh の測定は `~/.local/state/local-llm-hub/evidence/j20261225-815b77/` にある。応答の本文を含むものがあるので、このリポジトリには入れない。
 
 
 ## 測り直す
 
-13 課題。止まったら 1 行目のコマンドをジョブ名だけで実行すると、残りから続く。
+13 課題。止まったら 1 行目のコマンドをジョブ名だけで実行すると、残りから続く。設定を変えて測るときは、ジョブ名も変える。
 
 ```sh
-sh bench/tbench41/run.sh tb41-soryu-stage1 --agent-timeout-multiplier 0.0625 \
+sh bench/tbench41/run.sh tb41-soryu-xhigh --agent-timeout-multiplier 0.0625 \
   -i terminal-bench/biped-contact-dynamics \
   -i terminal-bench/foodstuff-beta-activity \
   -i terminal-bench/formal-crypto \
@@ -145,13 +160,14 @@ sh bench/tbench41/run.sh tb41-soryu-stage1 --agent-timeout-multiplier 0.0625 \
   -i terminal-bench/telecom-entity-resolution \
   -i terminal-bench/vf2-speedup-networkx \
   -i terminal-bench/vllm-deepseek-streaming
-python3 bench/tbench41/report.py ~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-stage1 --cuts
+python3 bench/tbench41/report.py ~/.local/state/local-llm-hub/tbench-jobs/tb41-soryu-xhigh --cuts
 ```
 
 実務 14 問。問題と採点は `~/repos/local-llm-hub` から読み込む。起動スクリプトがハブと同じ GPU ロックを取り、一時 Unix ソケットに Splash を起動する。検証コマンドが終了するとサーバーも停止する。接続先は `--socket` または `--port` で明示し、8080 と 5800 は使えない。
 
 ```sh
 scripts/start-splash-soryu.sh --context 262144 -- sh -ec '
+  python3 -B bench/practical.py --socket "$SORYU_SPLASH_SOCKET" --effort xhigh --max-tokens 32768 --budget 24576
   python3 -B bench/practical.py --socket "$SORYU_SPLASH_SOCKET" --model glimmer_1_5 --effort high --stream
   python3 -B bench/concurrency_probe.py --socket "$SORYU_SPLASH_SOCKET" --tokens 32768 --sessions 8 --stream
 '
