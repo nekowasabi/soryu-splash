@@ -121,6 +121,16 @@ impl LocalSandboxExecutor {
             read_only,
         })
     }
+    pub fn trust_root(&self) -> &Path {
+        self.frozen
+            .last()
+            .and_then(|path| path.parent())
+            .unwrap_or(&self.work)
+    }
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
     pub fn work(&self) -> &Path {
         &self.work
     }

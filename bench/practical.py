@@ -130,11 +130,18 @@ def call(args, path, body=None, timeout=3600):
         payload = (
             json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         )
+        headers = {"Content-Type": "application/json"}
+        if (
+            args.socket
+            and args.socket == os.environ.get("SORYU_SOCKET")
+            and os.environ.get("SORYU_TOKEN")
+        ):
+            headers["Authorization"] = "Bearer " + os.environ["SORYU_TOKEN"]
         client.request(
             "POST" if payload else "GET",
             path,
             payload,
-            {"Content-Type": "application/json"},
+            headers,
         )
         with client.getresponse() as response:
             if response.status != 200:

@@ -103,7 +103,7 @@ async fn cancellation_closes_body_and_marks_usage_unknown() {
 async fn retry_is_tail_only_and_fork_inherits_scope() {
     let (_dir, _, _, turn, mut body) = setup();
     let first = body["messages"].clone();
-    intervene(&mut body).unwrap();
+    intervene(&mut body, soryu::splash::RETRIES[0]).unwrap();
     assert_eq!(body["messages"][0], first[0]);
     assert_eq!(body["messages"].as_array().unwrap().len(), 2);
     assert_eq!(body["repetition_penalty"], 1.08);

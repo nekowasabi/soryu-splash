@@ -109,7 +109,7 @@ impl LocalSandboxExecutor {
         ensure!(common == parent.join(".git"), "invalid git metadata");
         let shared = queue(&common);
         let _common = shared.lock().await;
-        let base = parent.join(".worktree");
+        let base = self.work().join(".worktree");
         let dest = base.join(branch);
         ensure!(
             !base.is_symlink() && !dest.try_exists()?,

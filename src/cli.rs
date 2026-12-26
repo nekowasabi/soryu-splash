@@ -1,0 +1,257 @@
+use crate::{
+    agent::{Outcome, Status},
+    contracts,
+    daemon::{self, Endpoint},
+};
+use anyhow::{Context, Result, bail, ensure};
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Incoming, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, IsTerminal, Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::{
+    net::UnixStream,
+    signal::unix::{SignalKind, signal},
+};
+use uuid::Uuid;
+
+pub async fn signal_exit() -> u8 {
+    let mut term = signal(SignalKind::terminate()).expect("signal handler");
+    tokio::select! {_ =tokio::signal::ctrl_c()=>130,_=term.recv()=>143}
+}
+
+impl Endpoint {
+    async fn request(&self, path: &str, payload: Option<Value>) -> Result<Incoming> {
+        let stream = UnixStream::connect(&self.socket).await.with_context(|| {
+            format!(
+                "{} に接続できません。soryu serve の起動を確認してください",
+                self.socket.display()
+            )
+        })?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let body = payload
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        let request = Request::builder()
+            .method(if payload.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header("Host", "localhost")
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .header("Connection", "close")
+            .body(Full::new(Bytes::from(body)))?;
+        let reply = sender.send_request(request).await?;
+        let code = reply.status();
+        if !code.is_success() {
+            let data = Limited::new(reply.into_body(), 4096)
+                .collect()
+                .await
+                .map_err(|e| anyhow::anyhow!("{code} {e}"))?
+                .to_bytes();
+            bail!("{code} {}", String::from_utf8_lossy(&data))
+        }
+        Ok(reply.into_body())
+    }
+    async fn api(&self, path: &str, payload: Option<Value>) -> Result<Value> {
+        let b = self.request(path, payload).await?;
+        let bytes = Limited::new(b, 8 * 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?
+            .to_bytes();
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn message(&self, id: &str, text: String, json_mode: bool, contract: bool) -> Result<u8> {
+        let path = format!("/v1/sessions/{id}/messages");
+        let mut body = self
+            .request(&path, Some(json!({"content":text,"contract":contract})))
+            .await?;
+        let mut buf = BytesMut::new();
+        let mut outcome = None;
+        while let Some(frame) = body.frame().await {
+            let frame = frame?;
+            let Some(data) = frame.data_ref() else {
+                continue;
+            };
+            buf.extend_from_slice(data);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line = buf.split_to(pos + 1);
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                if data.trim_ascii() == b"[DONE]" {
+                    let result: Outcome = outcome.context("終了結果がありません")?;
+                    if !json_mode {
+                        println!("{}", result.text);
+                    }
+                    return Ok(match result.status {
+                        Status::Complete => 0,
+                        Status::Partial | Status::Blocked => 2,
+                    });
+                }
+                let event: Value = serde_json::from_slice(data)?;
+                if json_mode {
+                    println!("{event}");
+                }
+                match event["type"].as_str() {
+                    Some("error") => bail!("{}", event["message"].as_str().unwrap_or("内部エラー")),
+                    Some("result") => {
+                        outcome = Some(serde_json::from_value(event["data"].clone())?)
+                    }
+                    Some("tool_start") if !json_mode && io::stderr().is_terminal() => {
+                        eprintln!("[{}]", event["data"]["name"].as_str().unwrap_or("tool"))
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(buf.len() <= 8 * 1024 * 1024, "oversized event");
+        }
+        bail!("SSE が終了通知の前に切断されました")
+    }
+}
+
+pub const HELP: &str = "soryu serve [--root DIR] [--splash-socket PATH]\nsoryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]\nsoryu --print < 指示.txt\nsoryu code-N  (1〜15)\n接続には SORYU_HOME または SORYU_SOCKET と SORYU_TOKEN を使用します。";
+
+fn input() -> Result<String> {
+    let mut prompt = String::new();
+    io::stdin()
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut prompt)?;
+    ensure!(
+        prompt.len() <= 1024 * 1024 && !prompt.trim().is_empty(),
+        "入力が空または長すぎます"
+    );
+    Ok(prompt)
+}
+
+pub async fn run(args: Vec<String>) -> Result<u8> {
+    let server = args.first().is_some_and(|a| a == "serve");
+    let mut args = args.into_iter().skip(usize::from(server));
+    let mut root = env::current_dir()?;
+    let mut splash = env::var_os("SORYU_SPLASH_SOCKET").map(PathBuf::from);
+    let (mut json_mode, mut contract, mut print) = (false, false, false);
+    let (mut resume, mut session, mut prompt) = (None, None, None);
+    let mut effort = "high".to_owned();
+    let mut priority = "normal".to_owned();
+    let mut reasoning = "keep_recent_reasoning".to_owned();
+    let mut legacy = false;
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().with_context(|| format!("{arg} の値が必要です"));
+        match arg.as_str() {
+            "--root" if server => root = value()?.into(),
+            "--splash-socket" if server => splash = Some(value()?.into()),
+            "--mode" if !server => {
+                ensure!(value()? == "json", "--mode json のみ指定可能です");
+                json_mode = true;
+            }
+            "--effort" if !server => effort = value()?,
+            "--priority" if !server => priority = value()?,
+            "--reasoning" if !server => reasoning = value()?,
+            "--resume" if !server => resume = Some(Uuid::parse_str(&value()?)?.to_string()),
+            "--session-id" if !server => session = Some(Uuid::parse_str(&value()?)?.to_string()),
+            "-p" if !server && prompt.is_none() => prompt = Some(value()?),
+            "--print" if !server => print = true,
+            "--engine" if !server => {
+                ensure!(value()? == "pi", "unsupported legacy engine");
+                legacy = true;
+            }
+            "--port" if !server => {
+                value()?.parse::<u16>()?;
+                legacy = true;
+            }
+            task if !server && prompt.is_none() && task.starts_with("code-") => {
+                contracts::number(task)?;
+                contract = true;
+                prompt = Some(task.into())
+            }
+            _ => bail!("不明な引数 {arg}"),
+        }
+    }
+    ensure!(
+        !legacy || contract,
+        "--engine と --port は code-N 互換用です"
+    );
+    ensure!(
+        resume.is_none() || session.is_none(),
+        "--resume と --session-id は同時指定できません"
+    );
+    let endpoint = Endpoint::load(server)?;
+    if server {
+        let socket = splash.context("SORYU_SPLASH_SOCKET または --splash-socket が必要です")?;
+        daemon::serve(endpoint, &root, &socket).await?;
+        return Ok(0);
+    }
+    if print {
+        ensure!(
+            prompt.is_none() && resume.is_none() && session.is_none(),
+            "--print は標準入力用です"
+        );
+        let body =
+            json!({"messages":[{"role":"user","content":input()?}],"reasoning_effort":effort});
+        let v = endpoint.api("/v1/chat/completions", Some(body)).await?;
+        let c = &v["choices"][0];
+        ensure!(c["finish_reason"] == "stop", "incomplete response");
+        if json_mode {
+            println!("{v}")
+        } else {
+            println!(
+                "{}",
+                c["message"]["content"].as_str().context("empty response")?
+            )
+        }
+        return Ok(0);
+    }
+    if prompt.is_none() && !io::stdin().is_terminal() {
+        prompt = Some(input()?)
+    }
+    let info = if let Some(id) = resume {
+        endpoint.api(&format!("/v1/sessions/{id}"), None).await?
+    } else {
+        let options = json!({"workdir":root,"session_id":session,"priority":priority,"effort":effort,"reasoning":reasoning});
+        endpoint.api("/v1/sessions", Some(options)).await?
+    };
+    let id = info["id"].as_str().context("missing session")?;
+    if !json_mode && !contract {
+        eprintln!("soryu --resume {id}")
+    }
+    let interactive = prompt.is_none();
+    let mut last = 0;
+    loop {
+        let line = if let Some(text) = prompt.take() {
+            text
+        } else {
+            eprint!("soryu> ");
+            io::stderr().flush()?;
+            let mut text = String::new();
+            if io::stdin().read_line(&mut text)? == 0 || text.trim() == "/exit" {
+                return Ok(last);
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            text
+        };
+        last = tokio::select! {
+            r=endpoint.message(id,line,json_mode,contract)=>r?,
+            exit=signal_exit()=>{
+                let _=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
+                return Ok(exit)
+            }
+        };
+        if !interactive {
+            return Ok(last);
+        }
+    }
+}

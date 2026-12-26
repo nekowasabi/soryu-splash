@@ -1,0 +1,635 @@
+use crate::{
+    agent::{Agent, History, Outcome, ReasoningPolicy, Session, Snapshot, Status},
+    contracts,
+    sandbox::{LocalSandboxExecutor, allowed},
+    skills::{self, Catalog},
+    splash::{InferenceBackend, Splash},
+    tasks::{Approval, Events, GatedTools, Workers, forward},
+    types::{Effort, HistoryVersion, Priority, SessionId, TurnEnvelope},
+    vcm::{SegmentRef, VcmStore},
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path as Param, Request, State},
+    http::{StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
+    response::{IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    env, fs,
+    io::Write,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    net::UnixListener,
+    sync::{Mutex as AsyncMutex, mpsc::unbounded_channel},
+};
+use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub struct Endpoint {
+    pub home: PathBuf,
+    pub socket: PathBuf,
+    pub token: String,
+}
+impl Endpoint {
+    pub fn load(server: bool) -> Result<Self> {
+        let home = env::var_os("SORYU_HOME").map(PathBuf::from).unwrap_or(
+            env::home_dir()
+                .context("no home")?
+                .join(".local/state/soryu"),
+        );
+        if server && !home.try_exists()? {
+            fs::create_dir_all(&home)?;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        }
+        let home = home
+            .canonicalize()
+            .context("soryu serve を起動してください")?;
+        ensure!(
+            home.is_dir() && home.metadata()?.permissions().mode() & 0o077 == 0,
+            "SORYU_HOME must be private (0700)"
+        );
+        let file = home.join("token");
+        let token = if let Ok(value) = env::var("SORYU_TOKEN") {
+            value
+        } else if server && !file.try_exists()? {
+            let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(file)?;
+            f.write_all(value.as_bytes())?;
+            value
+        } else {
+            fs::read_to_string(file)?.trim().to_owned()
+        };
+        ensure!(
+            token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
+            "bad SORYU_TOKEN"
+        );
+        let socket = env::var_os("SORYU_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("api.sock"));
+        Ok(Self {
+            home,
+            socket,
+            token,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    workdir: PathBuf,
+    history: History,
+    refs: Vec<SegmentRef>,
+}
+struct Entry {
+    session: Arc<Session>,
+    tools: GatedTools,
+    serial: AsyncMutex<()>,
+    cancel: Mutex<CancellationToken>,
+}
+impl Entry {
+    fn info(&self) -> Value {
+        let h = self.session.snapshot().history;
+        json!({"id":h.id,"history_version":h.version,"workdir":self.tools.local.work(),"effort":h.effort,"priority":h.priority})
+    }
+}
+struct Service {
+    agent: Arc<Agent<Splash>>,
+    global: Arc<Catalog>,
+    root: PathBuf,
+    data: PathBuf,
+    secret: blake3::Hash,
+    hook: Option<PathBuf>,
+    sessions: Mutex<HashMap<String, Arc<Entry>>>,
+    contracts: AsyncMutex<()>,
+}
+type Shared = Arc<Service>;
+
+impl Service {
+    fn local(&self, work: &Path) -> Result<LocalSandboxExecutor> {
+        let work = allowed(work)?;
+        ensure!(
+            work.starts_with(&self.root) && !self.data.starts_with(&work),
+            "workdir outside authorized root"
+        );
+        LocalSandboxExecutor::new(&work, &env::current_exe()?, &self.global, false)
+    }
+    fn scope(&self, local: &LocalSandboxExecutor) -> String {
+        blake3::keyed_hash(
+            self.secret.as_bytes(),
+            local.trust_root().as_os_str().as_encoded_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    }
+    fn save(&self, e: &Entry) -> Result<()> {
+        let snap = e.session.snapshot();
+        let path = self.data.join(format!("{}.json", snap.history.id.0));
+        let mut temp = tempfile::NamedTempFile::new_in(&self.data)?;
+        let saved = Saved {
+            workdir: e.tools.local.work().to_path_buf(),
+            history: snap.history,
+            refs: snap.memory.refs(),
+        };
+        serde_json::to_writer(&mut temp, &saved)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    }
+    fn entry(&self, local: LocalSandboxExecutor, session: Session) -> Arc<Entry> {
+        Arc::new(Entry {
+            session: Arc::new(session),
+            tools: GatedTools {
+                local,
+                hook: self.hook.clone(),
+            },
+            serial: AsyncMutex::new(()),
+            cancel: Mutex::new(CancellationToken::new()),
+        })
+    }
+    fn insert(&self, local: LocalSandboxExecutor, session: Session) -> Result<Arc<Entry>> {
+        let id = session.snapshot().history.id.0;
+        let mut sessions = self.sessions.lock().unwrap();
+        ensure!(
+            !sessions.contains_key(&id) && !self.data.join(format!("{id}.json")).try_exists()?,
+            "session already exists"
+        );
+        let entry = self.entry(local, session);
+        self.save(&entry)?;
+        sessions.insert(id, entry.clone());
+        Ok(entry)
+    }
+    fn find(&self, id: &str) -> Result<Arc<Entry>> {
+        Uuid::parse_str(id)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(entry) = sessions.get(id) {
+            return Ok(entry.clone());
+        }
+        let saved: Saved =
+            serde_json::from_reader(fs::File::open(self.data.join(format!("{id}.json")))?)?;
+        let local = self.local(&saved.workdir)?;
+        ensure!(
+            saved.history.id.0 == id && saved.history.salt == self.scope(&local),
+            "session scope mismatch"
+        );
+        let memory = VcmStore::open(&self.data, saved.history.id.clone(), saved.refs)?;
+        let e = self.entry(
+            local,
+            Session::restore(Snapshot {
+                history: saved.history,
+                memory,
+            }),
+        );
+        sessions.insert(id.to_owned(), e.clone());
+        Ok(e)
+    }
+}
+
+fn error(code: StatusCode, e: impl std::fmt::Display) -> Response {
+    (code, Json(json!({"error":{"message":e.to_string()}}))).into_response()
+}
+async fn auth(State(s): State<Shared>, request: Request, next: Next) -> Response {
+    let bearer = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    if !bearer.is_some_and(|key| blake3::hash(key.as_bytes()) == s.secret) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    next.run(request).await
+}
+
+#[derive(Deserialize)]
+struct Create {
+    workdir: PathBuf,
+    session_id: Option<String>,
+    #[serde(default)]
+    effort: Effort,
+    #[serde(default)]
+    priority: Priority,
+    #[serde(default)]
+    reasoning: ReasoningPolicy,
+    #[serde(default)]
+    require_verification: bool,
+}
+async fn create(State(s): State<Shared>, Json(req): Json<Create>) -> Response {
+    let result = (|| -> Result<Value> {
+        let local = s.local(&req.workdir)?;
+        let id = if let Some(id) = req.session_id {
+            Uuid::parse_str(&id)?
+        } else {
+            Uuid::new_v4()
+        };
+        let mut history = History::new(
+            SessionId(id.to_string()),
+            s.scope(&local),
+            vec![json!({"role":"system","content":skills::head(&s.global)})],
+        );
+        history.effort = req.effort;
+        history.priority = req.priority;
+        history.reasoning = req.reasoning;
+        history.require_verification = req.require_verification;
+        Ok(s.insert(local, Session::new(history, &s.data)?)?.info())
+    })();
+    match result {
+        Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+async fn list(State(s): State<Shared>) -> Response {
+    let entries = match fs::read_dir(&s.data) {
+        Ok(dir) => dir,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let mut ids = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "json" {
+                return None;
+            }
+            Some(
+                Uuid::parse_str(path.file_stem()?.to_str()?)
+                    .ok()?
+                    .to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    ids.sort();
+    Json(json!({"sessions":ids})).into_response()
+}
+async fn info(State(s): State<Shared>, Param(id): Param<String>) -> Response {
+    match s.find(&id) {
+        Ok(e) => Json(e.info()).into_response(),
+        Err(_) => error(StatusCode::NOT_FOUND, "session not found"),
+    }
+}
+#[derive(Deserialize)]
+struct Fork {
+    history_version: HistoryVersion,
+}
+async fn fork(
+    State(s): State<Shared>,
+    Param(id): Param<String>,
+    Json(req): Json<Fork>,
+) -> Response {
+    let Ok(parent) = s.find(&id) else {
+        return error(StatusCode::NOT_FOUND, "session not found");
+    };
+    let snap = parent.session.snapshot();
+    let result = snap
+        .fork(SessionId(Uuid::new_v4().to_string()), req.history_version)
+        .and_then(|child| s.insert(parent.tools.local.clone(), Session::restore(child)));
+    match result {
+        Ok(e) => (StatusCode::CREATED, Json(e.info())).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e),
+    }
+}
+async fn cancel(State(s): State<Shared>, Param(id): Param<String>) -> Response {
+    let Ok(e) = s.find(&id) else {
+        return error(StatusCode::NOT_FOUND, "session not found");
+    };
+    let mut current = e.cancel.lock().unwrap();
+    current.cancel();
+    *current = CancellationToken::new();
+    Json(json!({"cancelled":true})).into_response()
+}
+
+pub(crate) fn stream(rx: tokio::sync::mpsc::UnboundedReceiver<Value>) -> Response {
+    Sse::new(UnboundedReceiverStream::new(rx).map(|v| {
+        let data = if v.is_null() {
+            "[DONE]".into()
+        } else {
+            v.to_string()
+        };
+        Ok::<_, Infallible>(Event::default().data(data))
+    }))
+    .into_response()
+}
+#[derive(Deserialize)]
+struct Message {
+    content: String,
+    base_version: Option<HistoryVersion>,
+    #[serde(default)]
+    contract: bool,
+}
+
+async fn drive(
+    s: Shared,
+    e: Arc<Entry>,
+    req: Message,
+    cancel: CancellationToken,
+    tx: Events,
+) -> Result<Outcome> {
+    let _lock = tokio::select! {
+        _=cancel.cancelled()=>anyhow::bail!("cancelled"),
+        lock=e.serial.lock()=>lock,
+    };
+    let h = e.session.snapshot().history;
+    ensure!(
+        req.base_version.is_none_or(|v| v == h.version),
+        "stale history version"
+    );
+    ensure!(!req.content.trim().is_empty(), "empty message");
+    let _ = tx.send(json!({"type":"session","data":e.info()}));
+    if req.contract {
+        let _contract = s.contracts.lock().await;
+        let mut turn = TurnEnvelope::new(h.id.clone(), h.version, 0, h.salt.clone());
+        let (status, text) = contracts::run(
+            &s.agent,
+            &e.tools.local,
+            &req.content,
+            &mut turn,
+            &cancel,
+            &mut forward(tx),
+        )
+        .await?;
+        return Ok(Outcome {
+            session_id: h.id,
+            version: h.version,
+            status,
+            text,
+        });
+    }
+    let project = e.tools.local.catalog().await?;
+    let command = project
+        .command(&req.content)
+        .or_else(|| s.global.command(&req.content));
+    let expanded = e
+        .tools
+        .local
+        .prompt(&s.global, &project, &req.content)
+        .await?;
+    let text = if h.messages.len() == 1 {
+        format!(
+            "Working directory: {}\nProject skills:\n{}\n{}",
+            e.tools.local.work().display(),
+            project.advertised(),
+            expanded
+        )
+    } else {
+        expanded
+    };
+    e.session.append("user", text).await;
+    s.save(&e)?;
+    let workers = Workers {
+        agent: s.agent.clone(),
+        global: s.global.clone(),
+        parent: e.session.clone(),
+        tools: e.tools.clone(),
+        cancel: cancel.clone(),
+        events: tx.clone(),
+        pending: AsyncMutex::new(Default::default()),
+    };
+    let result = match command.map(|c| c.name.as_str()) {
+        Some(mode @ ("arena" | "interrogate")) => {
+            let task = req
+                .content
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, t)| t);
+            workers.group(mode, task).await
+        }
+        _ => {
+            s.agent
+                .run(
+                    &e.session,
+                    &workers,
+                    None,
+                    &cancel,
+                    &mut forward(tx.clone()),
+                )
+                .await
+        }
+    };
+    let remaining = workers.collect().await;
+    s.save(&e)?;
+    match result {
+        Err(err) if err.is::<Approval>() => Ok(Outcome {
+            status: Status::Blocked,
+            session_id: h.id,
+            version: e.session.snapshot().history.version,
+            text: err.to_string(),
+        }),
+        other => {
+            let mut outcome = other?;
+            let children = remaining?;
+            if !children.is_empty() {
+                if children.iter().any(|c| c["status"] != "complete") {
+                    outcome.status = Status::Partial;
+                }
+                outcome.text += &format!("\n{}", serde_json::to_string(&children)?);
+            }
+            Ok(outcome)
+        }
+    }
+}
+async fn messages(
+    State(s): State<Shared>,
+    Param(id): Param<String>,
+    Json(req): Json<Message>,
+) -> Response {
+    let Ok(e) = s.find(&id) else {
+        return error(StatusCode::NOT_FOUND, "session not found");
+    };
+    let cancel = e.cancel.lock().unwrap().child_token();
+    let (tx, rx) = unbounded_channel();
+    tokio::spawn(async move {
+        let task = drive(s, e, req, cancel.clone(), tx.clone());
+        tokio::pin!(task);
+        let result = tokio::select! {
+            res=&mut task=>res,
+            _=tx.closed()=>{cancel.cancel();task.await}
+        };
+        let event = match result {
+            Ok(out) => json!({"type":"result","data":out}),
+            Err(e) => json!({"type":"error","message":e.to_string()}),
+        };
+        let _ = tx.send(event);
+        let _ = tx.send(Value::Null);
+    });
+    stream(rx)
+}
+
+pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()> {
+    let root = allowed(root)?;
+    ensure!(
+        !endpoint.home.starts_with(&root) && !root.starts_with(&endpoint.home),
+        "private state and workspace must be separate"
+    );
+    let secret = blake3::hash(endpoint.token.as_bytes());
+    let scope = blake3::keyed_hash(secret.as_bytes(), root.as_os_str().as_encoded_bytes());
+    let data = endpoint.home.join(scope.to_hex().as_str());
+    fs::create_dir_all(&data)?;
+    let lock = fs::File::create(endpoint.home.join("daemon.lock"))?;
+    lock.try_lock()
+        .context("another daemon holds this state directory")?;
+    if let Ok(meta) = endpoint.socket.symlink_metadata() {
+        ensure!(
+            meta.file_type().is_socket()
+                && endpoint.socket.parent() == Some(endpoint.home.as_path())
+                && tokio::net::UnixStream::connect(&endpoint.socket)
+                    .await
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "address in use"
+        );
+        fs::remove_file(&endpoint.socket)?;
+    }
+    let mut hook = env::var_os("SORYU_PRE_TOOL_USE").map(PathBuf::from);
+    if let Some(path) = &hook {
+        ensure!(
+            path.is_absolute() && !path.canonicalize()?.starts_with(&root),
+            "hook must be trusted and outside the worktree"
+        );
+        hook = Some(path.canonicalize()?);
+    }
+    let service = Arc::new(Service {
+        agent: Arc::new(Agent::new(Splash::new(splash))),
+        root,
+        data,
+        secret,
+        hook,
+        global: Arc::new(Catalog::global()?),
+        sessions: Mutex::new(HashMap::new()),
+        contracts: AsyncMutex::new(()),
+    });
+    let app = Router::new()
+        .route("/v1/sessions", post(create).get(list))
+        .route("/v1/sessions/{id}", get(info))
+        .route("/v1/sessions/{id}/fork", post(fork))
+        .route("/v1/sessions/{id}/messages", post(messages))
+        .route("/v1/sessions/{id}/cancel", post(cancel))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(service.clone(), auth))
+        .with_state(service);
+    let socket = UnixListener::bind(&endpoint.socket)?;
+    fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o600))?;
+    use std::os::unix::fs::MetadataExt;
+    let inode = endpoint.socket.symlink_metadata()?.ino();
+    eprintln!("soryu ready: {}", endpoint.socket.display());
+    let result = axum::serve(socket, app)
+        .with_graceful_shutdown(async {
+            crate::cli::signal_exit().await;
+        })
+        .await;
+    if endpoint
+        .socket
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket() && m.ino() == inode)
+    {
+        fs::remove_file(endpoint.socket)?;
+    }
+    result?;
+    Ok(())
+}
+
+async fn completion(
+    s: Shared,
+    mut body: Value,
+    tx: Option<&Events>,
+    token: &CancellationToken,
+) -> Result<Value> {
+    ensure!(
+        body.is_object() && body["messages"].is_array(),
+        "expected chat messages"
+    );
+    let max = body
+        .get("max_tokens")
+        .map_or(Some(16384), Value::as_u64)
+        .context("bad output limit")?;
+    ensure!((1..=16384).contains(&max), "output limit exceeded");
+    let salt = blake3::keyed_hash(
+        s.secret.as_bytes(),
+        body["cache_salt"].as_str().unwrap_or("chat").as_bytes(),
+    )
+    .to_hex()
+    .to_string();
+    body["cache_salt"] = salt.clone().into();
+    if body["reasoning_effort"].is_null() {
+        body["reasoning_effort"] = "high".into();
+    }
+    let priority = if body["priority"].is_null() {
+        Priority::Normal
+    } else {
+        serde_json::from_value(body["priority"].clone())?
+    };
+    let input = s.agent.backend.count(&body).await?;
+    ensure!(input <= crate::vcm::WINDOW - max as u32, "input too long");
+    let _budget = s.agent.scheduler.admit(input, max as u32).await?;
+    let _lane = s.agent.scheduler.acquire(priority).await;
+    let id = Uuid::new_v4().to_string();
+    let mut turn = TurnEnvelope::new(SessionId(id.clone()), HistoryVersion(0), 1, salt);
+    let chunk = |delta: Value, reason: Value| json!({"id":id,"object":"chat.completion.chunk","model":"glimmer_1_5","choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+    if let Some(sender) = tx {
+        let _ = sender.send(chunk(json!({"role":"assistant"}), Value::Null));
+    }
+    let mut send = |e: crate::splash::Event| {
+        if let Some(sender) = tx
+            && e.kind == "text"
+        {
+            let _ = sender.send(chunk(json!({"content":e.data}), Value::Null));
+        }
+    };
+    let include = body["stream_options"]["include_usage"] == true;
+    let reply = s
+        .agent
+        .backend
+        .infer(body, &mut turn, token, &mut send)
+        .await?;
+    ensure!(reply.finish_reason != "invalid_tool", "invalid tool call");
+    if let Some(sender) = tx {
+        if let Some(mut calls) = reply.message["tool_calls"].as_array().cloned() {
+            for (i, c) in calls.iter_mut().enumerate() {
+                c["index"] = i.into()
+            }
+            let _ = sender.send(chunk(json!({"tool_calls":calls}), Value::Null));
+        }
+        let mut last = chunk(json!({}), reply.finish_reason.into());
+        last["timings"] = reply.timings;
+        let _ = sender.send(last);
+        if include {
+            let _=sender.send(json!({"id":id,"object":"chat.completion.chunk","model":"glimmer_1_5","choices":[],"usage":reply.usage,"metrics":reply.metrics}));
+        }
+        return Ok(Value::Null);
+    }
+    Ok(
+        json!({"id":id,"object":"chat.completion","model":"glimmer_1_5","choices":[{"index":0,"message":reply.message,"finish_reason":reply.finish_reason}],"usage":reply.usage,"timings":reply.timings,"metrics":reply.metrics}),
+    )
+}
+
+async fn chat(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
+    let cancel = CancellationToken::new();
+    if body["stream"] != true {
+        return match completion(s, body, None, &cancel).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => error(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    let (tx, rx) = unbounded_channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _=tx.closed()=>cancel.cancel(),
+            r=completion(s,body,Some(&tx),&cancel)=>{
+                if let Err(e)=r{let _=tx.send(json!({"error":{"message":e.to_string()}}));}
+                let _=tx.send(Value::Null);
+            }
+        }
+    });
+    stream(rx)
+}

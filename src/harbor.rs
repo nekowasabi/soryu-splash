@@ -7,7 +7,7 @@ use crate::{
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
-use std::{env, process::ExitCode, time::Duration};
+use std::{env, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
@@ -18,7 +18,7 @@ struct Trial {
     instruction: String,
 }
 
-pub async fn run() -> Result<ExitCode> {
+pub async fn run() -> Result<u8> {
     let input: Trial = serde_json::from_reader(std::io::stdin().lock())?;
     let scope = blake3::hash(input.token.as_bytes()).to_hex().to_string();
     let bridge = HarborBridgeExecutor::new(input.port, input.token)?;
@@ -53,9 +53,5 @@ pub async fn run() -> Result<ExitCode> {
         Err(_) => Status::Partial,
     };
     println!("{}", json!({"kind":"outcome","data":{"status":status}}));
-    Ok(if status == Status::Complete {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(2)
-    })
+    Ok(if status == Status::Complete { 0 } else { 2 })
 }

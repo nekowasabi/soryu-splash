@@ -29,6 +29,15 @@ pub enum Action {
 }
 
 impl ActionLoopGuard {
+    pub(crate) fn unexecuted(&mut self, id: SegmentId) {
+        if self
+            .history
+            .back()
+            .is_some_and(|last| last.source == id && !last.refused)
+        {
+            self.history.pop_back();
+        }
+    }
     pub fn check(
         &mut self,
         turn: u64,
