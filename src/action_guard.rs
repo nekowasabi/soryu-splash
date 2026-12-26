@@ -21,6 +21,8 @@ struct Seen {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct ActionLoopGuard {
     history: VecDeque<Seen>,
+    #[serde(skip)]
+    started: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -29,6 +31,20 @@ pub enum Action {
 }
 
 impl ActionLoopGuard {
+    pub(crate) fn begin_request(&mut self, turn: u64) {
+        self.started = turn;
+        self.history
+            .retain(|hit| turn.saturating_sub(hit.turn) < 12);
+    }
+    pub(crate) fn unexecuted(&mut self, id: SegmentId) {
+        if self
+            .history
+            .back()
+            .is_some_and(|last| last.source == id && !last.refused)
+        {
+            self.history.pop_back();
+        }
+    }
     pub fn check(
         &mut self,
         turn: u64,
@@ -46,13 +62,27 @@ impl ActionLoopGuard {
                 .to_string(),
             tree,
         };
-        self.history
-            .retain(|item| turn.saturating_sub(item.turn) < 12);
+        let recent = |item: &Seen| turn.saturating_sub(item.turn) < 12;
+        // Why: Instead of forgetting executed calls after 12 turns, retain them for sparse cycles until the request or tree changes.
+        self.history.retain(|item| {
+            item.key.tree == key.tree
+                && (recent(item) || (!item.refused && item.turn >= self.started))
+        });
         let mut prior = self.history.iter().rev().filter(|hit| hit.key == key);
         let mut action = Action::Run;
         let mut source = next;
-        if let Some(last) = prior.next()
-            && (self.history.back().is_some_and(|v| v.key == key) || prior.next().is_some())
+        let consecutive = self
+            .history
+            .back()
+            .is_some_and(|v| v.key == key && recent(v));
+        let frequent = prior.clone().filter(|v| recent(v)).nth(1).is_some();
+        let sparse = prior
+            .clone()
+            .filter(|v| v.turn >= self.started && !v.refused)
+            .nth(2)
+            .is_some();
+        if (consecutive || frequent || sparse)
+            && let Some(last) = prior.next()
         {
             source = last.source;
             action = Action::Block {
@@ -150,6 +180,53 @@ mod tests {
                 Action::Run
             );
         }
+    }
+    #[test]
+    fn sparse_unchanged_loops_are_bounded() {
+        let mut guard = ActionLoopGuard::default();
+        let mut executed = 0;
+        for i in [93, 101, 109, 114, 136, 141, 155, 160, 180, 185] {
+            guard.check(
+                i - 1,
+                "read",
+                &json!({"path":format!("file{i}")}),
+                "same".into(),
+                SegmentId(i as u32 - 1),
+            );
+            let action = guard.check(
+                i,
+                "bash",
+                &json!({"command":"inspect"}),
+                "same".into(),
+                SegmentId(i as u32),
+            );
+            if action == Action::Run {
+                executed += 1
+            }
+        }
+        assert_eq!(executed, 3);
+        let mut next = guard.clone();
+        next.begin_request(200);
+        assert_eq!(
+            next.check(
+                200,
+                "bash",
+                &json!({"command":"inspect"}),
+                "same".into(),
+                SegmentId(200)
+            ),
+            Action::Run
+        );
+        assert_eq!(
+            guard.check(
+                186,
+                "bash",
+                &json!({"command":"inspect"}),
+                "changed".into(),
+                SegmentId(186)
+            ),
+            Action::Run
+        );
     }
     #[test]
     fn window_and_non_adjacent_reads() {

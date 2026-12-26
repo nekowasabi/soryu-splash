@@ -1,0 +1,14 @@
+{"task": "freecad-platform-drawing", "attempt": 0, "data": {"escalate": false, "name": "bash", "source": 78}, "kind": "blocked_repeat", "turn": 97}
+{"task": "gsea-proteomics", "attempt": 0, "data": {"disconnect_ms": 0.006375, "settle_ms": 58.262084, "trip": "repetition", "usage_incomplete": true}, "kind": "guard", "turn": 18}
+{"task": "gsea-proteomics", "attempt": 1, "data": null, "kind": "retry_accepted", "turn": 18}
+{"task": "ks-solver-cpp", "attempt": 0, "data": {"disconnect_ms": 0.005875, "settle_ms": 41.821458, "trip": "repetition", "usage_incomplete": true}, "kind": "guard", "turn": 4}
+{"task": "ks-solver-cpp", "attempt": 1, "data": null, "kind": "retry_accepted", "turn": 4}
+{"task": "roy-polymorph-cn", "attempt": 0, "data": {"escalate": false, "name": "bash", "source": 24}, "kind": "blocked_repeat", "turn": 25}
+{"task": "sound-change-cascade", "attempt": 0, "data": {"disconnect_ms": 0.006333, "settle_ms": 41.303875, "trip": "repetition", "usage_incomplete": true}, "kind": "guard", "turn": 9}
+{"task": "sound-change-cascade", "attempt": 1, "data": null, "kind": "retry_accepted", "turn": 9}
+{"task": "sound-change-cascade", "attempt": 0, "data": {"disconnect_ms": 0.007291, "settle_ms": 50.282292, "trip": "repetition", "usage_incomplete": true}, "kind": "guard", "turn": 41}
+{"task": "sound-change-cascade", "attempt": 1, "data": null, "kind": "retry_accepted", "turn": 41}
+{"task": "sound-change-cascade", "attempt": 1, "data": {"disconnect_ms": 0.009125, "settle_ms": 2.437583, "trip": "repetition", "usage_incomplete": true}, "kind": "guard", "turn": 41}
+{"task": "sound-change-cascade", "attempt": 2, "data": null, "kind": "retry_accepted", "turn": 41}
+{"task": "sound-change-cascade", "attempt": 2, "data": {"disconnect_ms": 0.006042, "settle_ms": 49.705541, "trip": "repetition", "usage_incomplete": true}, "kind": "guard", "turn": 41}
+{"task": "sound-change-cascade", "attempt": 2, "data": {"reason": "repetition"}, "kind": "memory_rebuild", "turn": 41}

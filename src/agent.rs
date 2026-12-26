@@ -72,6 +72,11 @@ impl History {
         }
         body
     }
+    pub(crate) fn retain_interventions(&mut self, turn: &TurnEnvelope) {
+        for note in crate::splash::RETRIES.iter().take(turn.attempt_id as usize) {
+            self.instruct(note);
+        }
+    }
     fn instruct(&mut self, text: &str) {
         self.messages
             .push(json!({"role":"user","content":text,"internal":true}))
@@ -113,10 +118,22 @@ impl Session {
             committed: RwLock::new(snapshot),
         }
     }
+    pub(crate) fn next_turn(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.committed.read().unwrap().clone()
     }
-    fn commit(&self, s: &mut Snapshot) {
+    pub(crate) async fn append(&self, role: &str, content: String) {
+        let _lock = self.serial.lock().await;
+        let mut s = self.snapshot();
+        s.history
+            .messages
+            .push(json!({"role":role,"content":content}));
+        self.commit(&mut s);
+    }
+    pub(crate) fn commit(&self, s: &mut Snapshot) {
+        s.history.turn = self.next.load(Ordering::Relaxed);
         s.history.version.0 += 1;
         *self.committed.write().unwrap() = s.clone();
     }
@@ -163,7 +180,7 @@ impl<B: InferenceBackend> Agent<B> {
         }
     }
 
-    async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         h: &mut History,
         defs: &[Value],
@@ -196,6 +213,7 @@ impl<B: InferenceBackend> Agent<B> {
             guard=session.serial.lock()=>guard
         };
         let mut s = session.snapshot();
+        s.history.guard.begin_request(s.history.turn + 1);
         if let Some(text) = prompt {
             s.history
                 .messages
@@ -205,9 +223,15 @@ impl<B: InferenceBackend> Agent<B> {
         defs.extend(vcm::definitions());
         defs.extend(tools.extra_tools());
         let mut progress = Progress::default();
-        for _ in 0..self.max_turns {
+        let mut turns = 0;
+        loop {
+            // Why: Instead of imposing both limits, use the trial deadline when given so quick turns can consume the available time.
+            if self.deadline.is_none() && turns >= self.max_turns {
+                return Ok(s.outcome(Status::Partial, "turn limit reached"));
+            }
+            turns += 1;
             let h = &mut s.history;
-            h.turn = session.next.fetch_add(1, Ordering::Relaxed) + 1;
+            h.turn = session.next_turn();
             let mut turn = TurnEnvelope::new(h.id.clone(), h.version, h.turn, h.salt.clone());
             if let Some(deadline) = self.deadline {
                 let seconds = deadline
@@ -240,19 +264,43 @@ impl<B: InferenceBackend> Agent<B> {
                     _=cancel.cancelled()=>bail!("cancelled"),
                     result=pending=>result?
                 };
-                self.backend
-                    .infer(body, &mut turn, cancel, observer)
-                    .await?
+                self.backend.infer(body, &mut turn, cancel, observer).await
             };
-            if reply.finish_reason == "invalid_tool" {
+            let reply = match reply {
+                Err(e)
+                    if e.is::<crate::splash::RepeatedGeneration>()
+                        && !progress.rebuilt
+                        && h.messages.len() > 2 =>
+                {
+                    progress.rebuilt = true;
+                    progress.penalty = true;
+                    WorkingMemory::rebuild(&mut h.messages, &h.todos);
+                    h.instruct("Do not reproduce long sequences. Inspect the workspace and use a program to derive the answer. No interrupted tool call was executed.");
+                    emit(
+                        &mut turn,
+                        observer,
+                        "memory_rebuild",
+                        json!({"reason":"repetition"}),
+                    );
+                    session.commit(&mut s);
+                    continue;
+                }
+                r => r?,
+            };
+            h.retain_interventions(&turn);
+            if matches!(reply.finish_reason.as_str(), "empty" | "invalid_tool") {
                 progress.invalid += 1;
-                let error = reply.message["content"].as_str().unwrap_or("bad call");
-                emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
-                h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
+                if reply.finish_reason == "empty" {
+                    h.instruct("Previous output ended without a visible action or answer. No tool ran. Return a single valid tool call or a concise answer with verification evidence.");
+                } else {
+                    let error = reply.message["content"].as_str().unwrap_or("bad call");
+                    emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
+                    h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
+                }
                 progress.penalty = true;
                 session.commit(&mut s);
                 if progress.invalid >= 3 {
-                    bail!("repeated invalid tool requests")
+                    bail!("repeated empty or invalid responses")
                 }
                 continue;
             }
@@ -327,7 +375,6 @@ impl<B: InferenceBackend> Agent<B> {
                 return Err(e);
             }
         }
-        Ok(s.outcome(Status::Partial, "turn limit reached"))
     }
 }
 
@@ -340,6 +387,7 @@ struct Progress {
     unverified: u32,
     invalid: u32,
     warning: u8,
+    rebuilt: bool,
 }
 
 impl Progress {
@@ -392,7 +440,11 @@ impl Progress {
             "tool_start",
             json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str()}),
         );
-        let output = executor.execute(name, args).await?;
+        let output = executor.execute(name, args).await.inspect_err(|e| {
+            if e.is::<crate::tasks::Approval>() {
+                h.guard.unexecuted(id);
+            }
+        })?;
         self.observe(name, args, &output);
         if name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
@@ -417,6 +469,7 @@ impl Progress {
             self.verified = false;
         }
         if name == "bash" {
+            self.changed = true;
             let cmd = args["command"].as_str().unwrap_or_default().trim();
             self.verified = args["verify"] == true
                 && output.code == 0

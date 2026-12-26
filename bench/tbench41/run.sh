@@ -1,8 +1,9 @@
 #!/bin/sh
-# Terminal-Bench 4.1 を このリポジトリの中継 + 本番 muse-glimmer で直列に測る。同じ名前で再実行すると残りから続ける。
+# Terminal-Bench 4.1 を Rust 版 soryu と隔離 Splash で直列に測る。同じ名前で再実行すると残りから続ける。
 # 使い方: run.sh <job-name> [harbor run の追加引数 (例: -i terminal-bench/gsea-proteomics)]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+: "${SORYU_SPLASH_SOCKET:?Run under scripts/start-splash-soryu.sh}"
 job="${1:?usage: run.sh <job-name> [harbor args]}"
 shift
 jobs="${TBENCH_JOBS_DIR:-$HOME/.local/state/local-llm-hub/tbench-jobs}"
@@ -33,6 +34,6 @@ else
   set -f
   # shellcheck disable=SC2046 # one word per task name
   caffeinate -i sh "$here/../../scripts/tbench.sh" run -n 1 -y --job-name "$job" \
-    -a pi_local_agent:PiLocalAgent -m local/muse-glimmer \
+    -a pi_local_agent:SoryuAgent -m local/glimmer_1_5 \
     $(python3 "$here/report.py" --exclude-args) "$@"
 fi

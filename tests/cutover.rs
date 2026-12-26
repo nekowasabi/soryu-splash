@@ -1,0 +1,332 @@
+use anyhow::{Context, Result};
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    time::Duration,
+};
+use tokio::{
+    net::UnixListener,
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+const BIN: &str = env!("CARGO_BIN_EXE_soryu");
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    work: PathBuf,
+    state: PathBuf,
+    socket: PathBuf,
+    splash: PathBuf,
+    server: Option<Child>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+impl Fixture {
+    fn new() -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let work = root.join("repo");
+        fs::create_dir(&work)?;
+        Ok(Self {
+            _tmp: tmp,
+            work,
+            state: root.join("state"),
+            socket: root.join("api"),
+            splash: root.join("splash"),
+            server: None,
+        })
+    }
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&self.work)
+            .env("SORYU_HOME", &self.state)
+            .env("SORYU_SOCKET", &self.socket)
+            .env("SORYU_SPLASH_SOCKET", &self.splash)
+            .env("SORYU_TOKEN", "s".repeat(40))
+            .env_remove("SORYU_PRE_TOOL_USE")
+            .stdin(Stdio::null());
+        cmd
+    }
+    fn stop(&mut self) {
+        if let Some(mut server) = self.server.take() {
+            unsafe {
+                libc::kill(server.id() as i32, libc::SIGTERM);
+            }
+            let _ = server.wait();
+        }
+    }
+    async fn start(&mut self) -> Result<()> {
+        let mut cmd = self.command();
+        let hook = self._tmp.path().join("hook.sh");
+        if hook.is_file() {
+            cmd.env("SORYU_PRE_TOOL_USE", hook);
+        }
+        self.server = Some(cmd.arg("serve").spawn()?);
+        timeout(Duration::from_secs(10), async {
+            while !self.socket.exists() {
+                sleep(Duration::from_millis(10)).await
+            }
+        })
+        .await?;
+        Ok(())
+    }
+    async fn client(&self, args: &[&str]) -> Result<Output> {
+        let mut cmd = tokio::process::Command::from(self.command());
+        Ok(timeout(
+            Duration::from_secs(20),
+            cmd.args(args).kill_on_drop(true).output(),
+        )
+        .await??)
+    }
+    fn upstream(&self) -> Result<()> {
+        let listener = UnixListener::bind(&self.splash)?;
+        let app=Router::new()
+        .route("/v1/chat/completions/count_tokens",post(||async{Json(json!({"input_tokens":100}))}))
+        .route("/v1/chat/completions",post(|Json(body):Json<Value>| async move{
+            let last=body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            if last.contains("fail deliberately"){return "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n".to_owned()}
+            if last.contains("cancellable"){sleep(Duration::from_secs(10)).await;}
+            let attempts=body["messages"].as_array().unwrap();
+            let repeat=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("force replay"));
+            let reset=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("force reset"))
+                && !attempts.iter().any(|m|m["content"].as_str().unwrap().contains("Recent tool results"));
+            if reset || (repeat && attempts.len()<=3) || attempts.iter().any(|m|m["content"].as_str().unwrap().contains("repeat forever")){
+                let chunk=json!({"choices":[{"delta":{"content":"line\n".repeat(120)}}]});
+                return format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            }
+            if repeat && attempts.len()==4{
+                assert_ne!(attempts[2]["content"],attempts[3]["content"]);
+                assert_eq!(body["repetition_penalty"],1.08);
+            }
+            let always_empty=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("always empty"));
+            let text=if always_empty || last.contains("empty once"){String::new()}else if last.contains("answer.py"){
+                json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
+            }else{format!("history {}",body["messages"].as_array().unwrap().len())};
+            let tool=last.contains("require approval");
+            let delta=if tool{
+                json!({"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"bash","arguments":json!({"command":"touch unexpected","verify":true}).to_string()}}]})
+            }else{json!({"content":text})};
+            let chunk=json!({"choices":[{"delta":delta}]});
+            let finish=json!({"choices":[{"delta":{},"finish_reason":if tool{"tool_calls"}else{"stop"}}],"timings":{"prompt_ms":1,"predicted_ms":5}});
+            let usage=json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5}});
+            format!("data: {chunk}\n\ndata: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Ok(())
+    }
+}
+
+#[test]
+fn internal_failures_never_succeed() -> Result<()> {
+    let f = Fixture::new()?;
+    for args in [
+        &["-p", "task"][..],
+        &["code-0"],
+        &["--resume", "../invalid"],
+        &["exec-tool"],
+    ] {
+        let out = f.command().env_remove("SORYU_BOXED").args(args).output()?;
+        assert_eq!(out.status.code(), Some(1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn code_one_resume_and_failure_exits() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let result = f
+        .client(&["code-1", "--engine", "pi", "--port", "54001"])
+        .await?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(data["status"], "verified");
+    assert!(f.work.join(".audit/code-1/state.json").is_file());
+    let id = Uuid::new_v4().to_string();
+    let first = f
+        .client(&["--session-id", &id, "--mode", "json", "-p", "hello"])
+        .await?;
+    assert!(first.status.success());
+    let inputs = String::from_utf8(first.stdout)?;
+    let last: Value = serde_json::from_str(inputs.lines().last().context("no result")?)?;
+    assert_eq!(last["data"]["text"], "history 2");
+    f.stop();
+    f.start().await?;
+    let next = f.client(&["--resume", &id, "-p", "more"]).await?;
+    assert_eq!(String::from_utf8(next.stdout)?.trim(), "history 4");
+    let bad = f
+        .client(&["--resume", &id, "-p", "fail deliberately"])
+        .await?;
+    assert_eq!(bad.status.code(), Some(1));
+    let mut wrong = tokio::process::Command::from(f.command());
+    assert!(
+        !wrong
+            .env("SORYU_TOKEN", "x".repeat(40))
+            .args(["--resume", &id, "-p", "never"])
+            .output()
+            .await?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_guard_changes_strategy_and_preserves_prompt_for_resume() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let first = f
+        .client(&["--session-id", &id, "-p", "force replay"])
+        .await?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(String::from_utf8(first.stdout)?.trim(), "history 4");
+    let second = f.client(&["--resume", &id, "-p", "continue"]).await?;
+    assert_eq!(String::from_utf8(second.stdout)?.trim(), "history 6");
+    Ok(())
+}
+#[tokio::test]
+async fn empty_finished_reply_keeps_usage_and_requires_a_real_answer() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let output = f.client(&["--mode", "json", "-p", "empty once"]).await?;
+    assert!(output.status.success());
+    let events = String::from_utf8(output.stdout)?;
+    assert!(events.contains("empty") && !events.contains("usage_incomplete"));
+    assert_eq!(events.matches("completion_tokens").count(), 2);
+    assert!(events.contains("history 3"));
+    let error = f.client(&["-p", "always empty"]).await?;
+    assert_eq!(error.status.code(), Some(1));
+    Ok(())
+}
+#[tokio::test]
+async fn failed_retries_rebuild_once_with_a_hard_stop() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    assert!(
+        f.client(&["--session-id", &id, "-p", "start"])
+            .await?
+            .status
+            .success()
+    );
+    let reset = f
+        .client(&["--resume", &id, "--mode", "json", "-p", "force reset"])
+        .await?;
+    assert!(
+        reset.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    let log = String::from_utf8(reset.stdout)?;
+    assert_eq!(log.matches("memory_rebuild").count(), 1);
+    assert_eq!(
+        f.client(&["--resume", &id, "-p", "repeat forever"])
+            .await?
+            .status
+            .code(),
+        Some(1)
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn approval_blocks_execution_and_leaves_handoff() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new()?;
+    let hook = f._tmp.path().join("hook.sh");
+    fs::write(&hook, "#!/bin/sh\nset -eu\ncat >/dev/null\nexit 2\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let result = f
+        .client(&[
+            "--session-id",
+            &id,
+            "--mode",
+            "json",
+            "-p",
+            "require approval",
+        ])
+        .await?;
+    assert_eq!(
+        result.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!f.work.join("unexpected").exists());
+    let handoff: Value = serde_json::from_slice(&fs::read(f.work.join(".audit/handoff.json"))?)?;
+    assert_eq!(handoff["items"][0]["kind"], "approval");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'
+"#,
+    )?;
+    let retry = f
+        .client(&["--resume", &id, "-p", "require approval"])
+        .await?;
+    assert!(retry.status.success());
+    assert!(f.work.join("unexpected").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_posts_are_serialized_and_interrupt_is_nonzero() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let start = f.client(&["--session-id", &id, "-p", "start"]).await?;
+    assert!(start.status.success());
+    let a = ["--resume", &id, "-p", "one"];
+    let b = ["--resume", &id, "-p", "two"];
+    let (one, two) = tokio::join!(f.client(&a), f.client(&b));
+    let mut responses = [
+        String::from_utf8(one?.stdout)?,
+        String::from_utf8(two?.stdout)?,
+    ];
+    responses.sort();
+    assert_eq!(responses, ["history 4\n", "history 6\n"]);
+    let mut child = tokio::process::Command::from(f.command())
+        .args(["--mode", "json", "--resume", &id, "-p", "cancellable"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(
+        timeout(Duration::from_secs(5), lines.next_line())
+            .await??
+            .is_some()
+    );
+    unsafe {
+        libc::kill(child.id().unwrap() as i32, libc::SIGINT);
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(4), child.wait()).await??.code(),
+        Some(130)
+    );
+    Ok(())
+}

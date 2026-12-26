@@ -1,19 +1,14 @@
 #!/bin/sh
-# soryu: no args chats with pi on Studio's model; "soryu code-1" runs a task (also the dispatcher seat).
-# First run installs uv without sudo and links this script onto PATH; the rest is in engines.prepare.
 set -eu
-self=$(realpath "$0")
-if ! command -v uv >/dev/null 2>&1; then
-  PATH="$HOME/.local/bin:$PATH"
-  command -v uv >/dev/null 2>&1 || {
-    echo "soryu: installing uv" >&2
-    curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >&2
-  }
+self=$0
+case $self in
+    */*) ;;
+    *) self=$(command -v "$self") ;;
+esac
+if [ -L "$self" ]; then self=$(realpath "$self"); fi
+binary=${self%/*}/../target/release/soryu
+if [ ! -x "$binary" ]; then
+    echo 'soryu の実行ファイルがありません。cargo build --release を実行してください。' >&2
+    exit 1
 fi
-if ! command -v soryu >/dev/null 2>&1 && [ ! -e "$HOME/.local/bin/soryu" ] && [ ! -L "$HOME/.local/bin/soryu" ]; then
-  mkdir -p "$HOME/.local/bin" && ln -s "$self" "$HOME/.local/bin/soryu"
-  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *)
-    echo "soryu: linked into ~/.local/bin; add it to PATH to type just soryu" >&2 ;;
-  esac
-fi
-exec uv run --quiet --no-project --python '>=3.13' python "$(dirname "$self")/../supervisor.py" "$@"
+exec "$binary" "$@"

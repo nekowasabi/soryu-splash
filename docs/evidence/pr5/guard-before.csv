@@ -1,0 +1,2 @@
+task,status,exit,reward,requests,tools,max_same_bash,max_unchanged,rejected,blocked,guards,tool_timeouts,cuts,cut_sec,max_input,cache_pct,prompt_sec,total_sec,prompt_pct
+sound-change-cascade,RuntimeError,1,0.0,40,42,1,1,0,0,4,0,0,0,109775,98.043,52.082,562.147,9.265

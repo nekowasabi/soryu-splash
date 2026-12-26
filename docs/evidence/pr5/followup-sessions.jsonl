@@ -1,0 +1,36 @@
+{"round": 1, "calls": 4, "prompt": 46681, "cached": 35136, "first_tokens": 11418, "first_cached": 0, "first_visible_s": 7.173713041935116, "wall_s": 13.50375649984926, "share": 0.752683104475054}
+{"round": 1, "calls": 4, "prompt": 46681, "cached": 46464, "first_tokens": 11418, "first_cached": 11328, "first_visible_s": 7.914934374857694, "wall_s": 13.832803916884586, "share": 0.9953514277757546}
+{"round": 1, "calls": 4, "prompt": 46681, "cached": 46464, "first_tokens": 11418, "first_cached": 11328, "first_visible_s": 8.638879083096981, "wall_s": 14.157364082988352, "share": 0.9953514277757546}
+{"round": 1, "calls": 4, "prompt": 46681, "cached": 46464, "first_tokens": 11418, "first_cached": 11328, "first_visible_s": 9.36686300020665, "wall_s": 14.487736416049302, "share": 0.9953514277757546}
+{"round": 1, "wall_s": 14.491822000127286, "cache_median": 0.9953514277757546, "jobs": 4, "first_logical": 45672, "first_uncached": 11688}
+{"round": 1, "calls": 17, "prompt": 227859, "cached": 222304, "first_tokens": 12028, "first_cached": 11328, "first_visible_s": 2.4678269159048796, "wall_s": 42.58856129087508, "share": 0.9756208883563958}
+{"round": 1, "group": "interrogate", "child_first_input": [12832, 12837], "child_first_cached": [12320, 12320], "copied": 2, "complete": 2, "parent_unchanged": true, "checked_before_and_after": true}
+{"round": 1, "calls": 29, "prompt": 409584, "cached": 401344, "first_tokens": 12572, "first_cached": 11328, "first_visible_s": 2.337047833018005, "wall_s": 58.468342083040625, "share": 0.9798820266416657}
+{"round": 1, "group": "arena", "child_first_input": [13344, 13345, 13340], "child_first_cached": [12800, 12800, 13184], "copied": 3, "complete": 3, "parent_unchanged": true, "checked_before_and_after": true}
+{"round": 1, "calls": 1, "prompt": 11381, "cached": 11328, "first_tokens": 11381, "first_cached": 11328, "first_visible_s": 0.7962315420154482, "wall_s": 0.8024449171498418, "share": 0.9953431157191811}
+{"round": 1, "calls": 1, "prompt": 11485, "cached": 11456, "first_tokens": 11485, "first_cached": 11456, "first_visible_s": 0.47463049995712936, "wall_s": 0.4808644170407206, "share": 0.9974749673487158}
+{"round": 1, "calls": 1, "prompt": 11485, "cached": 11456, "first_tokens": 11485, "first_cached": 11456, "first_visible_s": 0.4733419578988105, "wall_s": 0.4796182499267161, "share": 0.9974749673487158}
+{"round": 1, "auth": 401, "stale": 409, "fork": 201, "resume": true, "code_1": "verified"}
+{"round": 1, "calls": 13, "prompt": 219657, "cached": 206848, "first_tokens": 14476, "first_cached": 11360, "first_visible_s": 5.469016582937911, "wall_s": 32.520165082998574, "share": 0.9416863564557469}
+{"round": 1, "skill": "poteto-mode", "child": "complete", "effort": "low", "task_calls": 2}
+{"round": 1, "interactive": true, "exit": 0}
+{"round": 2, "calls": 4, "prompt": 46695, "cached": 35136, "first_tokens": 11419, "first_cached": 0, "first_visible_s": 7.0827477080747485, "wall_s": 13.314868625020608, "share": 0.7524574365563765}
+{"round": 2, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 7.800274249864742, "wall_s": 13.638915874995291, "share": 0.995053003533569}
+{"round": 2, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 8.513227625051513, "wall_s": 13.959598915884271, "share": 0.995053003533569}
+{"round": 2, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 9.23282254091464, "wall_s": 14.292406207881868, "share": 0.995053003533569}
+{"round": 2, "wall_s": 14.29623662494123, "cache_median": 0.995053003533569, "jobs": 4, "first_logical": 45676, "first_uncached": 11692}
+{"round": 3, "calls": 4, "prompt": 46681, "cached": 46464, "first_tokens": 11418, "first_cached": 11328, "first_visible_s": 8.504158250056207, "wall_s": 15.327935999957845, "share": 0.9953514277757546}
+{"round": 3, "calls": 4, "prompt": 46681, "cached": 46464, "first_tokens": 11418, "first_cached": 11328, "first_visible_s": 9.223924208199605, "wall_s": 15.648815125226974, "share": 0.9953514277757546}
+{"round": 3, "calls": 5, "prompt": 58793, "cached": 47168, "first_tokens": 11418, "first_cached": 0, "first_visible_s": 7.071506917010993, "wall_s": 15.974625166971236, "share": 0.8022723793648904}
+{"round": 3, "calls": 5, "prompt": 58771, "cached": 58496, "first_tokens": 11418, "first_cached": 11328, "first_visible_s": 7.788740166928619, "wall_s": 16.33937358413823, "share": 0.9953208214935938}
+{"round": 3, "wall_s": 16.341827750205994, "cache_median": 0.9953361246346741, "jobs": 4, "first_logical": 45672, "first_uncached": 11688}
+{"round": 4, "calls": 4, "prompt": 46695, "cached": 35136, "first_tokens": 11419, "first_cached": 0, "first_visible_s": 7.074351666960865, "wall_s": 13.397862457903102, "share": 0.7524574365563765}
+{"round": 4, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 7.789703708142042, "wall_s": 13.718813332961872, "share": 0.995053003533569}
+{"round": 4, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 8.509380375035107, "wall_s": 14.04306845809333, "share": 0.995053003533569}
+{"round": 4, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 9.225390166975558, "wall_s": 14.370746416971087, "share": 0.995053003533569}
+{"round": 4, "wall_s": 14.375694958958775, "cache_median": 0.995053003533569, "jobs": 4, "first_logical": 45676, "first_uncached": 11692}
+{"round": 5, "calls": 4, "prompt": 46695, "cached": 35136, "first_tokens": 11419, "first_cached": 0, "first_visible_s": 7.090420000022277, "wall_s": 13.328721333062276, "share": 0.7524574365563765}
+{"round": 5, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 7.812632292043418, "wall_s": 13.651959584094584, "share": 0.995053003533569}
+{"round": 5, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 8.529349457938224, "wall_s": 13.97282399982214, "share": 0.995053003533569}
+{"round": 5, "calls": 4, "prompt": 46695, "cached": 46464, "first_tokens": 11419, "first_cached": 11328, "first_visible_s": 9.247605792013928, "wall_s": 14.304249041946605, "share": 0.995053003533569}
+{"round": 5, "wall_s": 14.307767332997173, "cache_median": 0.995053003533569, "jobs": 4, "first_logical": 45676, "first_uncached": 11692}

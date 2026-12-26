@@ -17,6 +17,15 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const CHAT: &str = "/v1/chat/completions";
+#[derive(Debug)]
+pub struct RepeatedGeneration;
+impl std::fmt::Display for RepeatedGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("repetition persisted after intervention")
+    }
+}
+impl std::error::Error for RepeatedGeneration {}
+
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const LIMIT: Duration = Duration::from_secs(1200);
 
@@ -242,8 +251,16 @@ fn prepare(body: &mut Value, turn: &TurnEnvelope) -> Result<()> {
     Ok(())
 }
 
-pub fn intervene(body: &mut Value) -> Result<()> {
-    body["messages"].as_array_mut().context("messages required")?.push(json!({"role":"user","content":"Repeated or stalled output was interrupted. Change strategy and continue briefly without repeating earlier text."}));
+pub const RETRIES: [&str; 2] = [
+    "Repeated or stalled output was interrupted. Change strategy and continue briefly without repeating earlier text.",
+    "No partial tool ran. Abandon the previous approach. Compute repeated data with a short script instead of listing it. Use a single small action and inspect its result before continuing.",
+];
+
+pub fn intervene(body: &mut Value, note: &str) -> Result<()> {
+    body["messages"]
+        .as_array_mut()
+        .context("messages required")?
+        .push(json!({"role":"user","content":note}));
     body["repetition_penalty"] = json!(1.08);
     Ok(())
 }
@@ -266,7 +283,7 @@ impl InferenceBackend for Splash {
     ) -> Result<Reply> {
         prepare(&mut body, turn)?;
         let deadline = Instant::now() + LIMIT;
-        for i in 0..=1 {
+        for note in RETRIES.into_iter().map(Some).chain([None]) {
             let result = tokio::select! {
                 biased;
                 _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
@@ -282,9 +299,15 @@ impl InferenceBackend for Splash {
                     );
                     return Ok(reply);
                 }
-                Ok(Err(_)) if i == 0 => {
+                Ok(Err(t)) => {
+                    let Some(note) = note else {
+                        if t == Trip::Repetition {
+                            return Err(RepeatedGeneration.into());
+                        }
+                        bail!("stream guard repeated: {t:?}")
+                    };
                     turn.attempt_id += 1;
-                    intervene(&mut body)?;
+                    intervene(&mut body, note)?;
                     let tokens = tokio::select! {
                         _=cancel.cancelled()=>bail!("cancelled"),
                         result=timeout_at(deadline,self.count(&body))=>result.context("turn timed out")??
@@ -294,7 +317,6 @@ impl InferenceBackend for Splash {
                         "retry would overflow context"
                     );
                 }
-                Ok(Err(t)) => bail!("stream guard repeated: {t:?}"),
                 Err(e) => {
                     emit(
                         turn,

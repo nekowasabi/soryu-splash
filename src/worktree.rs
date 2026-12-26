@@ -84,7 +84,18 @@ pub(crate) fn apply(encoded: &str) -> Result<String> {
 }
 
 impl LocalSandboxExecutor {
-    pub async fn fork_worktree(&self, branch: &str, dirty: bool, global: &Catalog) -> Result<Self> {
+    pub async fn changes(&self) -> Result<String> {
+        let _guard = self.gate.lock().await;
+        let result = self.run("_snapshot", &Value::Null).await?;
+        ensure!(result.code == 0, "{}", result.stderr);
+        Ok(result.stdout)
+    }
+    pub async fn fork_worktree(
+        &self,
+        branch: &str,
+        patch: Option<&str>,
+        global: &Catalog,
+    ) -> Result<Self> {
         ensure!(
             branch.starts_with("soryu-")
                 && branch
@@ -109,19 +120,12 @@ impl LocalSandboxExecutor {
         ensure!(common == parent.join(".git"), "invalid git metadata");
         let shared = queue(&common);
         let _common = shared.lock().await;
-        let base = parent.join(".worktree");
+        let base = self.work().join(".worktree");
         let dest = base.join(branch);
         ensure!(
             !base.is_symlink() && !dest.try_exists()?,
             "unsafe or existing worktree"
         );
-        let patch = if dirty {
-            let data = self.run("_snapshot", &Value::Null).await?;
-            ensure!(data.code == 0, "{}", data.stderr);
-            data.stdout
-        } else {
-            String::new()
-        };
         let out = git
             .args([
                 "wt",
@@ -148,9 +152,15 @@ impl LocalSandboxExecutor {
             PathBuf::from(actual.lines().last().context("missing git wt path")?).canonicalize()?;
         ensure!(path == dest, "unexpected git wt location");
         let child = Self::new(&path, &self.exe, global, false)?;
-        if !patch.is_empty() {
-            let applied = child.run("_apply", &json!({"patch":patch})).await?;
-            ensure!(applied.code == 0, "{}", applied.stderr);
+        if let Some(patch) = patch {
+            if !patch.is_empty() {
+                let applied = child.run("_apply", &json!({"patch":patch})).await?;
+                ensure!(applied.code == 0, "{}", applied.stderr);
+            }
+            ensure!(
+                child.changes().await? == patch,
+                "worktree copy mismatch before child execution"
+            );
         }
         Ok(child)
     }
