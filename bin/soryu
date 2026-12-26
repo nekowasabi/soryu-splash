@@ -8,7 +8,7 @@ esac
 if [ -L "$self" ]; then self=$(realpath "$self"); fi
 binary=${self%/*}/../target/release/soryu
 if [ ! -x "$binary" ]; then
-    echo 'soryu の実行ファイルがありません。cargo build --release を実行してください。' >&2
+    echo 'soryu の実行ファイルがありません。soryu-splash で make を実行してください。' >&2
     exit 1
 fi
 exec "$binary" "$@"
