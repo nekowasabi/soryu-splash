@@ -295,3 +295,31 @@ async fn real_edit_changes_the_workspace_digest() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() -> Result<()> {
+    for timed in [false, true] {
+        let trial = tempfile::tempdir()?;
+        let (mut a, t, h) = setup(&["verify", "done"]);
+        a.max_turns = 1;
+        a.deadline = timed.then(|| tokio::time::Instant::now() + Duration::from_secs(1000));
+        let r = a
+            .run(
+                &Session::new(h, trial.path())?,
+                &t,
+                None,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await?;
+        assert_eq!(
+            r.status,
+            if timed {
+                Status::Complete
+            } else {
+                Status::Partial
+            }
+        );
+    }
+    Ok(())
+}

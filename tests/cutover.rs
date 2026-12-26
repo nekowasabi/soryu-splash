@@ -105,7 +105,8 @@ impl Fixture {
                 assert_ne!(attempts[2]["content"],attempts[3]["content"]);
                 assert_eq!(body["repetition_penalty"],1.08);
             }
-            let text=if last.contains("answer.py"){
+            let always_empty=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("always empty"));
+            let text=if always_empty || last.contains("empty once"){String::new()}else if last.contains("answer.py"){
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
             }else{format!("history {}",body["messages"].as_array().unwrap().len())};
             let tool=last.contains("require approval");
@@ -199,6 +200,21 @@ async fn second_guard_changes_strategy_and_preserves_prompt_for_resume() -> Resu
     assert_eq!(String::from_utf8(first.stdout)?.trim(), "history 4");
     let second = f.client(&["--resume", &id, "-p", "continue"]).await?;
     assert_eq!(String::from_utf8(second.stdout)?.trim(), "history 6");
+    Ok(())
+}
+#[tokio::test]
+async fn empty_finished_reply_keeps_usage_and_requires_a_real_answer() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let output = f.client(&["--mode", "json", "-p", "empty once"]).await?;
+    assert!(output.status.success());
+    let events = String::from_utf8(output.stdout)?;
+    assert!(events.contains("empty") && !events.contains("usage_incomplete"));
+    assert_eq!(events.matches("completion_tokens").count(), 2);
+    assert!(events.contains("history 3"));
+    let error = f.client(&["-p", "always empty"]).await?;
+    assert_eq!(error.status.code(), Some(1));
     Ok(())
 }
 #[tokio::test]

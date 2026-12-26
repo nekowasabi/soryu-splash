@@ -141,6 +141,7 @@ struct Child {
     scope: Snapshot,
     local: GatedTools,
     read_only: bool,
+    copied: bool,
 }
 impl Workers {
     async fn start(&self, request: &Value) -> Result<usize> {
@@ -176,6 +177,11 @@ impl Workers {
         } else {
             String::new()
         };
+        let shared = if dirty {
+            Some(Arc::<str>::from(self.tools.local.changes().await?))
+        } else {
+            None
+        };
         for i in 0..count {
             let id = Uuid::new_v4().to_string();
             let branch = format!("soryu-{id}");
@@ -198,8 +204,12 @@ impl Workers {
             let global = self.global.clone();
             let cancel = self.cancel.child_token();
             let tx = self.events.clone();
+            let patch = shared.clone();
             jobs.spawn(async move {
-                let workspace = local.local.fork_worktree(&branch, dirty, &global).await?;
+                let workspace = local
+                    .local
+                    .fork_worktree(&branch, patch.as_deref(), &global)
+                    .await?;
                 let local = GatedTools {
                     local: if read_only {
                         workspace.read_only()
@@ -214,6 +224,7 @@ impl Workers {
                     scope,
                     local,
                     read_only,
+                    copied: dirty,
                 }
                 .run(&agent, &cancel, tx)
                 .await
@@ -276,7 +287,7 @@ impl Workers {
         let count = if arena { 3 } else { 2 };
         let prompt = if arena {
             format!(
-                "Produce and test one candidate for this task. Describe the artifact and choices. {task}"
+                "Produce and test one candidate for this task. Preserve any existing changes outside the requested artifact. Describe the artifact and choices. {task}"
             )
         } else {
             format!(
@@ -374,7 +385,7 @@ impl Child {
         let id = self.scope.history.id.clone();
         let session = Session::restore(self.scope);
         let _ =
-            events.send(json!({"type":"child_start","id":id,"index":self.index,"workdir":path}));
+            events.send(json!({"type":"child_start","copy_verified":self.copied,"id":id,"index":self.index,"workdir":path}));
         let prompt = format!(
             "{}\nYour isolated workdir: {}. This overrides earlier working directories. Read-only: {}.",
             self.prompt,
@@ -392,9 +403,8 @@ impl Child {
             .await?;
         let mut diff = String::new();
         if !self.read_only {
-            let raw = self.local.local.execute("_snapshot", &Value::Null).await?;
-            ensure!(raw.code == 0, "cannot inspect child patch: {}", raw.stderr);
-            diff = String::from_utf8_lossy(&STANDARD.decode(raw.stdout)?)
+            let raw = self.local.local.changes().await?;
+            diff = String::from_utf8_lossy(&STANDARD.decode(raw)?)
                 .chars()
                 .take(6000)
                 .collect();

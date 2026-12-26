@@ -168,8 +168,9 @@ async fn dirty_linked_checkout_includes_deletions_and_prevents_git_writes() -> R
     fs::rename(root.join("gone"), root.join("moved"))?;
     fs::write(root.join("tracked"), "v2")?;
     let local = executor(&root, false)?;
+    let patch = local.changes().await?;
     let fork = local
-        .fork_worktree("soryu-copy", true, &Catalog::default())
+        .fork_worktree("soryu-copy", Some(&patch), &Catalog::default())
         .await?;
     for (name, value) in [
         ("tracked", "v2"),

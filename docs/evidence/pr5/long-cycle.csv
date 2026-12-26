@@ -1,0 +1,2 @@
+task,status,exit,reward,requests,tools,max_same_bash,max_unchanged,rejected,blocked,guards,tool_timeouts,cuts,cut_sec,max_input,cache_pct,prompt_sec,total_sec,prompt_pct
+gsea-proteomics,partial,2,0.0,277,262,10,10,0,18,2,0,0,0,189956,99.055,314.727,1097.058,28.688

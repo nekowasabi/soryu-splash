@@ -145,6 +145,7 @@ def groups(root):
     ]:
         events, _ = invoke(root, "/" + name + " " + prompt)
         starts = [e for e in events if e["type"] == "child_start"]
+        assert all(e["copy_verified"] for e in starts)
         children = [Path(e["workdir"]) for e in starts]
         finished = [e["status"] for e in events if e["type"] == "child_end"]
         assert len(set(children)) == count and finished == ["complete"] * count, (
@@ -178,6 +179,7 @@ def groups(root):
                     "copied": count,
                     "complete": len(finished),
                     "parent_unchanged": True,
+                    "checked_before_and_after": True,
                 }
             ),
             flush=True,

@@ -592,7 +592,10 @@ async fn completion(
         .backend
         .infer(body, &mut turn, token, &mut send)
         .await?;
-    ensure!(reply.finish_reason != "invalid_tool", "invalid tool call");
+    ensure!(
+        !matches!(reply.finish_reason.as_str(), "empty" | "invalid_tool"),
+        "empty or invalid response"
+    );
     if let Some(sender) = tx {
         if let Some(mut calls) = reply.message["tool_calls"].as_array().cloned() {
             for (i, c) in calls.iter_mut().enumerate() {

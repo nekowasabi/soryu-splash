@@ -213,6 +213,7 @@ impl<B: InferenceBackend> Agent<B> {
             guard=session.serial.lock()=>guard
         };
         let mut s = session.snapshot();
+        s.history.guard.begin_request(s.history.turn + 1);
         if let Some(text) = prompt {
             s.history
                 .messages
@@ -222,7 +223,13 @@ impl<B: InferenceBackend> Agent<B> {
         defs.extend(vcm::definitions());
         defs.extend(tools.extra_tools());
         let mut progress = Progress::default();
-        for _ in 0..self.max_turns {
+        let mut turns = 0;
+        loop {
+            // Why: Instead of imposing both limits, use the trial deadline when given so quick turns can consume the available time.
+            if self.deadline.is_none() && turns >= self.max_turns {
+                return Ok(s.outcome(Status::Partial, "turn limit reached"));
+            }
+            turns += 1;
             let h = &mut s.history;
             h.turn = session.next_turn();
             let mut turn = TurnEnvelope::new(h.id.clone(), h.version, h.turn, h.salt.clone());
@@ -281,15 +288,19 @@ impl<B: InferenceBackend> Agent<B> {
                 r => r?,
             };
             h.retain_interventions(&turn);
-            if reply.finish_reason == "invalid_tool" {
+            if matches!(reply.finish_reason.as_str(), "empty" | "invalid_tool") {
                 progress.invalid += 1;
-                let error = reply.message["content"].as_str().unwrap_or("bad call");
-                emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
-                h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
+                if reply.finish_reason == "empty" {
+                    h.instruct("Previous output ended without a visible action or answer. No tool ran. Return a single valid tool call or a concise answer with verification evidence.");
+                } else {
+                    let error = reply.message["content"].as_str().unwrap_or("bad call");
+                    emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
+                    h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
+                }
                 progress.penalty = true;
                 session.commit(&mut s);
                 if progress.invalid >= 3 {
-                    bail!("repeated invalid tool requests")
+                    bail!("repeated empty or invalid responses")
                 }
                 continue;
             }
@@ -364,7 +375,6 @@ impl<B: InferenceBackend> Agent<B> {
                 return Err(e);
             }
         }
-        Ok(s.outcome(Status::Partial, "turn limit reached"))
     }
 }
 

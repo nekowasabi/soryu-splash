@@ -189,7 +189,7 @@ impl StreamGuard {
     }
 
     pub fn complete(self, tools: &Value) -> Result<Reply> {
-        let reason = self.finish.context("missing finish_reason")?;
+        let mut reason = self.finish.context("missing finish_reason")?;
         ensure!(
             matches!(reason.as_str(), "stop" | "tool_calls" | "length"),
             "unexpected finish: {reason}"
@@ -225,12 +225,9 @@ impl StreamGuard {
             }
         } else if reason == "stop" {
             ensure!(self.calls.is_empty(), "tool without tool_calls finish");
-            ensure!(
-                message["content"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                "empty answer"
-            )
+            if self.content.trim().is_empty() {
+                reason = "empty".into();
+            }
         }
         Ok(Reply {
             message,
