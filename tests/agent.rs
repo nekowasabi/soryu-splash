@@ -58,6 +58,10 @@ impl InferenceBackend for Probe {
                     "bash",
                     json!({"command":"git status --short && git diff --stat"}),
                 ),
+                "gitclaim" => (
+                    "bash",
+                    json!({"command":"git status --short; git diff --stat", "verify":true}),
+                ),
                 "change" => (
                     "bash",
                     json!({"command":"git status --short; printf changed > file"}),
@@ -243,12 +247,16 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
     )?;
     for (script, external_edit, want) in [
         ("checkfile diff", false, Status::Complete),
+        ("checkfile gitclaim", false, Status::Complete),
         ("checkfile diff", true, Status::Partial),
+        ("checkfile gitclaim", true, Status::Partial),
         ("checkfile read", true, Status::Partial),
         ("diff", false, Status::Partial),
         ("checkfile change", false, Status::Partial),
         ("checkfile failed", false, Status::Partial),
         ("masked", false, Status::Partial),
+        ("failed gitclaim", false, Status::Partial),
+        ("gitclaim", false, Status::Partial),
     ] {
         let state = tempfile::tempdir()?;
         std::fs::write(dir.path().join("file"), "initial")?;

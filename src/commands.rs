@@ -118,6 +118,17 @@ pub(crate) fn git_inspection(line: &str) -> bool {
             })
 }
 
+// Why: Plain status and diff succeed even if the files are wrong.
+fn git_displays_only(mut words: shlex::Shlex<'_>) -> bool {
+    match words.next().as_deref() {
+        Some("status") => true,
+        Some("diff") => !words
+            .take_while(|arg| arg != "--")
+            .any(|arg| matches!(arg.as_str(), "--check" | "--exit-code" | "--quiet")),
+        _ => false,
+    }
+}
+
 pub(crate) fn has_check(line: &str) -> bool {
     for step in commands(line, ";").0 {
         // Why: An unquoted || can hide a failed check or skip it entirely despite set -e.
@@ -125,13 +136,15 @@ pub(crate) fn has_check(line: &str) -> bool {
             continue;
         }
         for part in commands(step, "&|\n").0 {
-            let Some(word) = shlex::Shlex::new(part).find(|w| !w.contains('=')) else {
+            let mut words = shlex::Shlex::new(part);
+            let Some(word) = words.find(|w| !w.contains('=')) else {
                 continue;
             };
             match word.rsplit('/').next().unwrap_or_default() {
                 "exit" | "return" => return false,
                 ":" | "true" | "false" | "echo" | "printf" | "set" => continue,
                 fd if fd.bytes().all(|c| c.is_ascii_digit()) => continue,
+                "git" if git_displays_only(words) => continue,
                 _ => return true,
             }
         }
@@ -209,6 +222,8 @@ mod tests {
             "echo checking || cargo test",
             "test -s missing || true",
             "true || cargo test",
+            "git diff --stat; git status --short",
+            "git diff -- --check",
         ] {
             assert!(!has_check(cmd), "{cmd}");
         }
@@ -216,6 +231,9 @@ mod tests {
         assert!(has_check("printf 'data' | grep data"));
         assert!(has_check("test 'a||b' = 'a||b'"));
         assert!(has_check("grep optional log || true; cargo test"));
+        assert!(has_check("git diff --check"));
+        assert!(has_check("git diff --quiet -- src"));
+        assert!(has_check("git status --short | grep modified"));
     }
 
     #[test]

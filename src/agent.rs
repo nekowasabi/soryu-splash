@@ -492,12 +492,13 @@ impl Progress {
             self.verified_tree = None;
         }
         if name == "bash" {
-            if output.read_only && output.code == 0 && args["verify"] != true {
+            let cmd = args["command"].as_str().unwrap_or_default().trim();
+            let check = args["verify"] == true && crate::commands::has_check(cmd);
+            if output.read_only && output.code == 0 && !check {
                 return;
             }
             self.changed = true;
-            let cmd = args["command"].as_str().unwrap_or_default().trim();
-            if args["verify"] == true && output.code == 0 && crate::commands::has_check(cmd) {
+            if check && output.code == 0 {
                 self.verified_tree = digest;
                 self.unverified = 0;
             } else {
