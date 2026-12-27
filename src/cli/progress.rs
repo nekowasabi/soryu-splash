@@ -168,7 +168,8 @@ impl<'a> Progress<'a> {
         } else {
             row(cols, &[&phase, &time], &self.preview)
         };
-        let _ = write!(io::stderr(), "\r\x1b[2K{line}");
+        // Why: Anchor the cursor at the start so a narrower terminal can clear the entire reflowed draft.
+        let _ = write!(io::stderr(), "\r\x1b[J{line}\r");
     }
 
     pub fn summary(self, status: Status) -> String {
@@ -193,7 +194,7 @@ impl<'a> Progress<'a> {
 
 impl Drop for Progress<'_> {
     fn drop(&mut self) {
-        let _ = write!(io::stderr(), "\r\x1b[2K");
+        let _ = write!(io::stderr(), "\r\x1b[J");
     }
 }
 
