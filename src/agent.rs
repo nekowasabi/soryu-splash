@@ -404,6 +404,16 @@ struct Progress {
     rebuilt: bool,
 }
 
+async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
+    let scan = executor.execute("_digest", &Value::Null).await?;
+    ensure!(
+        scan.code == 0 && !scan.stdout.trim().is_empty(),
+        "workspace digest failed: {}",
+        scan.stderr
+    );
+    Ok(scan.stdout.trim().to_owned())
+}
+
 impl Progress {
     async fn execute<E: ToolExecutor>(
         &mut self,
@@ -429,22 +439,17 @@ impl Progress {
         let id = s.memory.next_id()?;
         let h = &mut s.history;
         let mut digest = None;
-        if let Some(tree) = read_tree.as_deref()
+        if self.verified_tree.is_none()
+            && let Some(tree) = read_tree.as_deref()
             && h.guard.share_read(h.turn, name, args, tree, id)
         {
-            digest = Some(tree.trim().to_owned());
+            digest = Some(tree.to_owned());
         } else if read || name == "bash" {
-            let scan = executor.execute("_digest", &Value::Null).await?;
-            ensure!(
-                scan.code == 0 && !scan.stdout.trim().is_empty(),
-                "workspace digest failed: {}",
-                scan.stderr
-            );
-            let tree = scan.stdout;
+            let tree = workspace_digest(executor).await?;
             if read {
                 *read_tree = Some(tree.clone());
             }
-            digest = Some(tree.trim().to_owned());
+            digest = Some(tree.clone());
             if self.verified_tree.is_some() && self.verified_tree != digest {
                 self.verified_tree = None;
             }
@@ -474,7 +479,7 @@ impl Progress {
                 h.guard.unexecuted(id);
             }
         })?;
-        self.observe(name, args, &output, digest);
+        self.observe(name, args, &output, digest, executor).await?;
         if name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
         }
@@ -492,7 +497,14 @@ impl Progress {
         Ok(preview)
     }
 
-    fn observe(&mut self, name: &str, args: &Value, output: &ToolOutput, digest: Option<String>) {
+    async fn observe(
+        &mut self,
+        name: &str,
+        args: &Value,
+        output: &ToolOutput,
+        digest: Option<String>,
+        executor: &impl ToolExecutor,
+    ) -> Result<()> {
         if matches!(name, "edit" | "write" | "task") {
             self.changed = true;
             self.verified_tree = None;
@@ -501,15 +513,21 @@ impl Progress {
             let cmd = args["command"].as_str().unwrap_or_default().trim();
             let check = args["verify"] == true && crate::commands::has_check(cmd);
             if output.read_only && output.code == 0 && !check {
-                return;
+                return Ok(());
             }
             self.changed = true;
             if check && output.code == 0 {
-                self.verified_tree = digest;
+                // Why: Logs written by a check belong to its verified state. Later edits invalidate it.
+                self.verified_tree = if output.read_only {
+                    digest
+                } else {
+                    Some(workspace_digest(executor).await?)
+                };
                 self.unverified = 0;
             } else {
                 self.verified_tree = None;
             }
         }
+        Ok(())
     }
 }

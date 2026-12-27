@@ -54,6 +54,10 @@ impl InferenceBackend for Probe {
                 "done" => break,
                 "verify" => ("bash", json!({"command":"cargo test","verify":true})),
                 "checkfile" => ("bash", json!({"command":"test -s file","verify":true})),
+                "logcheck" => (
+                    "bash",
+                    json!({"command":"test -s file && echo checked >> check.log","verify":true}),
+                ),
                 "diff" => (
                     "bash",
                     json!({"command":"git status --short && git diff --stat"}),
@@ -245,18 +249,21 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
         &Catalog::default(),
         false,
     )?;
-    for (script, external_edit, want) in [
-        ("checkfile diff", false, Status::Complete),
-        ("checkfile gitclaim", false, Status::Complete),
-        ("checkfile diff", true, Status::Partial),
-        ("checkfile gitclaim", true, Status::Partial),
-        ("checkfile read", true, Status::Partial),
-        ("diff", false, Status::Partial),
-        ("checkfile change", false, Status::Partial),
-        ("checkfile failed", false, Status::Partial),
-        ("masked", false, Status::Partial),
-        ("failed gitclaim", false, Status::Partial),
-        ("gitclaim", false, Status::Partial),
+    std::fs::write(dir.path().join("other"), "other")?;
+    for (script, edit_after, want) in [
+        ("checkfile diff", None, Status::Complete),
+        ("checkfile gitclaim", None, Status::Complete),
+        ("checkfile diff", Some(1), Status::Partial),
+        ("checkfile gitclaim", Some(1), Status::Partial),
+        ("checkfile read", Some(1), Status::Partial),
+        ("checkfile other read", Some(2), Status::Partial),
+        ("logcheck diff", None, Status::Complete),
+        ("diff", None, Status::Partial),
+        ("checkfile change", None, Status::Partial),
+        ("checkfile failed", None, Status::Partial),
+        ("masked", None, Status::Partial),
+        ("failed gitclaim", None, Status::Partial),
+        ("gitclaim", None, Status::Partial),
     ] {
         let state = tempfile::tempdir()?;
         std::fs::write(dir.path().join("file"), "initial")?;
@@ -268,13 +275,13 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
                 None,
                 &CancellationToken::new(),
                 &mut |event| {
-                    if external_edit && event.kind == "tool_end" && event.data["segment"] == 1 {
+                    if event.kind == "tool_end" && event.data["segment"].as_u64() == edit_after {
                         std::fs::write(dir.path().join("file"), "").unwrap();
                     }
                 },
             )
             .await?;
-        assert_eq!(out.status, want, "{script}, external_edit={external_edit}");
+        assert_eq!(out.status, want, "{script}, edit_after={edit_after:?}");
         if script == "checkfile change" {
             assert_eq!(std::fs::read_to_string(dir.path().join("file"))?, "changed");
         }
@@ -315,7 +322,7 @@ async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> 
             "tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1", "tree-1"
         ]
     );
-    assert_eq!(*t.digests.lock().unwrap(), 6);
+    assert_eq!(*t.digests.lock().unwrap(), 7);
     assert_eq!(
         *t.calls.lock().unwrap(),
         ["read", "read", "write", "read", "ls", "ls", "bash", "read"]

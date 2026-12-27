@@ -132,9 +132,7 @@ fn git_displays_only(mut words: shlex::Shlex<'_>) -> bool {
 pub(crate) fn has_check(line: &str) -> bool {
     for step in commands(line, ";").0 {
         // Why: An unquoted || can hide a failed check or skip it entirely despite set -e.
-        if step.contains("||") && commands(step, "|").0.contains(&"") {
-            continue;
-        }
+        let conditional = step.contains("||") && commands(step, "|").0.contains(&"");
         for part in commands(step, "&|\n").0 {
             let mut words = shlex::Shlex::new(part);
             let Some(word) = words.find(|w| !w.contains('=')) else {
@@ -142,6 +140,7 @@ pub(crate) fn has_check(line: &str) -> bool {
             };
             match word.rsplit('/').next().unwrap_or_default() {
                 "exit" | "return" => return false,
+                _ if conditional => continue,
                 ":" | "true" | "false" | "echo" | "printf" | "set" => continue,
                 fd if fd.bytes().all(|c| c.is_ascii_digit()) => continue,
                 "git" if git_displays_only(words) => continue,
@@ -222,6 +221,7 @@ mod tests {
             "echo checking || cargo test",
             "test -s missing || true",
             "true || cargo test",
+            "false || exit 0; cargo test",
             "git diff --stat; git status --short",
             "git diff -- --check",
         ] {
