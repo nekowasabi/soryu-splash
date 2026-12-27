@@ -247,7 +247,9 @@ impl Endpoint {
                 if data.trim_ascii() == b"[DONE]" {
                     let result: Outcome = outcome.context("終了結果がありません")?;
                     let summary = progress.take().map(|line| line.summary(result.status));
-                    if !json_mode {
+                    if summary.is_some() && io::stdout().is_terminal() {
+                        println!("{}", progress::answer(result.status, &result.text));
+                    } else if !json_mode {
                         println!("{}", result.text);
                     }
                     if let Some(note) = summary {
@@ -290,7 +292,15 @@ impl Endpoint {
     }
 }
 
-pub const HELP: &str = "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]\nsoryu --print < 指示.txt\nsoryu code-N  (1〜15)\nsoryu serve [--root DIR] [--splash-socket PATH]\nsoryu stop\nサーバーが未起動の場合は現在のディレクトリを作業範囲にして自動起動します。";
+pub const HELP: &str =
+    "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
+soryu --print < 指示.txt
+soryu code-N  (1〜15)
+soryu serve [--root DIR] [--splash-socket PATH]
+soryu stop
+
+対話中は ↑↓ で入力履歴を呼び出せます。実行中の Ctrl+C で中断し、/exit で対話を終了します。
+サーバーが未起動の場合は現在のディレクトリを作業範囲にして自動起動します。";
 
 fn input() -> Result<String> {
     let mut prompt = String::new();

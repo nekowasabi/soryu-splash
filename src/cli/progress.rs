@@ -26,6 +26,16 @@ pub(super) fn hints(editor: &mut Editor<()>) -> String {
     )
 }
 
+pub(super) fn answer(status: Status, text: &str) -> &str {
+    match (status, text) {
+        (Status::Partial, "verification missing") => "検証の成功を確認できませんでした。",
+        (Status::Partial, "turn limit reached") => "処理回数の上限に達しました。",
+        (Status::Partial, "deadline reached") => "制限時間に達しました。",
+        (Status::Partial, "output limit reached") => "回答の出力上限に達しました。",
+        _ => text,
+    }
+}
+
 fn columns(editor: &mut Editor<()>) -> usize {
     editor.dimensions().map_or(80, |size| size.0)
 }
@@ -200,7 +210,19 @@ impl Drop for Progress<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::row;
+    use super::{Status, answer, row};
+
+    #[test]
+    fn only_localize_the_agents_own_partial_reasons() {
+        let reason = "verification missing";
+        assert_eq!(
+            answer(Status::Partial, reason),
+            "検証の成功を確認できませんでした。"
+        );
+        assert_eq!(answer(Status::Complete, reason), reason);
+        assert_eq!(answer(Status::Partial, "partial report"), "partial report");
+    }
+
     #[test]
     fn narrow_terminals_keep_whole_labels_and_fit_full_width_text() {
         let metrics = ["処理中", "2.4秒", "操作1回"];
