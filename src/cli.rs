@@ -8,6 +8,7 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use rustyline::{Config, Editor, OutputStreamType, error::ReadlineError};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -378,21 +379,45 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         eprintln!("soryu --resume {id}")
     }
     let interactive = prompt.is_none();
+    // Why: rustyline writes the prompt to stdout on unsupported terminals, even in stderr mode.
+    let unsupported = env::var("TERM").is_ok_and(|term| {
+        ["dumb", "cons25", "emacs"]
+            .iter()
+            .any(|name| term.eq_ignore_ascii_case(name))
+    });
+    let mut editor = (interactive && io::stderr().is_terminal() && !unsupported).then(|| {
+        let config = Config::builder()
+            .output_stream(OutputStreamType::Stderr)
+            .build();
+        Editor::<()>::with_config(config)
+    });
     let mut last = 0;
     loop {
         let line = if let Some(text) = prompt.take() {
             text
         } else {
-            eprint!("soryu> ");
-            io::stderr().flush()?;
-            let mut text = String::new();
-            if io::stdin().read_line(&mut text)? == 0 || text.trim() == "/exit" {
-                return Ok(last);
+            const PROMPT: &str = "soryu> ";
+            let text = if let Some(editor) = &mut editor {
+                match editor.readline(PROMPT) {
+                    Ok(text) => text + "\n",
+                    Err(ReadlineError::Eof) => return Ok(last),
+                    Err(ReadlineError::Interrupted) => return Ok(130),
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                eprint!("{PROMPT}");
+                io::stderr().flush()?;
+                let mut text = String::new();
+                if io::stdin().read_line(&mut text)? == 0 {
+                    return Ok(last);
+                }
+                text
+            };
+            match text.trim() {
+                "/exit" => return Ok(last),
+                "" => continue,
+                _ => text,
             }
-            if text.trim().is_empty() {
-                continue;
-            }
-            text
         };
         last = tokio::select! {
             r=endpoint.message(id,line,json_mode,contract)=>r?,
