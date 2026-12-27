@@ -31,6 +31,21 @@ pub enum Action {
 }
 
 impl ActionLoopGuard {
+    fn args_key(args: &Value) -> String {
+        let mut canonical = args.clone();
+        canonical.sort_all_objects();
+        blake3::hash(canonical.to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    pub(crate) fn seen(&self, tool: &str, args: &Value) -> bool {
+        let args = Self::args_key(args);
+        self.history
+            .iter()
+            .any(|hit| hit.key.tool == tool && hit.key.args == args)
+    }
+
     pub(crate) fn begin_request(&mut self, turn: u64) {
         self.started = turn;
         self.history
@@ -53,13 +68,9 @@ impl ActionLoopGuard {
         tree: String,
         next: SegmentId,
     ) -> Action {
-        let mut canonical = args.clone();
-        canonical.sort_all_objects();
         let key = Key {
             tool: name.to_owned(),
-            args: blake3::hash(canonical.to_string().as_bytes())
-                .to_hex()
-                .to_string(),
+            args: Self::args_key(args),
             tree,
         };
         let recent = |item: &Seen| turn.saturating_sub(item.turn) < 12;

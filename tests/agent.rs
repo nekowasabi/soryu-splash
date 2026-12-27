@@ -48,20 +48,29 @@ impl InferenceBackend for Probe {
                 metrics: Value::Null,
             });
         }
-        if action != "done" {
+        let mut wire = Vec::new();
+        for (i, action) in action.split_whitespace().enumerate() {
             let (name, args) = match action {
+                "done" => break,
                 "verify" => ("bash", json!({"command":"cargo test","verify":true})),
                 "inspect" => ("bash", json!({"command":"printf 'cargo test'"})),
                 "child" => ("task", json!({"prompt":"work"})),
                 "memory" => ("mem_read", json!({"id":1})),
+                "write" => ("write", json!({"path":"file","content":"edited"})),
+                "ls" => ("ls", json!({})),
+                "other" => ("read", json!({"path":"other"})),
                 _ => ("read", json!({"path":"file"})),
             };
-            message["tool_calls"] = json!([{"id":"x","type":"function","function":{"name":name,"arguments":args.to_string()}}]);
+            let id = format!("x{i}");
+            wire.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}));
             calls.push(ToolCall {
-                id: "x".into(),
+                id,
                 name: name.into(),
                 arguments: args,
             });
+        }
+        if !calls.is_empty() {
+            message["tool_calls"] = wire.into();
         }
         Ok(Reply {
             message,
@@ -81,11 +90,20 @@ impl InferenceBackend for Probe {
 struct Tools {
     lane: Arc<TurnScheduler>,
     calls: Mutex<Vec<String>>,
+    digests: Mutex<usize>,
 }
 impl ToolExecutor for Tools {
     async fn execute(&self, name: &str, _: &Value) -> Result<ToolOutput> {
         if name == "_digest" {
-            return Ok(ToolOutput::text("same"));
+            *self.digests.lock().unwrap() += 1;
+            let writes = self
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| *s == "write")
+                .count();
+            return Ok(ToolOutput::text(format!("tree-{writes}")));
         }
         let _slot = timeout(
             Duration::from_millis(100),
@@ -102,6 +120,7 @@ fn setup(script: &[&'static str]) -> (Agent<Probe>, Tools, History) {
     let t = Tools {
         lane: a.scheduler.clone(),
         calls: Mutex::new(vec![]),
+        digests: Mutex::default(),
     };
     let h = History::new(
         SessionId("test".into()),
@@ -170,6 +189,66 @@ async fn child_wait_releases_slot_and_unverified_completion_is_deferred() -> Res
     assert_eq!(*t.calls.lock().unwrap(), ["task", "bash"]);
     Ok(())
 }
+#[tokio::test]
+async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["read other write read ls", "ls verify other", "done"]);
+    let session = Session::new(h, dir.path())?;
+    let mut trees = Vec::new();
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |e| {
+            if e.kind == "tool_start" && e.data["tree_digest"].is_string() {
+                trees.push(e.data["tree_digest"].as_str().unwrap().to_owned());
+            }
+        })
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(
+        trees,
+        ["tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1"]
+    );
+    assert_eq!(*t.digests.lock().unwrap(), 5);
+    assert_eq!(
+        *t.calls.lock().unwrap(),
+        ["read", "read", "write", "read", "ls", "bash", "read"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_read_in_one_reply_observes_an_external_edit() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog, types::SegmentId};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("file");
+    std::fs::write(&file, "first")?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        true,
+    )?;
+    let (agent, _, mut history) = setup(&["read read", "done"]);
+    history.require_verification = false;
+    let session = Session::new(history, dir.path())?;
+    agent
+        .run(
+            &session,
+            &worker,
+            None,
+            &CancellationToken::new(),
+            &mut |event| {
+                if event.kind == "tool_end" && event.data["segment"] == 1 {
+                    std::fs::write(&file, "later").unwrap();
+                }
+            },
+        )
+        .await?;
+    let memory = session.snapshot().memory;
+    assert_eq!(memory.read(SegmentId(1), 0)?, "first");
+    assert_eq!(memory.read(SegmentId(2), 0)?, "later");
+    Ok(())
+}
+
 #[tokio::test]
 async fn no_recursive_memory_or_repeated_side_effects() -> Result<()> {
     let d = tempfile::tempdir()?;

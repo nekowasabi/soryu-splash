@@ -345,6 +345,7 @@ impl<B: InferenceBackend> Agent<B> {
                 return Ok(s.outcome(Status::Complete, text));
             }
             let mut error = None;
+            let mut read_tree = None;
             for call in &reply.calls {
                 let result = if error.is_some() {
                     Ok("Skipped after tool failure.".to_owned())
@@ -352,7 +353,7 @@ impl<B: InferenceBackend> Agent<B> {
                     tokio::select! {
                         biased;
                         _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
-                        result=progress.execute(&mut s,tools,call,&mut turn,observer)=>result
+                        result=progress.execute(&mut s,tools,call,&mut turn,observer,&mut read_tree)=>result
                     }
                 };
                 let text = result.unwrap_or_else(|e| {
@@ -398,9 +399,14 @@ impl Progress {
         call: &ToolCall,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
+        read_tree: &mut Option<String>,
     ) -> Result<String> {
         let name = call.name.as_str();
         let args = &call.arguments;
+        let read = matches!(name, "read" | "grep" | "glob" | "ls");
+        if !read {
+            *read_tree = None;
+        }
         if matches!(name, "mem_read" | "mem_grep") {
             return Ok(s
                 .memory
@@ -410,16 +416,25 @@ impl Progress {
         let id = s.memory.next_id()?;
         let h = &mut s.history;
         let mut digest = None;
-        if matches!(name, "read" | "grep" | "glob" | "ls" | "bash") {
-            let tree = executor.execute("_digest", &Value::Null).await?;
-            ensure!(
-                tree.code == 0 && !tree.stdout.trim().is_empty(),
-                "workspace digest failed: {}",
-                tree.stderr
-            );
-            digest = Some(tree.stdout.trim().to_owned());
-            if let Action::Block { source, escalate } =
-                h.guard.check(h.turn, name, args, tree.stdout, id)
+        if read || name == "bash" {
+            // Why: Share scans within one read batch, but recheck external edits before blocking a repeat.
+            let tree = match read_tree.take() {
+                Some(tree) if !h.guard.seen(name, args) => tree,
+                _ => {
+                    let tree = executor.execute("_digest", &Value::Null).await?;
+                    ensure!(
+                        tree.code == 0 && !tree.stdout.trim().is_empty(),
+                        "workspace digest failed: {}",
+                        tree.stderr
+                    );
+                    tree.stdout
+                }
+            };
+            if read {
+                *read_tree = Some(tree.clone());
+            }
+            digest = Some(tree.trim().to_owned());
+            if let Action::Block { source, escalate } = h.guard.check(h.turn, name, args, tree, id)
             {
                 self.penalty |= escalate;
                 emit(
