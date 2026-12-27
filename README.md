@@ -32,6 +32,17 @@ soryu code-1
 
 対話は `/exit` または入力の終端で終了。通常実行では再開に使える ID を標準エラーに出す。`--mode json` は各イベントを1行の JSON で出力する。`type=session` の `data.id` がセッション ID。`type=result` と終了コードで完了を判定する。`--print` は標準入力をツールなしで処理する。
 
+通常の対話では、処理内容・経過時間・操作回数を端末の1行に表示する。「下書き」は生成中の冒頭部分で、再試行や操作の開始時に消える。確定した回答を標準出力に、進捗と完了状態を標準エラーに出す。`--mode json`、`-p`、パイプからの入力ではこの進捗行を表示しない。
+
+| 操作 | 動作 |
+|---|---|
+| ↑ / ↓ | この対話で入力した行を呼び出す。先頭が空白の行は候補に加えない |
+| 実行中の Ctrl+C | 同じセッションの実行中・待機中の依頼を中断し、受け付けられたら入力に戻る。実行済みの変更は残る |
+| 入力中の Ctrl+C | 対話を終了する（終了コード130） |
+| `/exit`、空行で Ctrl+D | 最後の依頼の終了コードで対話を終了する |
+
+矢印キー用の入力履歴はメモリ内だけに保持する。送信した依頼は、先頭が空白のものも含めてセッションに保存する。`--resume` で会話を再開できる。
+
 | 終了コード | 意味 |
 |---:|---|
 | 0 | 正常完了。固定課題は契約を検証済み |
@@ -64,6 +75,10 @@ allow_git_commit: true
 
 `cargo test` は導入済みの Rust ツールチェーンと Cargo レジストリのキャッシュを読み取り専用で使う。ホームは実行ごとの一時領域で、Cargo の認証情報は引き継がない。依存パッケージはホストで事前に取得しておく。通信や隔離環境の入れ子が必要なテストはホストで実行する。
 
+`read` の `offset` は1始まりの行番号、`limit` は行数。ローカルでは指定範囲に対して64 MiBの出力上限を適用する。大きなログでも、必要な行だけを指定して読める。
+
+`bash` で `verify=true` を指定した検証は `set -eo pipefail` で実行する。検証成功は、検査として扱えるコマンドが終了コード0を返したことを示す。テストの網羅性やスクリプト内部の判定までは保証しない。検証後の単純な `git status` や `git diff` はローカルで読み取り専用にし、作業ツリーの変化を検出した場合は再検証を求める。
+
 ## セッション API
 
 Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <token>` が必要。送信本文は JSON とする。
@@ -79,13 +94,17 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 | `POST /v1/shutdown` | 新規接続の受け付けを止め、処理中の要求が終わったらデーモンを停止 |
 | `POST /v1/chat/completions` | OpenAI 形式の単発要求。ストリーミング時の使用量は `stream_options.include_usage=true` で取得。ツール呼び出しの実行は呼び出し元が担当 |
 
-`--effort` は `low`、`medium`、`high`（既定）、`xhigh`。`--priority` は `foreground`、`normal`（既定）、`background`。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
+`--effort` は `low`、`medium`、`high`（既定）、`xhigh`。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
+
+`--priority` は `foreground`、`normal`、`background` から選ぶ。新しい通常の対話では `foreground` が既定で、実行中の `background` の推論に一度だけ割り込める。先行処理を待たせたくないときは `soryu --priority normal` を使う。`-p`、`--mode json`、標準入力からの一括実行と API の既定は `normal`。`--resume` では作成時の優先度を維持する。
 
 [旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `high` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
 
 ## スキルと子タスク
 
-`~/.soryu/skills`（後勝ち）と `~/.agents/skills` にある `SKILL.md` を読み取る。デーモン起動時に `~/.soryu/skills` を作成し、そこに配置したスキルはグローバルとして使える。作業ツリーの `.agents/skills` も読み取る。`disable-model-invocation: true` は一覧に自動掲載しない。`/<名前>` と `/skill:<名前>` で明示的に呼べる。同名の場合は作業側を優先し、グローバル側では `~/.soryu/skills` を優先する。
+デーモンは起動時に `~/.soryu/skills` を作り、`~/.agents/skills`、`~/.soryu/skills` の順で `SKILL.md` を読み込む。同名なら後者を優先する。グローバルスキルの追加や名前の変更は、デーモンの再起動後に反映される。
+
+作業ツリーの `.agents/skills` は最初の依頼と `/` で始まる依頼のときに読み込む。同名のグローバルスキルより優先する。`disable-model-invocation: true` のスキルは自動掲載されない。`/<名前>` と `/skill:<名前>` で明示的に呼び出せる。
 
 - `/poteto-mode` は `worker.md` を先頭に置き、絶対パス付きで展開する。
 - `/interrogate` は未コミット変更を含む2つの検証用作業ツリーで読み取り専用の検証を行う。
