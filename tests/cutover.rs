@@ -104,9 +104,18 @@ impl Fixture {
     }
     fn upstream(&self) -> Result<()> {
         let listener = UnixListener::bind(&self.splash)?;
+        let gate = self._tmp.path().to_path_buf();
         let app=Router::new()
         // Why: Replying before reading the body closes the socket mid-write and fails the client with EPIPE.
-        .route("/v1/chat/completions/count_tokens",post(|_:axum::body::Bytes|async{Json(json!({"input_tokens":100}))}))
+        .route("/v1/chat/completions/count_tokens",post(move |_: axum::body::Bytes| {
+            let gate = gate.clone();
+            async move {
+                if fs::rename(gate.join("hold-count"), gate.join("count-started")).is_ok() {
+                    while !gate.join("release-count").exists() { sleep(Duration::from_millis(10)).await; }
+                }
+                Json(json!({"input_tokens":100}))
+            }
+        }))
         .route("/v1/chat/completions",post(|Json(body):Json<Value>| async move{
             let last=body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             if last.contains("fail deliberately"){return "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n".to_owned()}
@@ -329,7 +338,12 @@ async fn interactive_priority_honors_explicit_choice_and_survives_resume() -> Re
     ] {
         let mut terminal = Terminal::start(&f, true, args)?;
         let screen = terminal.send("/exit", |s| s.ends_with("/exit"))?;
-        let id = screen.split_whitespace().nth(2).context("missing ID")?;
+        let id = screen
+            .lines()
+            .find_map(|line| line.strip_prefix("soryu --resume "))
+            .context("missing ID")?
+            .trim();
+        Uuid::parse_str(id).context("invalid session ID")?;
         assert!(terminal.finish().await?.status.success());
         let out = f
             .client(&["--resume", id, "--mode", "json", "-p", "hello"])
@@ -691,3 +705,6 @@ async fn concurrent_posts_are_serialized_and_interrupt_is_nonzero() -> Result<()
     );
     Ok(())
 }
+
+#[path = "cutover/projects.rs"]
+mod projects;
