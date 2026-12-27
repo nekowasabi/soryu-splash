@@ -88,7 +88,8 @@ impl Fixture {
     fn upstream(&self) -> Result<()> {
         let listener = UnixListener::bind(&self.splash)?;
         let app=Router::new()
-        .route("/v1/chat/completions/count_tokens",post(||async{Json(json!({"input_tokens":100}))}))
+        // Why: Replying before reading the body closes the socket mid-write and fails the client with EPIPE.
+        .route("/v1/chat/completions/count_tokens",post(|_:axum::body::Bytes|async{Json(json!({"input_tokens":100}))}))
         .route("/v1/chat/completions",post(|Json(body):Json<Value>| async move{
             let last=body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             if last.contains("fail deliberately"){return "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n".to_owned()}
