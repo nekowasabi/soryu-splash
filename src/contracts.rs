@@ -95,14 +95,27 @@ impl Expression<'_> {
     }
 }
 fn valid_code(code: &str, n: i128) -> bool {
-    let Some(body) = code.trim_end().strip_prefix("def score(x):") else {
+    let Some(body) = code
+        .trim_end_matches([' ', '\t', '\n', '\r'])
+        .strip_prefix("def score(x):")
+    else {
         return false;
     };
-    let body = body.trim_start_matches([' ', '\t']);
-    if body.starts_with('\n') && !body.starts_with("\n ") && !body.starts_with("\n\t") {
+    let (before, after) = match body.rsplit_once('\n') {
+        Some((before, after)) => (before, after),
+        None => ("", body),
+    };
+    if !before
+        .chars()
+        .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+        || (body.contains('\n') && !matches!(after.chars().next(), Some(' ') | Some('\t')))
+    {
         return false;
     }
-    let Some(expr) = body.trim_start().strip_prefix("return ") else {
+    let Some(expr) = after
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix("return ")
+    else {
         return false;
     };
     if expr.contains(['\n', '\r']) || code.len() > 8192 {
@@ -176,14 +189,12 @@ pub async fn run(
         }
         let body = json!({"messages":[{"role":"user","content":format!("Return ONLY a JSON object with string keys answer.py and README.md and complete file contents as string values. answer.py must be exactly def score(x): return <expression> for {n}*x*x + {}*x - {}. Use only x, integers 0..9999, parentheses and + - *. README.md must contain the exact separate line: {example}. No markdown fences. Still missing: {next:?}",n+1,n+2)}],"max_tokens":2048,"reasoning_effort":"low"});
         turn.turn_id += 1;
-        let reply = {
-            let _hot = agent
-                .scheduler
-                .admit(agent.backend.count(&body).await?, 2048)
-                .await?;
-            let _lane = agent.scheduler.acquire(Priority::Normal).await;
-            agent.backend.infer(body, turn, cancel, observer).await?
-        };
+        let reply = agent
+            .infer_turn(cancel, Priority::Normal, 2048, turn, observer, async move {
+                let count = agent.backend.count(&body).await?;
+                Ok::<_, anyhow::Error>((body, count))
+            })
+            .await?;
         tries += 1;
         let text = reply.message["content"]
             .as_str()
@@ -228,5 +239,21 @@ mod tests {
         }
         assert!(serde_json::from_str::<Files>(r#"{"answer.py":"a","answer.py":"b"}"#).is_err());
         assert!(serde_json::from_str::<Files>(r#"{"../../x":"oops"}"#).is_err());
+        for (code, expected) in [
+            ("def score(x):\r\nreturn x*x+2*x-3", false),
+            ("def score(x):\n  \nreturn x*x+2*x-3", false),
+            ("def score(x):\n\u{3000}return x*x+2*x-3", false),
+            ("def score(x):\u{3000}return x*x+2*x-3", false),
+            ("def score(x): return x*x+2*x-3", true),
+            ("def score(x):return x*x+2*x-3", true),
+            ("def score(x):\n    return x*x+2*x-3", true),
+            ("def score(x):\r\n    return x*x+2*x-3", true),
+            ("def score(x):\n\treturn x*x+2*x-3", true),
+            ("def score(x):\r\n\treturn x*x+2*x-3", true),
+            ("def score(x):\n\n    return x*x+2*x-3", true),
+            ("def score(x):\n  \n    return x*x+2*x-3", true),
+        ] {
+            assert_eq!(valid_code(code, 1), expected);
+        }
     }
 }

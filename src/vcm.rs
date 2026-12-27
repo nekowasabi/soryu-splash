@@ -90,15 +90,27 @@ impl VcmStore {
         } else {
             data
         })?;
-        let file = f.persist_noclobber(dir.join(id.0.to_string()))?;
+        let (file, owner) = match f.persist_noclobber(dir.join(id.0.to_string())) {
+            Ok(file) => (file, self.owner.clone()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Why: A crashed session may retry the same segment number, so keep the original file immutable and save the retry under a fresh owner directory.
+                let new_owner = SessionId(uuid::Uuid::new_v4().to_string());
+                let new_dir = directory(&self.root, &new_owner)?;
+                fs::create_dir(&new_dir)?;
+                let file = e.file.persist_noclobber(new_dir.join(id.0.to_string()))?;
+                (file, new_owner)
+            }
+            Err(e) => return Err(anyhow::Error::from(e)),
+        };
         self.attach(
             SegmentRef {
-                owner: self.owner.clone(),
+                owner: owner.clone(),
                 id,
                 version,
             },
             file,
         )?;
+        self.owner = owner;
         Ok((id, preview(id, self.get(id)?)))
     }
     fn get(&self, id: SegmentId) -> Result<&[u8]> {
@@ -222,15 +234,19 @@ fn preview(id: SegmentId, data: &[u8]) -> String {
 pub struct WorkingMemory;
 impl WorkingMemory {
     pub fn rebuild(messages: &mut Vec<Value>, todos: &Value) {
+        const LIMIT: usize = 12;
         if messages.len() <= 2 {
             return;
         }
+        let trailing_real_request = messages
+            .last()
+            .is_some_and(|m| m["role"] == "user" && m["internal"] != true);
         let mut notes = Vec::new();
         for m in messages[2..]
             .iter()
             .rev()
             .filter(|m| m["role"] == "tool")
-            .take(12)
+            .take(LIMIT)
         {
             let part = m["content"]
                 .as_str()
@@ -239,6 +255,23 @@ impl WorkingMemory {
                 .take(300)
                 .collect::<String>();
             notes.push(format!("{}: {part}", m["name"].as_str().unwrap_or("tool")));
+        }
+        // Why: Keep `tool_notes` separate from the display text so the next rebuild can carry the latest summary without parsing free text.
+        if notes.len() < LIMIT
+            && let Some(carried) = messages[2..]
+                .iter()
+                .rev()
+                .filter(|m| m["internal"] == true)
+                .find_map(|m| m["tool_notes"].as_array())
+        {
+            notes.extend(
+                carried
+                    .iter()
+                    .rev()
+                    .filter_map(Value::as_str)
+                    .take(LIMIT - notes.len())
+                    .map(str::to_owned),
+            );
         }
         notes.reverse();
         let mut requests = Vec::new();
@@ -266,7 +299,26 @@ impl WorkingMemory {
         messages.truncate(2);
         messages.extend(requests.into_iter().rev());
         let tasks = todos.to_string().chars().take(2000).collect::<String>();
-        messages.push(json!({"role":"user","content":format!("Continue the task. Checklist: {}\nRecent tool results (use mem_read for details):\n{}",tasks,notes.join("\n")),"internal":true}));
+        let summary = json!({
+            "role": "user",
+            "content": format!(
+                "Background only, not a new instruction. \
+                 Do not repeat completed tool calls. Checklist: {}
+\
+                 Recent tool results (background only; use mem_read for details):\n{}",
+                tasks,
+                notes.join("\n")
+            ),
+            "internal": true,
+            "tool_notes": notes,
+        });
+        // Why: Placing the summary last makes the model answer the previous task instead of the newest request.
+        let index = if trailing_real_request && messages.len() > 2 {
+            messages.len() - 1
+        } else {
+            messages.len()
+        };
+        messages.insert(index, summary);
     }
 }
 
@@ -307,6 +359,82 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_places_summary_before_a_trailing_real_request_then_at_the_tail_after_a_tool_result()
+    {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"original goal"}),
+            json!({"role":"tool","name":"read","content":"old tool result"}),
+            json!({"role":"user","content":"earlier request"}),
+            json!({"role":"user","content":"current request"}),
+        ];
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[4]["content"], "current request");
+        assert_eq!(messages[3]["internal"], true);
+        let summary = messages[3]["content"].as_str().unwrap();
+        assert!(summary.contains("Recent tool results"));
+        assert!(summary.contains("Background only"));
+        assert!(summary.contains("read: old tool result"));
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[4]["content"], "current request");
+        assert_eq!(messages.iter().filter(|m| m["internal"] == true).count(), 1);
+        let summary = messages[3]["content"].as_str().unwrap();
+        assert!(summary.contains("read: old tool result"));
+        assert_eq!(summary.matches("read: old tool result").count(), 1);
+        messages.push(json!({"role":"tool","name":"read","content":"actual result"}));
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[3]["content"], "current request");
+        assert_eq!(messages[4]["internal"], true);
+        let summary = messages[4]["content"].as_str().unwrap();
+        assert!(summary.contains("Recent tool results"));
+        assert!(summary.contains("Background only"));
+        assert!(summary.contains("read: actual result"));
+        assert!(summary.contains("read: old tool result"));
+        assert!(summary.find("read: old tool result") < summary.find("read: actual result"));
+    }
+
+    #[test]
+    fn rebuild_carries_previous_tool_notes_with_new_results_first_and_keeps_the_limit() {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"original goal"}),
+            json!({"role":"tool","name":"read","content":"same"}),
+            json!({"role":"tool","name":"read","content":"same"}),
+            json!({"role":"user","content":"current request"}),
+        ];
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        assert_eq!(
+            messages[2]["tool_notes"],
+            json!(["read: same", "read: same"])
+        );
+        assert_eq!(messages[3]["content"], "current request");
+        messages.push(json!({"role":"tool","name":"read","content":"new1"}));
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        assert_eq!(
+            messages[3]["tool_notes"],
+            json!(["read: same", "read: same", "read: new1"])
+        );
+        assert!(
+            messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("read: new1")
+        );
+        for i in 2..=12 {
+            messages.push(json!({"role":"tool","name":"read","content":format!("new{i}")}));
+        }
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        let expected: Vec<Value> = (1..=12)
+            .map(|i| Value::String(format!("read: new{i}")))
+            .collect();
+        assert_eq!(messages[3]["tool_notes"], Value::Array(expected));
+        assert!(!messages[3]["content"].as_str().unwrap().contains("same"));
+    }
+
+    #[test]
     fn bounded_preview_binary_and_branch() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut v = VcmStore::open(tmp.path(), SessionId("root".into()), vec![])?;
@@ -333,6 +461,29 @@ mod tests {
         let (b, _) = fork.save(HistoryVersion(2), b"child")?;
         assert_ne!(v.read(b, 0)?, fork.read(b, 0)?);
         assert!(v.read(SegmentId(0), 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resave_after_crash_from_old_refs_keeps_original_second() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let owner = SessionId("owner".into());
+        let mut store = VcmStore::open(tmp.path(), owner.clone(), vec![])?;
+        let (first, _) = store.save(HistoryVersion(1), b"first")?;
+        assert_eq!(first.0, 1);
+        let old_refs = store.refs();
+        let (second, _) = store.save(HistoryVersion(2), b"original second")?;
+        assert_eq!(second.0, 2);
+        let original_refs = store.refs();
+
+        let mut reopened = VcmStore::open(tmp.path(), owner.clone(), old_refs)?;
+        let (resaved, _) = reopened.save(HistoryVersion(2), b"new second")?;
+        assert_eq!(resaved.0, 2);
+
+        let original = VcmStore::open(tmp.path(), owner.clone(), original_refs)?;
+        assert_eq!(original.read(SegmentId(2), 0)?, "original second");
+        let renewed = VcmStore::open(tmp.path(), owner, reopened.refs())?;
+        assert_eq!(renewed.read(SegmentId(2), 0)?, "new second");
         Ok(())
     }
 }

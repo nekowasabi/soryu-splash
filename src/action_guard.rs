@@ -2,7 +2,7 @@ use crate::types::SegmentId;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::VecDeque, fs, path::Path};
+use std::{collections::VecDeque, fs, os::unix::fs::MetadataExt, path::Path};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Key {
@@ -134,38 +134,84 @@ impl ActionLoopGuard {
 }
 
 pub(crate) fn digest() -> Result<String> {
+    fn file_digest(path: &Path) -> std::io::Result<(u32, blake3::Hash)> {
+        let mut file = fs::File::open(path)?;
+        let mode = file.metadata()?.mode();
+        let mut hash = blake3::Hasher::new();
+        std::io::copy(&mut file, &mut hash)?;
+        Ok((mode, hash.finalize()))
+    }
     fn visit(dir: &Path, h: &mut blake3::Hasher) -> Result<()> {
         let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name();
+        entries.retain(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some(".git" | ".worktree" | ".audit")
+            )
+        });
+        entries.sort_by_cached_key(|e| e.file_name());
+        // Why: Large directories only; parallel file reads preserve the serial digest order.
+        let mut file_digests: Vec<Option<(u32, blake3::Hash)>> = Vec::new();
+        if entries.len() >= 1024 {
+            file_digests.resize(entries.len(), None);
+            let chunk_size = entries.len().div_ceil(4);
+            std::thread::scope(|s| -> Result<()> {
+                let mut handles = Vec::new();
+                for (entries_chunk, results_chunk) in entries
+                    .chunks(chunk_size)
+                    .zip(file_digests.chunks_mut(chunk_size))
+                {
+                    handles.push(std::thread::Builder::new().spawn_scoped(
+                        s,
+                        move || -> std::io::Result<()> {
+                            for (entry, slot) in entries_chunk.iter().zip(results_chunk.iter_mut())
+                            {
+                                if entry.file_type()?.is_file() {
+                                    *slot = Some(file_digest(&entry.path())?);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?);
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| std::io::Error::other("worker thread panicked"))??;
+                }
+                Ok(())
+            })?;
+        }
+        for (index, entry) in entries.into_iter().enumerate() {
+            let kind = entry.file_type()?;
             if matches!(
-                name.to_str(),
-                Some(
-                    ".git"
-                        | ".worktree"
-                        | ".audit"
-                        | "target"
-                        | "__pycache__"
-                        | ".pytest_cache"
-                        | "node_modules"
-                )
-            ) {
+                entry.file_name().to_str(),
+                Some("target" | "__pycache__" | ".pytest_cache" | "node_modules")
+            ) && kind.is_dir()
+            {
                 continue;
             }
             let path = entry.path();
-            let kind = entry.file_type()?;
             h.update(path.as_os_str().as_encoded_bytes());
             h.update(&[0]);
-            if kind.is_dir() {
-                visit(&path, h)?;
-            } else if kind.is_file() {
-                let mut file = fs::File::open(path)?;
-                let mut hash = blake3::Hasher::new();
-                std::io::copy(&mut file, &mut hash)?;
-                h.update(hash.finalize().as_bytes());
-            } else if kind.is_symlink() {
-                h.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
+            if kind.is_file() {
+                let (mode, hash) = if file_digests.is_empty() {
+                    file_digest(&path)?
+                } else {
+                    match file_digests[index] {
+                        Some(v) => v,
+                        None => return Err(anyhow::anyhow!("missing file digest")),
+                    }
+                };
+                h.update(&mode.to_be_bytes());
+                h.update(hash.as_bytes());
+            } else {
+                h.update(&entry.metadata()?.mode().to_be_bytes());
+                if kind.is_dir() {
+                    visit(&path, h)?;
+                } else if kind.is_symlink() {
+                    h.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+                }
             }
         }
         Ok(())

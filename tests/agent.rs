@@ -54,6 +54,7 @@ impl InferenceBackend for Probe {
                 "done" => break,
                 "verify" => ("bash", json!({"command":"cargo test","verify":true})),
                 "checkfile" => ("bash", json!({"command":"test -s file","verify":true})),
+                "grep" => ("bash", json!({"command":"grep -n initial file"})),
                 "logcheck" => (
                     "bash",
                     json!({"command":"test -s file && echo checked >> check.log","verify":true}),
@@ -70,6 +71,10 @@ impl InferenceBackend for Probe {
                     "bash",
                     json!({"command":"git status --short; echo ---; git diff", "verify":true}),
                 ),
+                "diffhead" => (
+                    "bash",
+                    json!({"command":"git diff --stat; git diff -- file | head -n 120", "verify":true}),
+                ),
                 "change" => (
                     "bash",
                     json!({"command":"git status --short; printf changed > file"}),
@@ -78,6 +83,22 @@ impl InferenceBackend for Probe {
                 "masked" => (
                     "bash",
                     json!({"command":"echo checking; test -s missing || echo FAILED","verify":true}),
+                ),
+                "shortcircuit" => (
+                    "bash",
+                    json!({"command":"cd . && test -s missing && if test -s file; then echo ok; else echo failed; fi && echo done || true","verify":true}),
+                ),
+                "cdguard" => (
+                    "bash",
+                    json!({"command":"cd . || exit 1\ntest -s file","verify":true}),
+                ),
+                "iffalse" => (
+                    "bash",
+                    json!({"command":"if false; then\n  test -s surely_missing\nfi","verify":true}),
+                ),
+                "whilefalse" => (
+                    "bash",
+                    json!({"command":"while false; do\n  test -s surely_missing\ndone","verify":true}),
                 ),
                 "labelled" => (
                     "bash",
@@ -259,6 +280,14 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
     )?;
     std::fs::write(dir.path().join("other"), "other")?;
     for (script, edit_after, want) in [
+        ("checkfile", None, Status::Complete),
+        ("checkfile", Some(1), Status::Partial),
+        ("diffhead", None, Status::Partial),
+        ("checkfile diffhead", None, Status::Complete),
+        ("checkfile diffhead", Some(1), Status::Partial),
+        ("checkfile grep", None, Status::Complete),
+        ("grep", None, Status::Partial),
+        ("checkfile grep", Some(1), Status::Partial),
         ("checkfile diff", None, Status::Complete),
         ("checkfile gitclaim", None, Status::Complete),
         ("checkfile labeldiff", None, Status::Complete),
@@ -273,6 +302,10 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
         ("checkfile change", None, Status::Partial),
         ("checkfile failed", None, Status::Partial),
         ("masked", None, Status::Partial),
+        ("shortcircuit", None, Status::Partial),
+        ("cdguard", None, Status::Complete),
+        ("iffalse", None, Status::Partial),
+        ("whilefalse", None, Status::Partial),
         ("failed gitclaim", None, Status::Partial),
         ("gitclaim", None, Status::Partial),
     ] {
@@ -297,6 +330,27 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
             assert_eq!(std::fs::read_to_string(dir.path().join("file"))?, "changed");
         }
     }
+    // Recovery: an external change after the first check must hold the first
+    // final answer, and a second check of the changed file must complete.
+    std::fs::write(dir.path().join("file"), "initial")?;
+    let state = tempfile::tempdir()?;
+    let (agent, _, history) = setup(&["checkfile", "done", "checkfile", "done"]);
+    let out = agent
+        .run(
+            &Session::new(history, state.path())?,
+            &worker,
+            None,
+            &CancellationToken::new(),
+            &mut |event| {
+                if event.kind == "tool_end" && event.data["segment"].as_u64() == Some(1) {
+                    std::fs::write(dir.path().join("file"), "changed").unwrap();
+                }
+            },
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 4);
+    assert_eq!(std::fs::read_to_string(dir.path().join("file"))?, "changed");
     Ok(())
 }
 
@@ -311,6 +365,35 @@ async fn child_wait_releases_slot_and_unverified_completion_is_deferred() -> Res
     assert_eq!(out.status, Status::Complete);
     assert_eq!(out.version.0, 4);
     assert_eq!(*t.calls.lock().unwrap(), ["task", "bash"]);
+    Ok(())
+}
+#[tokio::test]
+async fn third_unverified_answer_is_returned_with_prefix_and_kept_in_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["done", "done", "done"]);
+    let session = Session::new(h, dir.path())?;
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(out.text, "【未検証】answer");
+    let sent = a.backend.sent.lock().unwrap();
+    for index in [1, 2] {
+        let text = sent[index]["messages"].to_string();
+        assert!(text.contains("The previous answer was not delivered to the user."));
+        assert!(text.contains("Never repeat a one-shot command."));
+        assert!(text.contains("If the user forbids additional tools, commands, or verification"));
+        assert!(text.contains("call no additional tools"));
+        assert!(text.contains("return the final answer immediately"));
+        assert!(text.contains("even if unverified"));
+        assert!(text.contains("preserving the specified format"));
+        assert!(text.contains("Otherwise, use bash with verify=true"));
+        assert!(text.contains("Unrelated search is not verification."));
+    }
+    let history = session.snapshot().history;
+    let last = history.messages.last().expect("missing final history");
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(last["content"], "【未検証】answer");
     Ok(())
 }
 #[tokio::test]
@@ -342,6 +425,21 @@ async fn isolated_workers_do_not_replace_or_invalidate_parent_checks() -> Result
 }
 
 #[tokio::test]
+async fn normal_mode_final_answer_does_not_rescan_after_verification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (a, t, mut h) = setup(&["verify", "done"]);
+    h.require_verification = false;
+    let session = Session::new(h, dir.path())?;
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*t.digests.lock().unwrap(), 2);
+    assert_eq!(*t.calls.lock().unwrap(), ["bash"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (a, t, h) = setup(&["read other write read ls", "ls ls verify other", "done"]);
@@ -361,7 +459,7 @@ async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> 
             "tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1", "tree-1"
         ]
     );
-    assert_eq!(*t.digests.lock().unwrap(), 7);
+    assert_eq!(*t.digests.lock().unwrap(), 8);
     assert_eq!(
         *t.calls.lock().unwrap(),
         ["read", "read", "write", "read", "ls", "ls", "bash", "read"]
@@ -495,6 +593,8 @@ async fn oversized_rebuilt_history_preserves_the_initial_and_current_requests() 
     h.require_verification = false;
     h.messages
         .push(json!({"role":"user","content":"earlier request"}));
+    h.messages
+        .push(json!({"role":"tool","name":"read","content":"preserved result"}));
     let cap = WINDOW - OUTPUT;
     *agent.backend.counts.lock().unwrap() = vec![cap, cap + 1, WINDOW];
     agent
@@ -509,8 +609,22 @@ async fn oversized_rebuilt_history_preserves_the_initial_and_current_requests() 
     let sent = agent.backend.sent.lock().unwrap();
     let messages = sent[0]["messages"].as_array().unwrap();
     assert_eq!(messages[1]["content"], "goal");
-    assert_eq!(messages[2]["content"], "current request");
     assert_eq!(messages.len(), 4);
+    assert_eq!(messages[3]["content"], "current request");
+    assert!(
+        messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Recent tool results")
+    );
+    assert!(!sent[0].to_string().contains("\"internal\""));
+    assert!(!sent[0].to_string().contains("\"tool_notes\""));
+    assert!(
+        messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("read: preserved result")
+    );
     Ok(())
 }
 #[tokio::test]
@@ -571,6 +685,12 @@ async fn deadline_is_visible_before_verification_and_blocks_late_calls() -> Resu
     Ok(())
 }
 
+async fn workspace_digest(worker: &soryu::sandbox::LocalSandboxExecutor) -> Result<String> {
+    let digest = worker.execute("_digest", &Value::Null).await?;
+    assert_eq!(digest.code, 0);
+    Ok(digest.stdout)
+}
+
 #[tokio::test]
 async fn real_edit_changes_the_workspace_digest() -> Result<()> {
     use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
@@ -587,11 +707,56 @@ async fn real_edit_changes_the_workspace_digest() -> Result<()> {
             .execute("write", &json!({"path":"data","content":text}))
             .await?;
         assert_eq!(output.code, 0);
-        let digest = worker.execute("_digest", &Value::Null).await?;
-        assert_eq!(digest.code, 0);
-        assert_ne!(previous, digest.stdout);
-        previous = digest.stdout;
+        let current = workspace_digest(&worker).await?;
+        assert_ne!(previous, current);
+        previous = current;
     }
+    std::fs::write(dir.path().join("target"), "first")?;
+    assert_ne!(previous, workspace_digest(&worker).await?);
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(dir.path().join("data"))?.permissions();
+    let before = workspace_digest(&worker).await?;
+    permissions.set_mode(permissions.mode() ^ 0o100);
+    std::fs::set_permissions(dir.path().join("data"), permissions)?;
+    assert_ne!(before, workspace_digest(&worker).await?);
+    std::fs::create_dir_all(dir.path().join("nested"))?;
+    let before = workspace_digest(&worker).await?;
+    std::fs::create_dir_all(dir.path().join("nested/target"))?;
+    std::fs::write(dir.path().join("nested/target/inner"), "first")?;
+    assert_eq!(before, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_ignores_target_and_symlink_target_at_1024_entries() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    for i in (1..=1022).rev() {
+        std::fs::write(
+            dir.path().join(format!("file-{i:04}")),
+            format!("content-{i}"),
+        )?;
+    }
+    std::os::unix::fs::symlink("target/inner", dir.path().join("link"))?;
+    let first = workspace_digest(&worker).await?;
+    std::fs::create_dir_all(dir.path().join("target"))?;
+    std::fs::write(dir.path().join("target/inner"), "first")?;
+    assert_eq!(first, workspace_digest(&worker).await?);
+    std::fs::write(dir.path().join("target/inner"), "second")?;
+    assert_eq!(first, workspace_digest(&worker).await?);
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(dir.path().join("target/inner"))?.permissions();
+    permissions.set_mode(permissions.mode() ^ 0o100);
+    std::fs::set_permissions(dir.path().join("target/inner"), permissions)?;
+    assert_eq!(first, workspace_digest(&worker).await?);
+    std::fs::write(dir.path().join("file-0001"), "changed")?;
+    assert_ne!(first, workspace_digest(&worker).await?);
     Ok(())
 }
 

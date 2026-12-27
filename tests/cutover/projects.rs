@@ -240,6 +240,58 @@ async fn one_projects_paused_contract_does_not_hold_another_projects_contract() 
 }
 
 #[tokio::test]
+async fn cancelling_a_count_wait_releases_the_next_task_in_the_same_project() -> Result<()> {
+    for (first_extra, second_args) in [
+        (&["-p", "hello"][..], &["-p", "hello"][..]),
+        (&["code-1"][..], &["code-1"][..]),
+        (&["-p", "/arena compare"][..], &["-p", "hello"][..]),
+    ] {
+        let mut f = Fixture::new()?;
+        f.upstream()?;
+        f.start().await?;
+        if *first_extra == ["-p", "/arena compare"][..] {
+            let dir = f.work.join(".agents/skills/arena");
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: arena\ndescription: test\n---\n",
+            )?;
+        }
+        fs::write(f._tmp.path().join("hold-count"), "")?;
+        let id = Uuid::new_v4().to_string();
+        let mut first_args: Vec<&str> = vec!["--session-id", id.as_str()];
+        first_args.extend(first_extra);
+        let first = spawn(&f, &f.work, &first_args)?;
+        wait_file(&f._tmp.path().join("count-started")).await?;
+        let (code, reply) =
+            api(&f, Some(&f.work), &format!("/{id}/cancel"), Some(json!({}))).await?;
+        assert_eq!(code, 200, "{reply}");
+        assert_eq!(reply["cancelled"], true);
+        let result = timeout(Duration::from_secs(5), async {
+            let first_out = finish(first).await?;
+            anyhow::ensure!(
+                !first_out.status.success(),
+                "cancelled first request should end non-successfully"
+            );
+            success(finish(spawn(&f, &f.work, second_args)?).await?)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        fs::write(f._tmp.path().join("release-count"), "")?;
+        result.with_context(|| {
+            format!("timed out or failed for {first_extra:?} then {second_args:?}")
+        })??;
+        if *second_args == ["code-1"][..] {
+            anyhow::ensure!(
+                f.work.join(".audit/code-1/state.json").is_file(),
+                "missing code-1 state"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_project_registration_fails_before_serving() -> Result<()> {
     let f = Fixture::new()?;
     let subdir = f.work.join("nested");

@@ -137,6 +137,8 @@ impl Fixture {
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
             }else if last.trim()=="show previous message"{
                 attempts[attempts.len()-2]["content"].as_str().unwrap().to_owned()
+            }else if last.trim()=="show print priority"{
+                body["priority"].as_str().unwrap_or("normal").to_owned()
             }else if last.ends_with("show input"){last.to_owned()}
             else{format!("history {}",body["messages"].as_array().unwrap().len())};
             let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
@@ -265,8 +267,36 @@ async fn interactive_summary_separates_failed_checks_from_verified_results() -> 
     let out = terminal.finish().await?;
     let stdout = String::from_utf8(out.stdout)?;
     assert!(out.status.success());
-    assert_eq!(stdout.lines().count(), 3);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("【未検証】history "), "{stdout}");
+    assert!(lines[1].starts_with("history "), "{stdout}");
+    assert!(lines[2].starts_with("history "), "{stdout}");
     assert!(!stdout.contains('\x1b'));
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_unverified_answer_keeps_partial_status_and_prefix() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let result = f
+        .client(&["--mode", "json", "-p", "run bash: false | tail -1"])
+        .await?;
+    assert_eq!(
+        result.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout)?;
+    let last: Value = serde_json::from_str(stdout.lines().last().context("no result")?)?;
+    assert_eq!(last["type"], "result");
+    assert_eq!(last["data"]["status"], "partial");
+    let text = last["data"]["text"].as_str().context("missing text")?;
+    assert!(text.starts_with("【未検証】"), "{stdout}");
+    assert!(text.contains("history "), "{stdout}");
     Ok(())
 }
 
@@ -703,6 +733,118 @@ async fn concurrent_posts_are_serialized_and_interrupt_is_nonzero() -> Result<()
         timeout(Duration::from_secs(4), child.wait()).await??.code(),
         Some(130)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_after_unregistered_segment_keeps_original_and_completes() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let first = f.client(&["--session-id", &id, "-p", "hello"]).await?;
+    assert!(first.status.success());
+    assert_eq!(String::from_utf8(first.stdout)?.trim(), "history 2");
+    f.stop();
+    let data_dir = fs::read_dir(&f.state)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.join(&id).is_dir())
+        .context("session data directory not found")?;
+    let segment = data_dir.join(&id).join("1");
+    assert!(!segment.exists());
+    fs::write(&segment, "unregistered original segment")?;
+    f.start().await?;
+    let resumed = f
+        .client(&["--resume", &id, "-p", "run bash: test 7 -eq 7"])
+        .await?;
+    assert!(resumed.status.success());
+    let content = fs::read_to_string(&segment)?;
+    assert_eq!(content, "unregistered original segment");
+    f.stop();
+    f.start().await?;
+    let again = f.client(&["--resume", &id, "-p", "hello again"]).await?;
+    assert!(again.status.success());
+    assert!(String::from_utf8(again.stdout)?.contains("history"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_input_fails_before_startup_and_does_not_register_session() -> Result<()> {
+    for args in [
+        &["-p", ""][..],
+        &["-p", "   "][..],
+        &["--effort", "bogus", "-p", "hello"][..],
+        &["--priority", "bogus", "-p", "hello"][..],
+        &["--reasoning", "bogus", "-p", "hello"][..],
+    ] {
+        let f = Fixture::new()?;
+        let out = f.client(args).await?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(!f.state.exists(), "state created for {args:?}");
+        assert!(!f.socket.exists(), "socket created for {args:?}");
+    }
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let bad = f
+        .client(&["--mode", "json", "--session-id", &id, "-p", "   "])
+        .await?;
+    assert_eq!(bad.status.code(), Some(1));
+    let event: Value = serde_json::from_slice(&bad.stdout)?;
+    assert_eq!(event["type"], "error");
+    let good = f
+        .client(&[
+            "--mode",
+            "json",
+            "--session-id",
+            &id,
+            "--effort",
+            "xhigh",
+            "--reasoning",
+            "lean",
+            "-p",
+            "hello",
+        ])
+        .await?;
+    assert!(
+        good.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&good.stdout),
+        String::from_utf8_lossy(&good.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn print_priority_is_forwarded_to_upstream() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let input = f._tmp.path().join("print-input.txt");
+    fs::write(&input, "show print priority\n")?;
+    for (args, want) in [
+        (&["--print", "--priority", "background"][..], "background"),
+        (&["--print"][..], "normal"),
+    ] {
+        let mut cmd = tokio::process::Command::from(f.command());
+        let out = timeout(
+            Duration::from_secs(20),
+            cmd.args(args)
+                .stdin(fs::File::open(&input)?)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout)?.trim(), want);
+    }
     Ok(())
 }
 

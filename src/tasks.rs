@@ -259,25 +259,26 @@ impl Workers {
         let mut defs = crate::tools::definitions();
         defs.extend(crate::vcm::definitions());
         defs.push(task_tool());
-        let (mut body, n) = self.agent.prepare(h, &defs, false).await?;
-        body["max_tokens"] = json!(512);
-        body["thinking_token_budget"] = json!(256);
         let mut turn = TurnEnvelope::new(
             h.id.clone(),
             h.version,
             self.parent.next_turn(),
             h.salt.clone(),
         );
-        let _budget = self.agent.scheduler.admit(n, 512).await?;
-        let _lane = self.agent.scheduler.acquire(h.priority).await;
         let reply = self
             .agent
-            .backend
-            .infer(
-                body,
-                &mut turn,
+            .infer_turn(
                 &self.cancel,
+                h.priority,
+                512,
+                &mut turn,
                 &mut forward(self.events.clone()),
+                async {
+                    let (mut body, n) = self.agent.prepare(h, &defs, false).await?;
+                    body["max_tokens"] = json!(512);
+                    body["thinking_token_budget"] = json!(256);
+                    Ok::<_, anyhow::Error>((body, n))
+                },
             )
             .await?;
         if reply.finish_reason == "stop" {
@@ -329,28 +330,24 @@ impl Workers {
             h.salt.clone(),
         );
         let body = json!({"messages":[{"role":"user","content":instructions}],"reasoning_effort":Effort::High});
-        let tokens = self.agent.backend.count(&body).await?;
-        ensure!(
-            tokens <= crate::vcm::WINDOW - crate::vcm::OUTPUT,
-            "review overflow"
-        );
-        let reply = {
-            let _budget = self
-                .agent
-                .scheduler
-                .admit(tokens, crate::vcm::OUTPUT)
-                .await?;
-            let _lane = self.agent.scheduler.acquire(h.priority).await;
-            self.agent
-                .backend
-                .infer(
-                    body,
-                    &mut turn,
-                    &self.cancel,
-                    &mut forward(self.events.clone()),
-                )
-                .await?
-        };
+        let reply = self
+            .agent
+            .infer_turn(
+                &self.cancel,
+                h.priority,
+                crate::vcm::OUTPUT,
+                &mut turn,
+                &mut forward(self.events.clone()),
+                async move {
+                    let tokens = self.agent.backend.count(&body).await?;
+                    ensure!(
+                        tokens <= crate::vcm::WINDOW - crate::vcm::OUTPUT,
+                        "review overflow"
+                    );
+                    Ok::<_, anyhow::Error>((body, tokens))
+                },
+            )
+            .await?;
         ensure!(reply.finish_reason == "stop", "review incomplete");
         let text = group_result(
             arena,

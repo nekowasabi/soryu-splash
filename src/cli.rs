@@ -1,7 +1,8 @@
 use crate::{
-    agent::{Outcome, Status},
+    agent::{Outcome, ReasoningPolicy, Status},
     contracts,
     daemon::{self, Endpoint},
+    types::{Effort, Priority},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -343,8 +344,8 @@ impl Endpoint {
 
 pub const HELP: &str =
     "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
-      [--priority foreground|normal|background]
-soryu --print < 指示.txt
+      [--priority foreground|normal|background] [--reasoning keep_recent_reasoning|lean]
+soryu --print [--priority foreground|normal|background] < 指示.txt
 soryu code-N  (1〜15)
 soryu serve [--root DIR]... [--splash-socket PATH]
 soryu stop
@@ -364,6 +365,11 @@ fn input() -> Result<String> {
     Ok(prompt)
 }
 
+fn parse_enum<T: serde::de::DeserializeOwned>(raw: String, flag: &str) -> Result<T> {
+    serde_json::from_value::<T>(Value::String(raw))
+        .with_context(|| format!("{flag} の値が不正です"))
+}
+
 pub async fn run(args: Vec<String>) -> Result<u8> {
     if args == ["stop"] {
         stop_server().await?;
@@ -376,9 +382,9 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     let mut splash = env::var_os("SORYU_SPLASH_SOCKET").map(PathBuf::from);
     let (mut json_mode, mut contract, mut print) = (false, false, false);
     let (mut resume, mut session, mut prompt) = (None, None, None);
-    let mut effort = "high".to_owned();
-    let mut priority = None;
-    let mut reasoning = "keep_recent_reasoning".to_owned();
+    let mut effort = Effort::default();
+    let mut priority: Option<Priority> = None;
+    let mut reasoning = ReasoningPolicy::default();
     let mut legacy = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} の値が必要です"));
@@ -389,9 +395,9 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
                 ensure!(value()? == "json", "--mode json のみ指定可能です");
                 json_mode = true;
             }
-            "--effort" if !server => effort = value()?,
-            "--priority" if !server => priority = Some(value()?),
-            "--reasoning" if !server => reasoning = value()?,
+            "--effort" if !server => effort = parse_enum(value()?, &arg)?,
+            "--priority" if !server => priority = Some(parse_enum(value()?, &arg)?),
+            "--reasoning" if !server => reasoning = parse_enum(value()?, &arg)?,
             "--resume" if !server => resume = Some(Uuid::parse_str(&value()?)?.to_string()),
             "--session-id" if !server => session = Some(Uuid::parse_str(&value()?)?.to_string()),
             "-p" if !server && prompt.is_none() => prompt = Some(value()?),
@@ -451,12 +457,20 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     if prompt.is_none() && (print || !io::stdin().is_terminal()) {
         prompt = Some(input()?)
     }
+    if let Some(prompt) = &prompt
+        && prompt.trim().is_empty()
+    {
+        if json_mode {
+            println!("{}", json!({"type": "error", "message": "empty message"}));
+        }
+        bail!("empty message");
+    }
     if let Some(exit) = start_if_needed(&root, splash.as_deref()).await? {
         return Ok(exit);
     }
     let endpoint = Endpoint::load(false)?;
     if print {
-        let body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort});
+        let body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort,"priority":priority.unwrap_or_default()});
         let v = endpoint.api("/v1/chat/completions", Some(body)).await?;
         let c = &v["choices"][0];
         ensure!(c["finish_reason"] == "stop", "incomplete response");
@@ -474,10 +488,10 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     let info = if let Some(id) = resume {
         endpoint.api(&format!("/v1/sessions/{id}"), None).await?
     } else {
-        let priority = priority.as_deref().unwrap_or(if interactive && !json_mode {
-            "foreground"
+        let priority = priority.unwrap_or(if interactive && !json_mode {
+            Priority::Foreground
         } else {
-            "normal"
+            Priority::Normal
         });
         let options = json!({"workdir":root,"session_id":session,"priority":priority,"effort":effort,"reasoning":reasoning});
         endpoint.api("/v1/sessions", Some(options)).await?

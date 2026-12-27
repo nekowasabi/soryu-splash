@@ -20,6 +20,9 @@ use std::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+mod inspections;
+use inspections::{REPEAT_INSTRUCTION, compact_repeat};
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningPolicy {
@@ -59,10 +62,12 @@ impl History {
         }
     }
     fn request(&self, defs: &[Value], penalty: bool) -> Value {
-        let mut messages = self.messages.clone();
+        // Why: Many short repeated messages make input counting slow, so aggregate only old identical repeats and keep recent ones intact.
+        let mut messages = compact_repeat(&self.messages);
         for m in &mut messages {
-            if let Some(m) = m.as_object_mut() {
-                m.remove("internal");
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("internal");
+                obj.remove("tool_notes");
             }
         }
         let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
@@ -83,7 +88,7 @@ impl History {
     }
     fn append(&mut self, role: &str, text: String) {
         if role == "user" && self.repeats_inspection(&text) {
-            self.instruct("The workspace may have changed. For the repeated request below, use fresh read-only tool results instead of the earlier answer.");
+            self.instruct(REPEAT_INSTRUCTION);
         }
         self.messages.push(json!({"role":role,"content":text}));
     }
@@ -234,6 +239,29 @@ impl<B: InferenceBackend> Agent<B> {
         Ok((body, tokens))
     }
 
+    pub(crate) async fn infer_turn(
+        &self,
+        cancel: &CancellationToken,
+        priority: Priority,
+        output: u32,
+        turn: &mut TurnEnvelope,
+        observer: &mut Observer<'_>,
+        prepare: impl std::future::Future<Output = Result<(Value, u32)>>,
+    ) -> Result<crate::stream_guard::Reply> {
+        let pending = async move {
+            let (body, tokens) = prepare.await?;
+            let budget = self.scheduler.admit(tokens, output).await?;
+            let lane = self.scheduler.acquire(priority).await;
+            Ok::<_, anyhow::Error>((body, budget, lane))
+        };
+        let (body, _budget, _lane) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("cancelled"),
+            result = pending => result?,
+        };
+        self.backend.infer(body, turn, cancel, observer).await
+    }
+
     pub async fn run<E: ToolExecutor>(
         &self,
         session: &Session,
@@ -284,20 +312,16 @@ impl<B: InferenceBackend> Agent<B> {
                     h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
                 }
             }
-            let pending = async {
-                let (body, tokens) = self.prepare(h, &defs, progress.penalty).await?;
-                let budget = self.scheduler.admit(tokens, OUTPUT).await?;
-                let lane = self.scheduler.acquire(h.priority).await;
-                Ok::<_, anyhow::Error>((body, budget, lane))
-            };
-            let reply = {
-                let (body, _budget, _lane) = tokio::select! {
-                    biased;
-                    _=cancel.cancelled()=>bail!("cancelled"),
-                    result=pending=>result?
-                };
-                self.backend.infer(body, &mut turn, cancel, observer).await
-            };
+            let reply = self
+                .infer_turn(
+                    cancel,
+                    h.priority,
+                    OUTPUT,
+                    &mut turn,
+                    observer,
+                    self.prepare(h, &defs, progress.penalty),
+                )
+                .await;
             let reply = match reply {
                 Err(e)
                     if e.is::<crate::splash::RepeatedGeneration>()
@@ -357,32 +381,53 @@ impl<B: InferenceBackend> Agent<B> {
             }
             h.messages.push(message);
             if reply.calls.is_empty() {
-                if (h.require_verification || progress.changed || progress.task_failed)
-                    && progress.verified_tree.is_none()
+                // Why: Independent writes in a shared worktree must not invalidate other clients' verification at final answer.
+                if h.require_verification
+                    && let Some(verified) = &progress.verified_tree
                 {
+                    let current = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => bail!("cancelled"),
+                        result = workspace_digest(tools) => result?
+                    };
+                    if current != *verified {
+                        progress.verified_tree = None;
+                    }
+                }
+                let unverified =
+                    (h.require_verification || progress.changed || progress.task_failed)
+                        && progress.verified_tree.is_none();
+                if unverified && progress.unverified < 2 {
                     progress.unverified += 1;
                     h.instruct(
                         "Before finishing, respect all user constraints. Never repeat a one-shot command. \
-                         Use bash with verify=true for an independent check. To report an observed result, \
+                         If the user forbids additional tools, commands, or verification, call no additional tools and return the final answer immediately from the results already observed, even if unverified, preserving the specified format. \
+                         Otherwise, use bash with verify=true for an independent check. To report an observed result, \
                          corroborate the recorded exit status by inspecting the script, logs or artifacts without rerunning it. \
                          For changes, test actual behavior and edge cases against the requirements and fix failures. \
-                         A printed claim or a build alone is insufficient.",
+                         Unrelated search is not verification. A printed claim or a build alone is insufficient. The previous answer was not delivered to the user. \
+                         After verification, give a self-contained answer including all requested details and failures.",
                     );
                     session.commit(&mut s);
-                    if progress.unverified >= 3 {
-                        return Ok(s.outcome(Status::Partial, "verification missing"));
-                    }
                     continue;
                 }
-                let text = h
-                    .messages
-                    .last()
-                    .and_then(|m| m["content"].as_str())
-                    .context("empty final reply")?
-                    .to_owned();
-                ensure!(!text.trim().is_empty(), "empty final reply");
+                let (status, text) = {
+                    let last = h.messages.last_mut().context("empty final reply")?;
+                    let text = last["content"]
+                        .as_str()
+                        .context("empty final reply")?
+                        .to_owned();
+                    ensure!(!text.trim().is_empty(), "empty final reply");
+                    if unverified {
+                        let prefixed = format!("【未検証】{text}");
+                        last["content"] = json!(prefixed);
+                        (Status::Partial, prefixed)
+                    } else {
+                        (Status::Complete, text)
+                    }
+                };
                 session.commit(&mut s);
-                return Ok(s.outcome(Status::Complete, text));
+                return Ok(s.outcome(status, text));
             }
             let mut error = None;
             let mut read_tree = None;
