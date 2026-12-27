@@ -290,7 +290,7 @@ async fn child_wait_releases_slot_and_unverified_completion_is_deferred() -> Res
 #[tokio::test]
 async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (a, t, h) = setup(&["read other write read ls", "ls verify other", "done"]);
+    let (a, t, h) = setup(&["read other write read ls", "ls ls verify other", "done"]);
     let session = Session::new(h, dir.path())?;
     let mut trees = Vec::new();
     let out = a
@@ -303,12 +303,14 @@ async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> 
     assert_eq!(out.status, Status::Complete);
     assert_eq!(
         trees,
-        ["tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1"]
+        [
+            "tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1", "tree-1"
+        ]
     );
-    assert_eq!(*t.digests.lock().unwrap(), 5);
+    assert_eq!(*t.digests.lock().unwrap(), 6);
     assert_eq!(
         *t.calls.lock().unwrap(),
-        ["read", "read", "write", "read", "ls", "bash", "read"]
+        ["read", "read", "write", "read", "ls", "ls", "bash", "read"]
     );
     Ok(())
 }
@@ -319,15 +321,17 @@ async fn repeated_read_in_one_reply_observes_an_external_edit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("file");
     std::fs::write(&file, "first")?;
+    std::fs::write(dir.path().join("other"), "unrelated")?;
     let worker = LocalSandboxExecutor::new(
         dir.path(),
         std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
         &Catalog::default(),
         true,
     )?;
-    let (agent, _, mut history) = setup(&["read read", "done"]);
+    let (agent, _, mut history) = setup(&["other read read read", "done"]);
     history.require_verification = false;
-    let session = Session::new(history, dir.path())?;
+    let state = tempfile::tempdir()?;
+    let session = Session::new(history, state.path())?;
     agent
         .run(
             &session,
@@ -335,15 +339,22 @@ async fn repeated_read_in_one_reply_observes_an_external_edit() -> Result<()> {
             None,
             &CancellationToken::new(),
             &mut |event| {
-                if event.kind == "tool_end" && event.data["segment"] == 1 {
-                    std::fs::write(&file, "later").unwrap();
+                if event.kind == "tool_end" {
+                    match event.data["segment"].as_u64() {
+                        Some(1) => std::fs::write(&file, "temporary").unwrap(),
+                        Some(2) => std::fs::write(&file, "first").unwrap(),
+                        Some(3) => std::fs::write(&file, "later").unwrap(),
+                        _ => {}
+                    }
                 }
             },
         )
         .await?;
     let memory = session.snapshot().memory;
-    assert_eq!(memory.read(SegmentId(1), 0)?, "first");
-    assert_eq!(memory.read(SegmentId(2), 0)?, "later");
+    assert_eq!(memory.read(SegmentId(1), 0)?, "unrelated");
+    assert_eq!(memory.read(SegmentId(2), 0)?, "temporary");
+    assert_eq!(memory.read(SegmentId(3), 0)?, "first");
+    assert_eq!(memory.read(SegmentId(4), 0)?, "later");
     Ok(())
 }
 

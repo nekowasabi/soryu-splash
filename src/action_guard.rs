@@ -16,6 +16,8 @@ struct Seen {
     turn: u64,
     source: SegmentId,
     refused: bool,
+    #[serde(skip)]
+    shared_scan: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -37,11 +39,35 @@ impl ActionLoopGuard {
             .to_string()
     }
 
-    pub(crate) fn seen(&self, tool: &str, args: &Value) -> bool {
+    pub(crate) fn share_read(
+        &mut self,
+        turn: u64,
+        tool: &str,
+        args: &Value,
+        tree: &str,
+        source: SegmentId,
+    ) -> bool {
         let args = Self::args_key(args);
-        self.history
+        if self
+            .history
             .iter()
             .any(|hit| hit.key.tool == tool && hit.key.args == args)
+        {
+            return false;
+        }
+        // Why: A batch scan predates this read. Remember the call, but never block a retry on that evidence.
+        self.history.push_back(Seen {
+            key: Key {
+                tool: tool.into(),
+                args,
+                tree: tree.into(),
+            },
+            turn,
+            source,
+            refused: false,
+            shared_scan: true,
+        });
+        true
     }
 
     pub(crate) fn begin_request(&mut self) {
@@ -74,7 +100,11 @@ impl ActionLoopGuard {
         // Why: Instead of forgetting executed calls after 12 turns, retain them for sparse cycles until the request or tree changes.
         self.history
             .retain(|item| item.key.tree == key.tree && (recent(item) || !item.refused));
-        let mut prior = self.history.iter().rev().filter(|hit| hit.key == key);
+        let mut prior = self
+            .history
+            .iter()
+            .rev()
+            .filter(|hit| !hit.shared_scan && hit.key == key);
         let mut action = Action::Run;
         let mut source = next;
         let consecutive = self
@@ -97,6 +127,7 @@ impl ActionLoopGuard {
             turn,
             source,
             refused: action != Action::Run,
+            shared_scan: false,
         });
         action
     }

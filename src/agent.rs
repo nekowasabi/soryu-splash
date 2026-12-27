@@ -423,20 +423,18 @@ impl Progress {
         let id = s.memory.next_id()?;
         let h = &mut s.history;
         let mut digest = None;
-        if read || name == "bash" {
-            // Why: Share scans within one read batch, but recheck external edits before blocking a repeat.
-            let tree = match read_tree.take() {
-                Some(tree) if !h.guard.seen(name, args) => tree,
-                _ => {
-                    let tree = executor.execute("_digest", &Value::Null).await?;
-                    ensure!(
-                        tree.code == 0 && !tree.stdout.trim().is_empty(),
-                        "workspace digest failed: {}",
-                        tree.stderr
-                    );
-                    tree.stdout
-                }
-            };
+        if let Some(tree) = read_tree.as_deref()
+            && h.guard.share_read(h.turn, name, args, tree, id)
+        {
+            digest = Some(tree.trim().to_owned());
+        } else if read || name == "bash" {
+            let scan = executor.execute("_digest", &Value::Null).await?;
+            ensure!(
+                scan.code == 0 && !scan.stdout.trim().is_empty(),
+                "workspace digest failed: {}",
+                scan.stderr
+            );
+            let tree = scan.stdout;
             if read {
                 *read_tree = Some(tree.clone());
             }
