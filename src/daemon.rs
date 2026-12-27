@@ -431,6 +431,15 @@ async fn drive(
         }
     };
     let remaining = workers.collect().await;
+    if cancel.is_cancelled() && result.is_err() {
+        // Why: The request was saved before inference. Its interruption must survive resume and compaction too.
+        e.session
+            .append(
+                "user",
+                "[soryu] The previous request was interrupted. Do not resume it unless asked. Check the workspace before retrying.".into(),
+            )
+            .await;
+    }
     s.save(&e)?;
     match result {
         Err(err) if err.is::<Approval>() => Ok(Outcome {

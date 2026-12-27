@@ -126,6 +126,8 @@ impl Fixture {
             let always_empty=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("always empty"));
             let text=if always_empty || last.contains("empty once"){String::new()}else if last.contains("answer.py"){
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
+            }else if last.trim()=="show previous message"{
+                attempts[attempts.len()-2]["content"].as_str().unwrap().to_owned()
             }else if last.ends_with("show input"){last.to_owned()}
             else{format!("history {}",body["messages"].as_array().unwrap().len())};
             let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
@@ -293,16 +295,16 @@ async fn interactive_history_and_cancel_keep_the_prompt_usable() -> Result<()> {
         0
     );
     terminal.send("", |s| s.contains("中断しました") && s.ends_with("soryu>"))?;
-    terminal.send("次の依頼\r", |s| {
-        s.contains("次の依頼") && s.ends_with("soryu>")
+    terminal.send("show previous message\r", |s| {
+        s.contains("show previous message") && s.ends_with("soryu>")
     })?;
     terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
     let out = terminal.finish().await?;
     let stdout = String::from_utf8(out.stdout)?;
     assert!(out.status.success());
-    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert_eq!(stdout.lines().next(), Some("history 2"));
     assert!(
-        stdout.lines().all(|line| line.starts_with("history ")),
+        stdout.lines().nth(1).unwrap().contains("was interrupted"),
         "{stdout}"
     );
     Ok(())
