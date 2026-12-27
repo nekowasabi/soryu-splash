@@ -1,11 +1,14 @@
 use crate::{
+    commands::Config,
     skills::{Catalog, expand},
-    tools::{CAP, ToolExecutor, ToolOutput, captured, seconds},
+    tools::{CAP, ToolExecutor, ToolOutput, arg, captured, seconds},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    env,
+    ffi::OsString,
     fs,
     io::Seek,
     path::{Path, PathBuf},
@@ -13,6 +16,43 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, sync::Mutex as AsyncMutex, time::timeout};
+
+#[cfg(target_os = "macos")]
+const PATH: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
+#[cfg(target_os = "linux")]
+const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn git_identity(home: &Path) -> Result<()> {
+    // Why: Supply just the default identity, leaving local overrides in effect and credentials outside.
+    let out = std::process::Command::new("git")
+        .current_dir("/")
+        .env_clear()
+        .env("HOME", env::home_dir().context("no home")?)
+        .env("PATH", PATH)
+        .args(["var", "GIT_AUTHOR_IDENT"])
+        .output()?;
+    if out.status.success() {
+        let ident = std::str::from_utf8(&out.stdout)?;
+        let (name, email) = ident.split_once(" <").context("invalid Git identity")?;
+        let (email, _) = email.split_once('>').context("invalid Git email")?;
+        fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[user]\nname = {}\nemail = {}\n",
+                serde_json::to_string(name)?,
+                serde_json::to_string(email)?
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+struct Access {
+    path: OsString,
+    frozen: Vec<PathBuf>,
+    deny: Vec<String>,
+    git: Option<Vec<String>>,
+}
 
 type Locks = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
 static MUTATIONS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
@@ -157,8 +197,47 @@ impl LocalSandboxExecutor {
         Ok(expand(skill, &text, worker.as_deref(), input))
     }
 
+    fn prepare(&self, home: &Path, name: &str, args: &Value) -> Result<Access> {
+        let mut access = Access {
+            path: PATH.into(),
+            frozen: self.frozen.iter().rev().cloned().collect(),
+            deny: vec![],
+            git: None,
+        };
+        if name != "bash" {
+            return Ok(access);
+        }
+        let config = Config::current()?;
+        access.git = config.authorize(arg(args, "command")?)?;
+        access.deny = config.deny;
+        let Some(argv) = &access.git else {
+            return Ok(access);
+        };
+        let dot = self.work.join(".git");
+        ensure!(
+            !self.read_only
+                && self.frozen.as_slice() == std::slice::from_ref(&dot)
+                && dot.is_dir()
+                && !dot.is_symlink(),
+            "Git への書き込みは通常のリポジトリのルートでのみ許可されます"
+        );
+        access.frozen.clear();
+        #[cfg(target_os = "linux")]
+        for file in ["config", "hooks"] {
+            let p = dot.join(file);
+            ensure!(!p.is_symlink(), "invalid Git metadata link");
+            if p.try_exists()? {
+                access.frozen.push(p);
+            }
+        }
+        if argv[0] == "commit" {
+            git_identity(home)?;
+        }
+        Ok(access)
+    }
+
     #[cfg(target_os = "macos")]
-    fn launch(&self, home: &Path) -> Result<Command> {
+    fn launch(&self, home: &Path, access: &Access) -> Result<Command> {
         let quote = |p: &Path| serde_json::to_string(p).map_err(anyhow::Error::from);
         let mut rules = String::from(
             r#"(version 1)
@@ -179,10 +258,26 @@ impl LocalSandboxExecutor {
             quote(&self.work)?
         );
         rules += &format!("(allow file-read* file-write* (subpath {}))", quote(home)?);
-        if !self.read_only {
+        if access.git.is_some() {
+            for path in [
+                "index",
+                "index.lock",
+                "COMMIT_EDITMSG",
+                "HEAD",
+                "HEAD.lock",
+                "objects",
+                "logs",
+                "refs/heads",
+            ] {
+                rules += &format!(
+                    "(allow file-write* (subpath {}))",
+                    quote(&self.frozen[0].join(path))?
+                );
+            }
+        } else if !self.read_only {
             rules += &format!("(allow file-write* (subpath {}))", quote(&self.work)?);
         }
-        for p in self.skills.iter().chain(&self.frozen) {
+        for p in self.skills.iter().chain(&access.frozen) {
             let p = quote(p)?;
             rules += &format!("(allow file-read* (subpath {p}))(deny file-write* (subpath {p}))");
         }
@@ -191,15 +286,22 @@ impl LocalSandboxExecutor {
             "(deny file-read* file-write* (subpath {}))",
             quote(&self.work.join(".worktree"))?
         );
+        for name in &access.deny {
+            let name = name.replace('.', "[.]").replace('+', "[+]");
+            rules += &format!(r#"(deny process-exec (regex #"/{name}$"))"#);
+        }
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.env_clear().env("PATH", &access.path);
         cmd.arg("-p").arg(rules).arg(&self.exe);
         Ok(cmd)
     }
 
     #[cfg(target_os = "linux")]
-    fn launch(&self, home: &Path) -> Result<Command> {
+    fn launch(&self, home: &Path, access: &Access) -> Result<Command> {
         let mut cmd = Command::new("bwrap");
+        cmd.env_clear().env("PATH", PATH);
         cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
+        cmd.args(["--setenv", "PATH"]).arg(&access.path);
         for d in [
             "/usr",
             "/bin",
@@ -214,19 +316,30 @@ impl LocalSandboxExecutor {
         // Why: Instead of mounting procfs, keep it absent so nested Linux sandboxes work without host process access.
         cmd.args(["--dev", "/dev", "--tmpfs", "/tmp"]);
         cmd.arg("--bind").arg(home).arg(home);
-        cmd.arg(if self.read_only {
+        cmd.arg(if self.read_only || access.git.is_some() {
             "--ro-bind"
         } else {
             "--bind"
         })
         .arg(&self.work)
         .arg(&self.work);
+        if access.git.is_some() {
+            cmd.arg("--bind").arg(&self.frozen[0]).arg(&self.frozen[0]);
+        }
         let other = self.work.join(".worktree");
         if other.is_dir() {
             cmd.arg("--tmpfs").arg(other);
         }
-        for path in self.skills.iter().chain(self.frozen.iter().rev()) {
+        for path in self.skills.iter().chain(&access.frozen) {
             cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+        for dir in env::split_paths(&access.path) {
+            for name in &access.deny {
+                let exe = dir.join(name);
+                if exe.is_file() {
+                    cmd.args(["--ro-bind", "/dev/null"]).arg(exe);
+                }
+            }
         }
         cmd.arg("--ro-bind")
             .arg(&self.exe)
@@ -240,22 +353,25 @@ impl LocalSandboxExecutor {
     pub(crate) async fn run(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
+        let access = match self.prepare(&home, name, args) {
+            Ok(access) => access,
+            Err(error) => return Ok(ToolOutput::failure(format!("{error:#}"))),
+        };
         let mut input = tempfile::tempfile()?;
-        serde_json::to_writer(&mut input, &json!({"name":name,"arguments":args}))?;
+        let request = match &access.git {
+            Some(argv) => json!({"git":argv}),
+            None => json!({"name":name, "arguments":args}),
+        };
+        serde_json::to_writer(&mut input, &request)?;
         input.rewind()?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
         let mut child = self
-            .launch(&home)?
+            .launch(&home, &access)?
             .arg("exec-tool")
-            .env_clear()
             .env("HOME", &home)
             .env("TMPDIR", &home)
             .env("SORYU_BOXED", "1")
-            .env(
-                "PATH",
-                if cfg!(target_os="macos"){"/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"}else{"/usr/bin:/bin:/usr/sbin:/sbin"},
-            )
             .env("LANG", "en_US.UTF-8")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(input)

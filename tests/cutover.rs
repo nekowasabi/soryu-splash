@@ -86,6 +86,22 @@ impl Fixture {
         )
         .await??)
     }
+    async fn bash(&self, command: &str) -> Result<i64> {
+        let output = self
+            .client(&["--mode", "json", "-p", &format!("run bash: {command}")])
+            .await?;
+        let events = String::from_utf8(output.stdout)?;
+        for line in events.lines() {
+            let event: Value = serde_json::from_str(line)?;
+            if event["type"] == "tool_end" {
+                return event["data"]["code"].as_i64().context("missing exit code");
+            }
+        }
+        anyhow::bail!(
+            "no tool result: {events} {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
     fn upstream(&self) -> Result<()> {
         let listener = UnixListener::bind(&self.splash)?;
         let app=Router::new()
@@ -111,9 +127,11 @@ impl Fixture {
             let text=if always_empty || last.contains("empty once"){String::new()}else if last.contains("answer.py"){
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
             }else{format!("history {}",body["messages"].as_array().unwrap().len())};
-            let tool=last.contains("require approval");
-            let delta=if tool{
-                json!({"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"bash","arguments":json!({"command":"touch unexpected","verify":true}).to_string()}}]})
+            let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
+                .or_else(||last.contains("require approval").then_some("touch unexpected"));
+            let tool=command.is_some();
+            let delta=if let Some(command)=command{
+                json!({"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"bash","arguments":json!({"command":command,"verify":true}).to_string()}}]})
             }else{json!({"content":text})};
             let chunk=json!({"choices":[{"delta":delta}]});
             let finish=json!({"choices":[{"delta":{},"finish_reason":if tool{"tool_calls"}else{"stop"}}],"timings":{"prompt_ms":1,"predicted_ms":5}});
@@ -286,6 +304,87 @@ async fn failed_retries_rebuild_once_with_a_hard_stop() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn command_policy_is_reloaded_and_blocks_child_processes() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let config = f._tmp.path().join(".soryu/config.yml");
+    assert_ne!(
+        f.bash("touch unexpected && /bin/rm -f nonexistent").await?,
+        0
+    );
+    fs::write(&config, "deny: [rm, touch]\n")?;
+    for command in [
+        "touch direct",
+        "true && /usr/bin/touch compound",
+        "sh -c 'touch nested'",
+        "tool=touch; \"$tool\" expanded",
+    ] {
+        assert_ne!(f.bash(command).await?, 0, "{command}");
+    }
+    assert_eq!(f.bash("printf '%s' 'rm touch'").await?, 0);
+    assert!(fs::read_dir(&f.work)?.next().is_none());
+    fs::write(&config, "denny: [touch]\n")?;
+    assert_ne!(f.bash("touch invalid").await?, 0);
+    assert!(!f.work.join("invalid").exists());
+    fs::write(&config, "deny: [rm]\n")?;
+    assert_eq!(f.bash("touch allowed").await?, 0);
+    assert!(f.work.join("allowed").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_writes_require_explicit_config_and_single_commands() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new()?;
+    assert!(
+        Command::new("git")
+            .current_dir(&f.work)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    fs::write(f.work.join("a file"), "contents")?;
+    fs::write(
+        f._tmp.path().join(".gitconfig"),
+        "[user]\nname = Test User\nemail = test@example.invalid\n",
+    )?;
+    f.upstream()?;
+    f.start().await?;
+    let config = f._tmp.path().join(".soryu/config.yml");
+    assert_ne!(f.bash("git add 'a file'").await?, 0);
+    fs::write(&config, "allow_git_commit: true\ndeny: [git, rm]\n")?;
+    assert_ne!(f.bash("git add 'a file'").await?, 0);
+    fs::write(&config, "allow_git_commit: true\n")?;
+    for command in [
+        "git add 'a file' && touch unexpected",
+        "echo bad > .git/config",
+        "echo bad > .git/hooks/pre-commit",
+        "echo bad > .git/index",
+    ] {
+        assert_ne!(f.bash(command).await?, 0, "{command}");
+    }
+    assert!(!f.work.join("unexpected").exists());
+    assert!(!f.work.join(".git/index").exists());
+    assert_eq!(f.bash("git add -- 'a file'").await?, 0);
+    let hook = f.work.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    assert_ne!(f.bash("git commit -m '拒否されるテスト'").await?, 0);
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(f.bash("git commit -m '安全なテスト'").await?, 0);
+    let log = Command::new("git")
+        .current_dir(&f.work)
+        .args(["log", "-1", "--format=%an <%ae> %s"])
+        .output()?;
+    assert_eq!(
+        String::from_utf8(log.stdout)?.trim(),
+        "Test User <test@example.invalid> 安全なテスト"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn approval_blocks_execution_and_leaves_handoff() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new()?;
@@ -295,6 +394,11 @@ async fn approval_blocks_execution_and_leaves_handoff() -> Result<()> {
     f.upstream()?;
     f.start().await?;
     let id = Uuid::new_v4().to_string();
+    let config = f._tmp.path().join(".soryu/config.yml");
+    fs::write(&config, "deny: [touch]\n")?;
+    assert_ne!(f.bash("touch denied").await?, 0);
+    assert!(!f.work.join(".audit/handoff.json").exists());
+    fs::write(&config, "deny: [rm]\n")?;
     let result = f
         .client(&[
             "--session-id",

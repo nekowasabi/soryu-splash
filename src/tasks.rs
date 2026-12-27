@@ -1,5 +1,6 @@
 use crate::{
     agent::{Agent, Outcome, Session, Snapshot, Status},
+    commands::Config,
     sandbox::LocalSandboxExecutor,
     skills::Catalog,
     splash::{Event, InferenceBackend, Splash},
@@ -92,7 +93,11 @@ impl ToolExecutor for GatedTools {
         if name == "task" {
             return Ok(ToolOutput::failure("workers cannot spawn more tasks"));
         }
-        if name == "bash" {
+        if name == "bash" && self.hook.is_some() {
+            // Why: Never prompt for a forbidden command. The launcher checks again after approval.
+            if let Err(error) = Config::current().and_then(|c| c.authorize(arg(args, "command")?)) {
+                return Ok(ToolOutput::failure(format!("{error:#}")));
+            }
             self.authorize(args).await?
         }
         self.local.execute(name, args).await

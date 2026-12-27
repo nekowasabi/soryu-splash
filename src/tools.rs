@@ -227,7 +227,16 @@ pub fn worker() -> Result<()> {
         "exec-tool requires the isolated launcher"
     );
     let req: Value = serde_json::from_reader(std::io::stdin().lock().take(CAP))?;
-    let output = local(arg(&req, "name")?, &req["arguments"]).unwrap_or_else(ToolOutput::failure);
+    let output = if let Some(argv) = req.get("git") {
+        // Why: Pass only the launcher's validated arguments to Git without evaluating shell syntax.
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "core.fsmonitor=false"])
+            .args(serde_json::from_value::<Vec<String>>(argv.clone())?);
+        command(cmd)
+    } else {
+        local(arg(&req, "name")?, &req["arguments"])
+    }
+    .unwrap_or_else(ToolOutput::failure);
     serde_json::to_writer(std::io::stdout().lock(), &output)?;
     Ok(())
 }

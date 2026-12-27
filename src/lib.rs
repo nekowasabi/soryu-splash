@@ -1,6 +1,7 @@
 pub mod action_guard;
 pub mod agent;
 pub mod cli;
+mod commands;
 pub mod contracts;
 pub mod daemon;
 pub mod harbor;
