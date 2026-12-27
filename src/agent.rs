@@ -213,7 +213,7 @@ impl<B: InferenceBackend> Agent<B> {
             guard=session.serial.lock()=>guard
         };
         let mut s = session.snapshot();
-        s.history.guard.begin_request(s.history.turn + 1);
+        s.history.guard.begin_request();
         if let Some(text) = prompt {
             s.history
                 .messages

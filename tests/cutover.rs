@@ -245,11 +245,15 @@ async fn interactive_summary_separates_failed_checks_from_verified_results() -> 
     terminal.send("run bash: test 7 -eq 7\r", |screen| {
         screen.contains("検証成功") && screen.ends_with("soryu>")
     })?;
+    let repeated = terminal.send("\x1b[A\r", |screen| {
+        screen.matches("test 7 -eq 7").count() == 2 && screen.ends_with("soryu>")
+    })?;
+    assert_eq!(repeated.matches("検証成功").count(), 2, "{repeated}");
     terminal.send("/exit", |s| s.ends_with("/exit"))?;
     let out = terminal.finish().await?;
     let stdout = String::from_utf8(out.stdout)?;
     assert!(out.status.success());
-    assert_eq!(stdout.lines().count(), 2);
+    assert_eq!(stdout.lines().count(), 3);
     assert!(!stdout.contains('\x1b'));
     Ok(())
 }

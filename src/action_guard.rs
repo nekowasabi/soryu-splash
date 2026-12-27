@@ -21,8 +21,6 @@ struct Seen {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct ActionLoopGuard {
     history: VecDeque<Seen>,
-    #[serde(skip)]
-    started: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -46,10 +44,9 @@ impl ActionLoopGuard {
             .any(|hit| hit.key.tool == tool && hit.key.args == args)
     }
 
-    pub(crate) fn begin_request(&mut self, turn: u64) {
-        self.started = turn;
-        self.history
-            .retain(|hit| turn.saturating_sub(hit.turn) < 12);
+    pub(crate) fn begin_request(&mut self) {
+        // Why: A user can explicitly request the same check again in an unchanged workspace.
+        self.history.clear();
     }
     pub(crate) fn unexecuted(&mut self, id: SegmentId) {
         if self
@@ -75,10 +72,8 @@ impl ActionLoopGuard {
         };
         let recent = |item: &Seen| turn.saturating_sub(item.turn) < 12;
         // Why: Instead of forgetting executed calls after 12 turns, retain them for sparse cycles until the request or tree changes.
-        self.history.retain(|item| {
-            item.key.tree == key.tree
-                && (recent(item) || (!item.refused && item.turn >= self.started))
-        });
+        self.history
+            .retain(|item| item.key.tree == key.tree && (recent(item) || !item.refused));
         let mut prior = self.history.iter().rev().filter(|hit| hit.key == key);
         let mut action = Action::Run;
         let mut source = next;
@@ -87,11 +82,7 @@ impl ActionLoopGuard {
             .back()
             .is_some_and(|v| v.key == key && recent(v));
         let frequent = prior.clone().filter(|v| recent(v)).nth(1).is_some();
-        let sparse = prior
-            .clone()
-            .filter(|v| v.turn >= self.started && !v.refused)
-            .nth(2)
-            .is_some();
+        let sparse = prior.clone().filter(|v| !v.refused).nth(2).is_some();
         if (consecutive || frequent || sparse)
             && let Some(last) = prior.next()
         {
@@ -217,14 +208,14 @@ mod tests {
         }
         assert_eq!(executed, 3);
         let mut next = guard.clone();
-        next.begin_request(200);
+        next.begin_request();
         assert_eq!(
             next.check(
-                200,
+                186,
                 "bash",
                 &json!({"command":"inspect"}),
                 "same".into(),
-                SegmentId(200)
+                SegmentId(186)
             ),
             Action::Run
         );
