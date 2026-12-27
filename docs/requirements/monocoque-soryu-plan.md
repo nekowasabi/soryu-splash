@@ -248,7 +248,7 @@ Agent Skills ローダ（不変グローバル先頭構築）に加え、OS カ�
 - [ ] **One change**: メタデータ込み 6,000 文字上限（3,200 + 800 + 1,500 + 500）・非再帰 `mem_read`/`mem_grep`・実トークン数と出力予約（`262,144 - 16,384 = 245,760`）照合・高水位 190K での非 LLM `WorkingMemory` 再構成を持つ `vcm.rs`、ワークスペース無変化時の同一ツール反復を即時拒否し摂動と `Effort` 引き上げへ誘導する `action_guard.rs`、セッション版直列化・推論枠解放待機・未検証完了差し戻しゲートを持つ `agent.rs` を実装する。
 - [ ] **Visible result**: 同一 `bash` を繰り返そうとすると 2〜3 回目で実行前に遮断されて別アプローチへ進み、大出力がコンテキストを潰さず、未検証の早期終了宣言が差し戻される。
 - [ ] **Verification**:
-  - [ ] **Unit**: `cargo test` で、(a) 6,000 文字境界（巨大単一行・バイナリ混入含む）と `mem_read` 非再帰保存、(b) 出力予約込み上限超過前の `WorkingMemory` 再構成、(c) ワークスペース無変化での同一 `bash` 連続呼び出し拒否とファイル編集後のロック解除、(d) 親が子待機中に `TurnScheduler` 枠を保持しないことを検証する。
+  - [x] **Unit**: `cargo test` で、(a) 6,000 文字境界（巨大単一行・バイナリ混入含む）と `mem_read` 非再帰保存、(b) 出力予約込み上限超過前の `WorkingMemory` 再構成、(c) ワークスペース無変化での同一 `bash` 連続呼び出し拒否とファイル編集後のロック解除、(d) 親が子待機中に `TurnScheduler` 枠を保持しないことを検証する。
   - [ ] **Live**: `HarborBridgeExecutor` と隔離 Splash を使い、Stage-1 で失敗した 5 課題（`vf2-speedup-networkx`, `biped-contact-dynamics`, `vllm-deepseek-streaming`, `ks-solver-cpp`, `roy-polymorph-cn`）を実コンテナで走らせ、同一コマンド 10 回以上の空回り 0 件、文脈あふれ 0 件、`<think>` 拒否 0 件、コマンド無期限ハング 0 件を確認する。
   - [ ] **Perf**: 1) 50 MB アーカイブへの `mem_grep` が `5 ms` 以下。2) `Lean` と `KeepRecentReasoning` のツール往復・`fork` 時 `prompt_ms` を実測比較して既定値を確定。3) 上記長時間課題での LLM 時間に対する `prompt_ms` 比率が `15%` 以下（Stage-1 実測 41.4%〜47.5%）。
 
