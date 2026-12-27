@@ -126,7 +126,8 @@ impl Fixture {
             let always_empty=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("always empty"));
             let text=if always_empty || last.contains("empty once"){String::new()}else if last.contains("answer.py"){
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
-            }else{format!("history {}",body["messages"].as_array().unwrap().len())};
+            }else if last.ends_with("show input"){last.to_owned()}
+            else{format!("history {}",body["messages"].as_array().unwrap().len())};
             let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
                 .or_else(||last.contains("require approval").then_some("touch unexpected"));
             let tool=command.is_some();
@@ -296,6 +297,30 @@ async fn code_one_resume_and_failure_exits() -> Result<()> {
             .status
             .success()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn followup_reads_project_skills_only_for_invocations() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let dir = f.work.join(".agents/skills/demo");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("SKILL.md");
+    let header = "---\nname: demo\ndescription: advertised on first turn\n---\n";
+    fs::write(&file, format!("{header}original body"))?;
+    let first = f.client(&["--session-id", &id, "-p", "show input"]).await?;
+    assert!(String::from_utf8(first.stdout)?.contains("advertised on first turn"));
+    fs::write(&file, "incomplete front matter")?;
+    let plain = f.client(&["--resume", &id, "-p", "show input"]).await?;
+    assert_eq!(String::from_utf8(plain.stdout)?.trim(), "show input");
+    fs::write(&file, format!("{header}new skill body"))?;
+    let invoked = f
+        .client(&["--resume", &id, "-p", "  /skill:demo show input"])
+        .await?;
+    assert!(String::from_utf8(invoked.stdout)?.contains("new skill body"));
     Ok(())
 }
 
