@@ -38,6 +38,28 @@ async fn cargo_runs_tests_in_the_box() -> Result<()> {
 }
 
 #[tokio::test]
+async fn verification_reports_the_failing_step_without_changing_ordinary_shells() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    for command in ["false | tail -n 1", "false; printf done"] {
+        for (verify, expected) in [(false, 0), (true, 1)] {
+            let out = ex
+                .execute("bash", &json!({"command":command,"verify":verify}))
+                .await?;
+            assert_eq!(out.code, expected, "{command} verify={verify}: {out:?}");
+        }
+    }
+    let ok = ex
+        .execute(
+            "bash",
+            &json!({"command":"printf '一行目\\n' | grep 一行目", "verify":true}),
+        )
+        .await?;
+    assert_eq!(ok.code, 0, "{ok:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_limit_applies_to_selected_lines_of_a_large_file() -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     let dir = tempfile::tempdir()?;

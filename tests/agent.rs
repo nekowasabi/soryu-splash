@@ -53,6 +53,24 @@ impl InferenceBackend for Probe {
             let (name, args) = match action {
                 "done" => break,
                 "verify" => ("bash", json!({"command":"cargo test","verify":true})),
+                "checkfile" => ("bash", json!({"command":"test -s file","verify":true})),
+                "diff" => (
+                    "bash",
+                    json!({"command":"git status --short && git diff --stat"}),
+                ),
+                "change" => (
+                    "bash",
+                    json!({"command":"git status --short; printf changed > file"}),
+                ),
+                "failed" => ("bash", json!({"command":"false | tail -n 1","verify":true})),
+                "labelled" => (
+                    "bash",
+                    json!({"command":"printf 'checking'; cargo test","verify":true}),
+                ),
+                "printed" => (
+                    "bash",
+                    json!({"command":"echo 'cargo test; passed'","verify":true}),
+                ),
                 "inspect" => ("bash", json!({"command":"printf 'cargo test'"})),
                 "child" => ("task", json!({"prompt":"work"})),
                 "memory" => ("mem_read", json!({"id":1})),
@@ -176,6 +194,75 @@ async fn command_text_alone_is_not_verification() -> Result<()> {
     assert_eq!(out.status, Status::Complete);
     Ok(())
 }
+#[tokio::test]
+async fn a_label_before_a_real_check_does_not_discard_the_verification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["printed", "done", "labelled", "done"]);
+    let session = Session::new(h, dir.path())?;
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*t.calls.lock().unwrap(), ["bash", "bash"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successful_check_resets_the_retry_budget_for_later_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (a, t, h) = setup(&["done", "done", "verify", "write", "done", "verify", "done"]);
+    let session = Session::new(h, dir.path())?;
+    let out = a
+        .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*t.calls.lock().unwrap(), ["bash", "write", "bash"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    let dir = tempfile::tempdir()?;
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()?
+            .success()
+    );
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    for (script, want) in [
+        ("checkfile diff", Status::Complete),
+        ("diff", Status::Partial),
+        ("checkfile change", Status::Partial),
+        ("checkfile failed", Status::Partial),
+    ] {
+        let state = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("file"), "initial")?;
+        let (agent, _, history) = setup(&[script]);
+        let out = agent
+            .run(
+                &Session::new(history, state.path())?,
+                &worker,
+                None,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await?;
+        assert_eq!(out.status, want, "{script}");
+        if script == "checkfile change" {
+            assert_eq!(std::fs::read_to_string(dir.path().join("file"))?, "changed");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn child_wait_releases_slot_and_unverified_completion_is_deferred() -> Result<()> {
     let d = tempfile::tempdir()?;

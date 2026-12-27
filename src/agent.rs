@@ -484,13 +484,16 @@ impl Progress {
             self.verified = false;
         }
         if name == "bash" {
+            if output.read_only && output.code == 0 && args["verify"] != true {
+                return;
+            }
             self.changed = true;
             let cmd = args["command"].as_str().unwrap_or_default().trim();
-            self.verified = args["verify"] == true
-                && output.code == 0
-                && !matches!(cmd, "" | "true" | ":")
-                && !cmd.starts_with("echo ")
-                && !cmd.starts_with("printf ");
+            self.verified =
+                args["verify"] == true && output.code == 0 && crate::commands::has_check(cmd);
+            if self.verified {
+                self.unverified = 0;
+            }
         }
     }
 }

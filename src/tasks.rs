@@ -442,6 +442,7 @@ impl ToolExecutor for Workers {
             code: if ok { 0 } else { 1 },
             stdout: serde_json::to_string(&results)?,
             stderr: String::new(),
+            read_only: false,
         })
     }
 }

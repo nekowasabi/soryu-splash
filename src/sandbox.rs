@@ -1,5 +1,5 @@
 use crate::{
-    commands::Config,
+    commands::{Config, git_inspection},
     skills::{Catalog, expand},
     tools::{CAP, ToolExecutor, ToolOutput, arg, captured, seconds},
 };
@@ -269,9 +269,11 @@ impl LocalSandboxExecutor {
             return Ok(access);
         }
         let config = Config::current()?;
-        access.git = config.authorize(arg(args, "command")?)?;
+        let command = arg(args, "command")?;
+        access.git = config.authorize(command)?;
         access.deny = config.deny;
         let Some(argv) = &access.git else {
+            access.read_only |= git_inspection(command.trim());
             access.path = rust_tools(home, &self.work, &mut access.frozen)?;
             return Ok(access);
         };
@@ -484,6 +486,7 @@ impl LocalSandboxExecutor {
                 code: 124,
                 stdout: String::new(),
                 stderr: "command timed out".into(),
+                read_only: access.read_only,
             });
         };
         ensure!(
@@ -491,7 +494,9 @@ impl LocalSandboxExecutor {
             "sandbox failed: {}",
             String::from_utf8_lossy(&captured(err, 65536)?)
         );
-        Ok(serde_json::from_slice(&captured(out, CAP * 6)?)?)
+        let mut output: ToolOutput = serde_json::from_slice(&captured(out, CAP * 6)?)?;
+        output.read_only = access.read_only;
+        Ok(output)
     }
 }
 

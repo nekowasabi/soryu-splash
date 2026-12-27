@@ -1,4 +1,4 @@
-use crate::tools::{CAP, ToolExecutor, ToolOutput, arg, edited, lines, seconds};
+use crate::tools::{CAP, ToolExecutor, ToolOutput, arg, bash_script, edited, lines, seconds};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -91,7 +91,7 @@ impl HarborBridgeExecutor {
     async fn call(&self, name: &str, a: &Value, limit: u64) -> Result<ToolOutput> {
         let path = quote(a["path"].as_str().unwrap_or("."));
         let cmd = match name {
-            "bash" => arg(a, "command")?.to_owned(),
+            "bash" => bash_script(a)?,
             "_digest" => "set -o pipefail; find . -type d \\( -name .git -o -name .audit -o -name .worktree -o -name target -o -name __pycache__ -o -name .pytest_cache -o -name node_modules \\) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum".into(),
             "ls" => format!("ls -A -- {path}"),
             "glob" => format!("find {path} -type f -name {}", quote(arg(a, "pattern")?)),

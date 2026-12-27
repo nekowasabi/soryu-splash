@@ -59,7 +59,7 @@ impl Config {
     pub fn authorize(&self, command: &str) -> Result<Option<Vec<String>>> {
         self.check("bash")?;
         let line = command.trim();
-        let (parts, literal) = commands(line);
+        let (parts, literal) = commands(line, ";&|()<>\n");
         for part in parts {
             let mut words = shlex::Shlex::new(part);
             while let Some(word) = words.next() {
@@ -103,8 +103,39 @@ fn git_write(args: &[String]) -> bool {
     }
 }
 
+pub(crate) fn git_inspection(line: &str) -> bool {
+    let (parts, literal) = commands(line, ";&|\n");
+    literal
+        && line.starts_with("git ")
+        && !line.contains(['<', '>', '(', ')'])
+        && parts
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .all(|part| {
+                matches!(shlex::split(part).as_deref(), Some([program, op, args @ ..])
+                if program == "git" && matches!(op.as_str(), "diff" | "status")
+                    && !args.iter().any(|a| a.starts_with("--output")))
+            })
+}
+
+pub(crate) fn has_check(line: &str) -> bool {
+    let (parts, _) = commands(line, ";&|\n");
+    for part in parts {
+        let Some(word) = shlex::Shlex::new(part).find(|w| !w.contains('=')) else {
+            continue;
+        };
+        match word.rsplit('/').next().unwrap_or_default() {
+            "exit" | "return" => break,
+            ":" | "true" | "false" | "echo" | "printf" | "set" => continue,
+            fd if fd.bytes().all(|c| c.is_ascii_digit()) => continue,
+            _ => return true,
+        }
+    }
+    false
+}
+
 // Why: Check literal commands before side effects. The OS also blocks denied executables in descendants.
-fn commands(line: &str) -> (Vec<&str>, bool) {
+fn commands<'a>(line: &'a str, separators: &str) -> (Vec<&'a str>, bool) {
     let mut quote = None;
     let mut escape = false;
     let mut literal = true;
@@ -122,7 +153,7 @@ fn commands(line: &str) -> (Vec<&str>, bool) {
             } else if quote.is_none() {
                 match c {
                     '\'' | '"' => quote = Some(c),
-                    ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n' => return true,
+                    _ if separators.contains(c) => return true,
                     _ => {}
                 }
             }
@@ -158,6 +189,35 @@ mod tests {
             "test -e rm",
         ] {
             assert!(config.authorize(cmd).is_ok(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn printing_a_label_or_redirecting_it_is_not_a_check() {
+        for cmd in [
+            "echo 'cargo test; PASS'",
+            "printf result >&2",
+            "set -e; printf done; true",
+            "exit 0; cargo test",
+            "false || true",
+        ] {
+            assert!(!has_check(cmd), "{cmd}");
+        }
+        assert!(has_check("echo progress; cargo test"));
+        assert!(has_check("printf 'data' | grep data"));
+    }
+
+    #[test]
+    fn restrict_only_standalone_git_inspections_to_read_only() {
+        assert!(git_inspection("git status --short && git diff -- test.py"));
+        for cmd in [
+            "git diff --output=patch",
+            "git diff > patch",
+            "git status; touch file",
+            "git diff $(echo path)",
+            "git add -- file",
+        ] {
+            assert!(!git_inspection(cmd), "{cmd}");
         }
     }
 
