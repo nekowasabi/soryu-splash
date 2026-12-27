@@ -119,16 +119,21 @@ pub(crate) fn git_inspection(line: &str) -> bool {
 }
 
 pub(crate) fn has_check(line: &str) -> bool {
-    let (parts, _) = commands(line, ";&|\n");
-    for part in parts {
-        let Some(word) = shlex::Shlex::new(part).find(|w| !w.contains('=')) else {
+    for step in commands(line, ";").0 {
+        // Why: An unquoted || can hide a failed check or skip it entirely despite set -e.
+        if step.contains("||") && commands(step, "|").0.contains(&"") {
             continue;
-        };
-        match word.rsplit('/').next().unwrap_or_default() {
-            "exit" | "return" => break,
-            ":" | "true" | "false" | "echo" | "printf" | "set" => continue,
-            fd if fd.bytes().all(|c| c.is_ascii_digit()) => continue,
-            _ => return true,
+        }
+        for part in commands(step, "&|\n").0 {
+            let Some(word) = shlex::Shlex::new(part).find(|w| !w.contains('=')) else {
+                continue;
+            };
+            match word.rsplit('/').next().unwrap_or_default() {
+                "exit" | "return" => return false,
+                ":" | "true" | "false" | "echo" | "printf" | "set" => continue,
+                fd if fd.bytes().all(|c| c.is_ascii_digit()) => continue,
+                _ => return true,
+            }
         }
     }
     false
@@ -200,11 +205,17 @@ mod tests {
             "set -e; printf done; true",
             "exit 0; cargo test",
             "false || true",
+            "echo checking; test -s missing || echo FAILED",
+            "echo checking || cargo test",
+            "test -s missing || true",
+            "true || cargo test",
         ] {
             assert!(!has_check(cmd), "{cmd}");
         }
         assert!(has_check("echo progress; cargo test"));
         assert!(has_check("printf 'data' | grep data"));
+        assert!(has_check("test 'a||b' = 'a||b'"));
+        assert!(has_check("grep optional log || true; cargo test"));
     }
 
     #[test]

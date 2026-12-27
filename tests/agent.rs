@@ -63,6 +63,10 @@ impl InferenceBackend for Probe {
                     json!({"command":"git status --short; printf changed > file"}),
                 ),
                 "failed" => ("bash", json!({"command":"false | tail -n 1","verify":true})),
+                "masked" => (
+                    "bash",
+                    json!({"command":"echo checking; test -s missing || echo FAILED","verify":true}),
+                ),
                 "labelled" => (
                     "bash",
                     json!({"command":"printf 'checking'; cargo test","verify":true}),
@@ -244,6 +248,7 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
         ("diff", false, Status::Partial),
         ("checkfile change", false, Status::Partial),
         ("checkfile failed", false, Status::Partial),
+        ("masked", false, Status::Partial),
     ] {
         let state = tempfile::tempdir()?;
         std::fs::write(dir.path().join("file"), "initial")?;
