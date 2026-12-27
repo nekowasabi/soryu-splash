@@ -294,6 +294,7 @@ impl Endpoint {
 
 pub const HELP: &str =
     "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
+      [--priority foreground|normal|background]
 soryu --print < 指示.txt
 soryu code-N  (1〜15)
 soryu serve [--root DIR] [--splash-socket PATH]
@@ -326,7 +327,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     let (mut json_mode, mut contract, mut print) = (false, false, false);
     let (mut resume, mut session, mut prompt) = (None, None, None);
     let mut effort = "high".to_owned();
-    let mut priority = "normal".to_owned();
+    let mut priority = None;
     let mut reasoning = "keep_recent_reasoning".to_owned();
     let mut legacy = false;
     while let Some(arg) = args.next() {
@@ -339,7 +340,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
                 json_mode = true;
             }
             "--effort" if !server => effort = value()?,
-            "--priority" if !server => priority = value()?,
+            "--priority" if !server => priority = Some(value()?),
             "--reasoning" if !server => reasoning = value()?,
             "--resume" if !server => resume = Some(Uuid::parse_str(&value()?)?.to_string()),
             "--session-id" if !server => session = Some(Uuid::parse_str(&value()?)?.to_string()),
@@ -414,9 +415,15 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         }
         return Ok(0);
     }
+    let interactive = prompt.is_none();
     let info = if let Some(id) = resume {
         endpoint.api(&format!("/v1/sessions/{id}"), None).await?
     } else {
+        let priority = priority.as_deref().unwrap_or(if interactive && !json_mode {
+            "foreground"
+        } else {
+            "normal"
+        });
         let options = json!({"workdir":root,"session_id":session,"priority":priority,"effort":effort,"reasoning":reasoning});
         endpoint.api("/v1/sessions", Some(options)).await?
     };
@@ -424,7 +431,6 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     if !json_mode && !contract {
         eprintln!("soryu --resume {id}")
     }
-    let interactive = prompt.is_none();
     // Why: rustyline writes the prompt to stdout on unsupported terminals, even in stderr mode.
     let unsupported = env::var("TERM").is_ok_and(|term| {
         ["dumb", "cons25", "emacs"]

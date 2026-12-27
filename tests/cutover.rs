@@ -153,7 +153,7 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn start(f: &Fixture, utf8: bool) -> Result<Self> {
+    fn start(f: &Fixture, utf8: bool, args: &[&str]) -> Result<Self> {
         use nix::{
             pty::{Winsize, openpty},
             sys::termios::{InputFlags, SetArg, tcgetattr, tcsetattr},
@@ -169,6 +169,7 @@ impl Terminal {
         mode.input_flags.set(InputFlags::IUTF8, utf8);
         tcsetattr(&tty.slave, SetArg::TCSANOW, &mode)?;
         let child = tokio::process::Command::from(f.command())
+            .args(args)
             .env("TERM", "xterm-256color")
             .stdin(tty.slave.try_clone()?)
             .stderr(tty.slave)
@@ -224,7 +225,7 @@ async fn interactive_backspace_erases_japanese_on_screen_and_in_input() -> Resul
     let mut f = Fixture::new()?;
     f.start().await?;
     for utf8 in [true, false] {
-        let mut terminal = Terminal::start(&f, utf8)?;
+        let mut terminal = Terminal::start(&f, utf8, &[])?;
         let screen = terminal.send("/exiあ\x7fか\u{3099}\x7ft", |text| text.ends_with('t'))?;
         assert_eq!(screen.lines().last(), Some("soryu> /exit"));
         let out = terminal.finish().await?;
@@ -238,7 +239,7 @@ async fn interactive_summary_separates_failed_checks_from_verified_results() -> 
     let mut f = Fixture::new()?;
     f.upstream()?;
     f.start().await?;
-    let mut terminal = Terminal::start(&f, true)?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
     let bad = terminal.send("run bash: false | tail -1\r", |screen| {
         screen.contains("未完了") && screen.ends_with("soryu>")
     })?;
@@ -265,7 +266,7 @@ async fn interactive_inference_failure_does_not_close_the_session() -> Result<()
     let mut f = Fixture::new()?;
     f.upstream()?;
     f.start().await?;
-    let mut terminal = Terminal::start(&f, true)?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
     terminal.send("fail deliberately\r", |s| {
         s.contains("failed") && s.ends_with("soryu>")
     })?;
@@ -284,7 +285,7 @@ async fn interactive_history_and_cancel_keep_the_prompt_usable() -> Result<()> {
     let mut f = Fixture::new()?;
     f.upstream()?;
     f.start().await?;
-    let mut terminal = Terminal::start(&f, true)?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
     terminal.send("最初の依頼\r", |s| {
         s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
     })?;
@@ -307,6 +308,34 @@ async fn interactive_history_and_cancel_keep_the_prompt_usable() -> Result<()> {
         stdout.lines().nth(1).unwrap().contains("was interrupted"),
         "{stdout}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_priority_honors_explicit_choice_and_survives_resume() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let priority = |out: Output| -> Result<Value> {
+        let events = String::from_utf8(out.stdout)?;
+        let event: Value = serde_json::from_str(events.lines().next().context("missing session")?)?;
+        Ok(event["data"]["priority"].clone())
+    };
+    let batch = f.client(&["--mode", "json", "-p", "hello"]).await?;
+    assert_eq!(priority(batch)?, "normal");
+    for (args, want) in [
+        (&[][..], "foreground"),
+        (&["--priority", "normal"][..], "normal"),
+    ] {
+        let mut terminal = Terminal::start(&f, true, args)?;
+        let screen = terminal.send("/exit", |s| s.ends_with("/exit"))?;
+        let id = screen.split_whitespace().nth(2).context("missing ID")?;
+        assert!(terminal.finish().await?.status.success());
+        let out = f
+            .client(&["--resume", id, "--mode", "json", "-p", "hello"])
+            .await?;
+        assert_eq!(priority(out)?, want);
+    }
     Ok(())
 }
 
