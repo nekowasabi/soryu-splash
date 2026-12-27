@@ -27,6 +27,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod progress;
+use progress::Progress;
+
 pub async fn signal_exit() -> u8 {
     let mut term = signal(SignalKind::terminate()).expect("signal handler");
     tokio::select! {_ =tokio::signal::ctrl_c()=>130,_=term.recv()=>143}
@@ -205,14 +208,32 @@ impl Endpoint {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    async fn message(&self, id: &str, text: String, json_mode: bool, contract: bool) -> Result<u8> {
+    async fn message(
+        &self,
+        id: &str,
+        text: String,
+        json_mode: bool,
+        contract: bool,
+        terminal: Option<&mut Editor<()>>,
+    ) -> Result<u8> {
+        let mut progress = terminal.map(Progress::new);
         let path = format!("/v1/sessions/{id}/messages");
         let mut body = self
             .request(&path, Some(json!({"content":text,"contract":contract})))
             .await?;
         let mut buf = BytesMut::new();
         let mut outcome = None;
-        while let Some(frame) = body.frame().await {
+        let mut tick = tokio::time::interval(Duration::from_millis(125));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let frame = tokio::select! {
+                frame = body.frame() => frame,
+                _ = tick.tick(), if progress.is_some() => {
+                    if let Some(line) = &mut progress { line.draw(); }
+                    continue;
+                }
+            };
+            let Some(frame) = frame else { break };
             let frame = frame?;
             let Some(data) = frame.data_ref() else {
                 continue;
@@ -225,8 +246,12 @@ impl Endpoint {
                 };
                 if data.trim_ascii() == b"[DONE]" {
                     let result: Outcome = outcome.context("終了結果がありません")?;
+                    let summary = progress.take().map(|line| line.summary(result.status));
                     if !json_mode {
                         println!("{}", result.text);
+                    }
+                    if let Some(note) = summary {
+                        eprintln!("{note}");
                     }
                     return Ok(match result.status {
                         Status::Complete => 0,
@@ -236,13 +261,24 @@ impl Endpoint {
                 let event: Value = serde_json::from_slice(data)?;
                 if json_mode {
                     println!("{event}");
+                } else if let Some(line) = &mut progress {
+                    line.event(id, &event);
                 }
                 match event["type"].as_str() {
-                    Some("error") => bail!("{}", event["message"].as_str().unwrap_or("内部エラー")),
+                    Some("error") => {
+                        let message = event["message"].as_str().unwrap_or("内部エラー");
+                        if progress.take().is_some() {
+                            eprintln!("エラー  {}", message.replace(char::is_control, " "));
+                            return Ok(1);
+                        }
+                        bail!("{message}");
+                    }
                     Some("result") => {
                         outcome = Some(serde_json::from_value(event["data"].clone())?)
                     }
-                    Some("tool_start") if !json_mode && io::stderr().is_terminal() => {
+                    Some("tool_start")
+                        if !json_mode && progress.is_none() && io::stderr().is_terminal() =>
+                    {
                         eprintln!("[{}]", event["data"]["name"].as_str().unwrap_or("tool"))
                     }
                     _ => {}
@@ -388,9 +424,15 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     let mut editor = (interactive && io::stderr().is_terminal() && !unsupported).then(|| {
         let config = Config::builder()
             .output_stream(OutputStreamType::Stderr)
+            .auto_add_history(true)
+            .history_ignore_space(true)
             .build();
         Editor::<()>::with_config(config)
     });
+    let live = editor.is_some() && !json_mode;
+    if let Some(terminal) = editor.as_mut().filter(|_| live) {
+        eprintln!("{}", progress::hints(terminal));
+    }
     let mut last = 0;
     loop {
         let line = if let Some(text) = prompt.take() {
@@ -420,10 +462,14 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             }
         };
         last = tokio::select! {
-            r=endpoint.message(id,line,json_mode,contract)=>r?,
+            r=endpoint.message(id,line,json_mode,contract,editor.as_mut().filter(|_| live))=>r?,
             exit=signal_exit()=>{
-                let _=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
-                return Ok(exit)
+                let cancelled=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
+                if !live || exit != 130 || !matches!(cancelled, Ok(Ok(ref response)) if response["cancelled"] == true) {
+                    return Ok(exit)
+                }
+                eprintln!("中断しました。");
+                exit
             }
         };
         if !interactive {

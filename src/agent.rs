@@ -453,7 +453,7 @@ impl Progress {
             turn,
             observer,
             "tool_start",
-            json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str()}),
+            json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str(),"verify":args["verify"] == true}),
         );
         let output = executor.execute(name, args).await.inspect_err(|e| {
             if e.is::<crate::tasks::Approval>() {
