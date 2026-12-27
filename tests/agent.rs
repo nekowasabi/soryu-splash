@@ -85,6 +85,7 @@ impl InferenceBackend for Probe {
                 ),
                 "inspect" => ("bash", json!({"command":"printf 'cargo test'"})),
                 "child" => ("task", json!({"prompt":"work"})),
+                "emptywait" => ("task", json!({"wait":true})),
                 "memory" => ("mem_read", json!({"id":1})),
                 "write" => ("write", json!({"path":"file","content":"edited"})),
                 "ls" => ("ls", json!({})),
@@ -123,7 +124,7 @@ struct Tools {
     digests: Mutex<usize>,
 }
 impl ToolExecutor for Tools {
-    async fn execute(&self, name: &str, _: &Value) -> Result<ToolOutput> {
+    async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         if name == "_digest" {
             *self.digests.lock().unwrap() += 1;
             let writes = self
@@ -141,6 +142,9 @@ impl ToolExecutor for Tools {
         )
         .await?;
         self.calls.lock().unwrap().push(name.to_owned());
+        if name == "task" && args["wait"] == true {
+            return Ok(ToolOutput::failure("No tasks were pending"));
+        }
         Ok(ToolOutput::text("ok"))
     }
 }
@@ -303,6 +307,34 @@ async fn child_wait_releases_slot_and_unverified_completion_is_deferred() -> Res
     Ok(())
 }
 #[tokio::test]
+async fn isolated_workers_do_not_replace_or_invalidate_parent_checks() -> Result<()> {
+    for (script, want) in [
+        ("child", Status::Complete),
+        ("emptywait", Status::Partial),
+        ("emptywait child", Status::Complete),
+        ("write child", Status::Partial),
+        ("verify child", Status::Complete),
+        ("verify emptywait", Status::Partial),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (agent, tools, mut history) = setup(&[script, "done"]);
+        history.require_verification = false;
+        let session = Session::new(history, dir.path())?;
+        let out = agent
+            .run(
+                &session,
+                &tools,
+                None,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await?;
+        assert_eq!(out.status, want, "{script}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (a, t, h) = setup(&["read other write read ls", "ls ls verify other", "done"]);
@@ -327,6 +359,38 @@ async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> 
         *t.calls.lock().unwrap(),
         ["read", "read", "write", "read", "ls", "ls", "bash", "read"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_file_question_requests_fresh_evidence_only_after_read_only_tools() -> Result<()> {
+    for (action, question, refresh) in [
+        ("read", "read file", true),
+        ("read", "summarize earlier answer", false),
+        ("verify", "read file", false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (agent, tools, mut history) = setup(&[action, "done", "done"]);
+        history.require_verification = false;
+        history.messages[1]["content"] =
+            json!("Working directory: /repo\nProject skills:\n\nread file\n");
+        let session = Session::new(history, dir.path())?;
+        for text in [None, Some(question.to_owned())] {
+            agent
+                .run(
+                    &session,
+                    &tools,
+                    text,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await?;
+        }
+        let sent = agent.backend.sent.lock().unwrap();
+        let messages = sent[2]["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], question);
+        assert_eq!(messages[messages.len() - 2]["role"] == "user", refresh);
+    }
     Ok(())
 }
 

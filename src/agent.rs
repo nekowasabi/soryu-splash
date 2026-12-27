@@ -81,6 +81,36 @@ impl History {
         self.messages
             .push(json!({"role":"user","content":text,"internal":true}))
     }
+    fn append(&mut self, role: &str, text: String) {
+        if role == "user" && self.repeats_inspection(&text) {
+            self.instruct("The workspace may have changed. For the repeated request below, use fresh read-only tool results instead of the earlier answer.");
+        }
+        self.messages.push(json!({"role":role,"content":text}));
+    }
+    fn repeats_inspection(&self, text: &str) -> bool {
+        let mut inspected = false;
+        for (i, m) in self.messages.iter().enumerate().rev() {
+            match m["role"].as_str() {
+                Some("tool") => {
+                    if !matches!(m["name"].as_str(), Some("read" | "ls" | "glob" | "grep")) {
+                        return false;
+                    }
+                    inspected = true;
+                }
+                Some("user") if m["internal"] != true => {
+                    let old = m["content"].as_str().unwrap_or_default();
+                    let prefix = old
+                        .trim_end_matches('\n')
+                        .strip_suffix(text.trim_end_matches('\n'));
+                    // Why: The first request is prefixed with the working directory and project skills.
+                    return inspected
+                        && prefix.is_some_and(|p| p.is_empty() || (i == 1 && p.ends_with('\n')));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -127,9 +157,7 @@ impl Session {
     pub(crate) async fn append(&self, role: &str, content: String) {
         let _lock = self.serial.lock().await;
         let mut s = self.snapshot();
-        s.history
-            .messages
-            .push(json!({"role":role,"content":content}));
+        s.history.append(role, content);
         self.commit(&mut s);
     }
     pub(crate) fn commit(&self, s: &mut Snapshot) {
@@ -221,9 +249,7 @@ impl<B: InferenceBackend> Agent<B> {
         let mut s = session.snapshot();
         s.history.guard.begin_request();
         if let Some(text) = prompt {
-            s.history
-                .messages
-                .push(json!({"role":"user","content":text}));
+            s.history.append("user", text);
         }
         let mut defs = tools::definitions();
         defs.extend(vcm::definitions());
@@ -331,7 +357,8 @@ impl<B: InferenceBackend> Agent<B> {
             }
             h.messages.push(message);
             if reply.calls.is_empty() {
-                if (h.require_verification || progress.changed) && progress.verified_tree.is_none()
+                if (h.require_verification || progress.changed || progress.task_failed)
+                    && progress.verified_tree.is_none()
                 {
                     progress.unverified += 1;
                     h.instruct(
@@ -396,6 +423,7 @@ impl<B: InferenceBackend> Agent<B> {
 struct Progress {
     verified_tree: Option<String>,
     changed: bool,
+    task_failed: bool,
     penalty: bool,
     cuts: u32,
     unverified: u32,
@@ -505,7 +533,14 @@ impl Progress {
         digest: Option<String>,
         executor: &impl ToolExecutor,
     ) -> Result<()> {
-        if matches!(name, "edit" | "write" | "task") {
+        if name == "task" {
+            // Why: Workers verify their own worktrees. A successful collection neither edits nor checks the parent.
+            self.task_failed = output.code != 0;
+            if self.task_failed {
+                self.verified_tree = None;
+            }
+        }
+        if matches!(name, "edit" | "write") {
             self.changed = true;
             self.verified_tree = None;
         }

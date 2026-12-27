@@ -454,6 +454,14 @@ impl ToolExecutor for Workers {
             }
         }
         let results = self.collect().await?;
+        if results.is_empty() {
+            // Why: A wait must not launch work, even if the caller also supplied a prompt.
+            return Ok(ToolOutput::failure(
+                "No tasks were pending. wait=true only collects results. No task started. \
+                 To start a worker, call task with a prompt and run_in_background=true, omitting wait. \
+                 Then call task separately with only wait=true.",
+            ));
+        }
         let ok = results.iter().any(|r| r["status"] == "complete");
         Ok(ToolOutput {
             code: if ok { 0 } else { 1 },
@@ -468,31 +476,53 @@ impl ToolExecutor for Workers {
 mod tests {
     use super::*;
 
+    fn offline_workers(dir: &std::path::Path, events: Events) -> Result<Workers> {
+        let global = Arc::new(Catalog::default());
+        let history = crate::agent::History::new(SessionId("parent".into()), "test".into(), vec![]);
+        Ok(Workers {
+            agent: Arc::new(Agent::new(Splash::new(dir.join("offline.sock")))),
+            parent: Arc::new(Session::new(history, dir)?),
+            tools: GatedTools {
+                local: LocalSandboxExecutor::new(dir, &std::env::current_exe()?, &global, true)?,
+                hook: None,
+            },
+            global,
+            cancel: CancellationToken::new(),
+            events,
+            pending: Mutex::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_empty_wait_explains_how_to_start_without_launching_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        let args = json!({"prompt":"check","run_in_background":true,"wait":true});
+        let result = workers.execute("task", &args).await?;
+        assert_ne!(result.code, 0);
+        assert!(
+            result.stderr.contains("wait=true") && result.stderr.contains("run_in_background=true")
+        );
+        assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_child_closes_its_progress_event() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let history = crate::agent::History::new(SessionId("child".into()), "test".into(), vec![]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let workers = offline_workers(dir.path(), tx)?;
         let child = Child {
             index: 1,
             prompt: "inspect".into(),
-            scope: Session::new(history, dir.path())?.snapshot(),
-            local: GatedTools {
-                local: LocalSandboxExecutor::new(
-                    dir.path(),
-                    &std::env::current_exe()?,
-                    &Catalog::default(),
-                    true,
-                )?,
-                hook: None,
-            },
+            scope: workers.parent.snapshot(),
+            local: workers.tools,
             read_only: true,
             copied: false,
         };
-        let agent = Agent::new(Splash::new(dir.path().join("offline.sock")));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         assert!(
             child
-                .run(&agent, &CancellationToken::new(), tx)
+                .run(&workers.agent, &workers.cancel, workers.events)
                 .await
                 .is_err()
         );
