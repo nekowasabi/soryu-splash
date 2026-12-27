@@ -46,6 +46,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.current_dir(&self.work)
+            .env("HOME", self._tmp.path())
             .env("SORYU_HOME", &self.state)
             .env("SORYU_SOCKET", &self.socket)
             .env("SORYU_SPLASH_SOCKET", &self.splash)

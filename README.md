@@ -70,7 +70,7 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 
 ## スキルと子タスク
 
-`~/.agents/skills` と作業ツリーの `.agents/skills` にある `SKILL.md` を読み取る。`disable-model-invocation: true` は一覧に自動掲載しない。`/<名前>` と `/skill:<名前>` で明示的に呼べる。同名の場合は作業側を優先する。
+`~/.soryu/skills`（後勝ち）と `~/.agents/skills` にある `SKILL.md` を読み取る。デーモン起動時に `~/.soryu/skills` を作成し、そこに配置したスキルはグローバルとして使える。作業ツリーの `.agents/skills` も読み取る。`disable-model-invocation: true` は一覧に自動掲載しない。`/<名前>` と `/skill:<名前>` で明示的に呼べる。同名の場合は作業側を優先し、グローバル側では `~/.soryu/skills` を優先する。
 
 - `/poteto-mode` は `worker.md` を先頭に置き、絶対パス付きで展開する。
 - `/interrogate` は未コミット変更を含む2つの検証用作業ツリーで読み取り専用の検証を行う。

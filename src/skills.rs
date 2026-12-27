@@ -64,12 +64,21 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    pub fn load_many(roots: &[&Path]) -> Result<Self> {
+        let mut catalog = Self::default();
+        for root in roots {
+            for (name, skill) in Self::load(root)?.0 {
+                catalog.0.insert(name, skill);
+            }
+        }
+        Ok(catalog)
+    }
     pub fn global() -> Result<Self> {
-        Self::load(
-            &std::env::home_dir()
-                .context("no home")?
-                .join(".agents/skills"),
-        )
+        let home = std::env::home_dir().context("no home")?;
+        Self::load_many(&[
+            home.join(".agents/skills").as_path(),
+            home.join(".soryu/skills").as_path(),
+        ])
     }
     pub fn advertised(&self) -> String {
         self.0
@@ -164,6 +173,33 @@ mod tests {
             initial_messages(&cat, &Catalog::default(), Path::new("/x"), "a")[0],
             initial_messages(&cat, &cat, Path::new("/y"), "b")[0]
         );
+        Ok(())
+    }
+    #[test]
+    fn later_root_overrides_earlier_root() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let agents = root.join(".agents/skills");
+        let soryu = root.join(".soryu/skills");
+        for (root, name, desc) in [
+            (agents.as_path(), "shared", "agents version"),
+            (agents.as_path(), "only-agents", "agents only"),
+            (soryu.as_path(), "shared", "soryu version"),
+            (soryu.as_path(), "only-soryu", "soryu only"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(&path)?;
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {desc}\n---\nbody"),
+            )?;
+        }
+        let cat = Catalog::load_many(&[agents.as_path(), soryu.as_path()])?;
+        assert_eq!(cat.0.len(), 3);
+        assert_eq!(cat.0["shared"].description, "soryu version");
+        assert_eq!(cat.0["shared"].path.parent().unwrap(), soryu.join("shared"));
+        assert!(cat.roots().contains(&agents.join("only-agents")));
+        assert!(cat.roots().contains(&soryu.join("only-soryu")));
         Ok(())
     }
 }

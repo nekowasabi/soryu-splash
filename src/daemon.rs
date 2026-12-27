@@ -507,6 +507,10 @@ pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()>
         );
         hook = Some(path.canonicalize()?);
     }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(env::home_dir().context("no home")?.join(".soryu/skills"))?;
     let service = Arc::new(Service {
         agent: Arc::new(Agent::new(Splash::new(splash))),
         root,
