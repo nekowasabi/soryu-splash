@@ -22,6 +22,62 @@ const PATH: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/
 #[cfg(target_os = "linux")]
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+// Why: Resolve the installed toolchain outside the checkout. Rustup proxies need /proc/self/exe on Linux.
+static TOOLCHAIN: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    let home = env::home_dir()?;
+    let rustup = env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".rustup"));
+    let out = std::process::Command::new(cargo_home()?.join("bin/rustup"))
+        .current_dir("/")
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", PATH)
+        .env("RUSTUP_HOME", &rustup)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["which", "cargo"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let cargo = Path::new(std::str::from_utf8(&out.stdout).ok()?.trim());
+    let root = cargo.parent()?.parent()?;
+    (root.is_absolute() && root.parent()? == rustup.join("toolchains")).then(|| root.to_owned())
+});
+
+fn cargo_home() -> Option<PathBuf> {
+    env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|p| p.join(".cargo")))
+        .filter(|p| p.is_absolute())
+        .and_then(|p| p.canonicalize().ok())
+}
+
+fn rust_tools(home: &Path, work: &Path, mounts: &mut Vec<PathBuf>) -> Result<OsString> {
+    let Some(cargo) = cargo_home().filter(|p| !p.starts_with(work)) else {
+        return Ok(PATH.into());
+    };
+    let mut dirs = vec![];
+    if let Some(root) = TOOLCHAIN.as_ref() {
+        mounts.push(root.clone());
+        dirs.push(root.join("bin"));
+    } else if cargo.join("bin").is_dir() {
+        mounts.push(cargo.join("bin"));
+        dirs.push(cargo.join("bin"));
+    }
+    let registry = cargo.join("registry");
+    if registry.is_dir() {
+        // Why: Share only cached crates so Cargo can take its locks without exposing credentials.
+        fs::create_dir(home.join(".cargo"))?;
+        std::os::unix::fs::symlink(&registry, home.join(".cargo/registry"))?;
+        mounts.push(registry);
+    }
+    Ok(env::join_paths(
+        dirs.into_iter().chain(env::split_paths(PATH)),
+    )?)
+}
+
 fn git_identity(home: &Path) -> Result<()> {
     // Why: Supply just the default identity, leaving local overrides in effect and credentials outside.
     let out = std::process::Command::new("git")
@@ -211,6 +267,7 @@ impl LocalSandboxExecutor {
         access.git = config.authorize(arg(args, "command")?)?;
         access.deny = config.deny;
         let Some(argv) = &access.git else {
+            access.path = rust_tools(home, &self.work, &mut access.frozen)?;
             return Ok(access);
         };
         let dot = self.work.join(".git");
@@ -249,6 +306,7 @@ impl LocalSandboxExecutor {
           (subpath "/Library/Apple") (subpath "/private/var/db/dyld") (subpath "/private/var/db/icu")
           (subpath "/private/var/db/timezone") (subpath "/opt/homebrew/Cellar")
           (subpath "/opt/homebrew/bin") (literal "/opt/homebrew/etc/gitconfig")
+          (literal "/private/etc/ssl/openssl.cnf")
           (literal "/dev/urandom") (literal "/dev/random") (literal "/") (literal "/private/tmp"))
         (allow file-read* file-write* (literal "/dev/null"))"#,
         );
@@ -292,6 +350,12 @@ impl LocalSandboxExecutor {
         }
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.env_clear().env("PATH", &access.path);
+        if let Some(sdk) = [
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        ].into_iter().find(|path| Path::new(path).is_dir()) {
+            cmd.env("SDKROOT", sdk);
+        }
         cmd.arg("-p").arg(rules).arg(&self.exe);
         Ok(cmd)
     }
@@ -299,9 +363,16 @@ impl LocalSandboxExecutor {
     #[cfg(target_os = "linux")]
     fn launch(&self, home: &Path, access: &Access) -> Result<Command> {
         let mut cmd = Command::new("bwrap");
+        // Why: Only programs inside the sandbox should search the extra toolchain paths.
         cmd.env_clear().env("PATH", PATH);
         cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
         cmd.args(["--setenv", "PATH"]).arg(&access.path);
+        if access.path != PATH
+            && let Some(root) = TOOLCHAIN.as_ref()
+        {
+            cmd.args(["--setenv", "LD_LIBRARY_PATH"])
+                .arg(root.join("lib"));
+        }
         for d in [
             "/usr",
             "/bin",
@@ -372,6 +443,7 @@ impl LocalSandboxExecutor {
             .env("HOME", &home)
             .env("TMPDIR", &home)
             .env("SORYU_BOXED", "1")
+            .env("CARGO_NET_OFFLINE", "true")
             .env("LANG", "en_US.UTF-8")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(input)

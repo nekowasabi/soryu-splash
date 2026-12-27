@@ -16,6 +16,27 @@ fn executor(path: &Path, read_only: bool) -> Result<LocalSandboxExecutor> {
         read_only,
     )
 }
+
+#[tokio::test]
+async fn cargo_runs_tests_in_the_box() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = 'probe'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    fs::create_dir(dir.path().join("src"))?;
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "#[test] fn boxed() { assert!(std::env::var_os(\"SORYU_BOXED\").is_some()); }",
+    )?;
+    let out = executor(dir.path(), false)?
+        .execute("bash", &json!({"command":"cargo test --offline"}))
+        .await?;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(out.stdout.contains("1 passed"), "{out:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_box_confines_tools_and_freezes_git() -> Result<()> {
     let tmp = tempfile::tempdir()?;
