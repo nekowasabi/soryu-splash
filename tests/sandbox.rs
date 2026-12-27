@@ -4,7 +4,7 @@ use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog, tools::ToolExecutor}
 use std::{
     fs,
     os::unix::fs::symlink,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -27,13 +27,37 @@ async fn cargo_runs_tests_in_the_box() -> Result<()> {
     fs::create_dir(dir.path().join("src"))?;
     fs::write(
         dir.path().join("src/lib.rs"),
-        "#[test] fn boxed() { assert!(std::env::var_os(\"SORYU_BOXED\").is_some()); }",
+        r#"#[test] fn boxed() {
+    assert!(std::env::var_os("SORYU_BOXED").is_some());
+    let home = std::env::home_dir().unwrap();
+    let tmp = std::env::temp_dir();
+    assert_eq!(tmp.parent(), Some(home.as_path()));
+    assert!(tmp.is_dir() && !tmp.is_symlink());
+    assert!(!tmp.metadata().unwrap().permissions().readonly());
+}"#,
     )?;
-    let out = executor(dir.path(), false)?
+    let ex = executor(dir.path(), false)?;
+    let out = ex
         .execute("bash", &json!({"command":"cargo test --offline"}))
         .await?;
     assert_eq!(out.code, 0, "{out:?}");
     assert!(out.stdout.contains("1 passed"), "{out:?}");
+    #[cfg(target_os = "macos")]
+    {
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}\n")?;
+        let release = ex
+            .execute(
+                "bash",
+                &json!({"command":"cargo build --release --offline"}),
+            )
+            .await?;
+        assert_eq!(release.code, 0, "{release:?}");
+        assert!(
+            !release.stderr.contains("stripping debug info"),
+            "{release:?}"
+        );
+        assert!(!release.stderr.contains("rust-objcopy"), "{release:?}");
+    }
     Ok(())
 }
 
@@ -167,6 +191,36 @@ async fn real_box_confines_tools_and_freezes_git() -> Result<()> {
 }
 
 #[tokio::test]
+async fn edit_rejects_overlapping_utf8_occurrences_and_accepts_unique_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("file.txt"), "日本日本日\n")?;
+    let ex = executor(dir.path(), false)?;
+    let ambiguous = ex
+        .execute(
+            "edit",
+            &json!({"path":"file.txt","edits":[{"oldText":"日本日","newText":"置換"}]}),
+        )
+        .await?;
+    assert_ne!(ambiguous.code, 0, "{ambiguous:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("file.txt"))?,
+        "日本日本日\n"
+    );
+    let unique = ex
+        .execute(
+            "edit",
+            &json!({"path":"file.txt","edits":[{"oldText":"日本日本日","newText":"置換済み"}]}),
+        )
+        .await?;
+    assert_eq!(unique.code, 0, "{unique:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("file.txt"))?,
+        "置換済み\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn timeout_with_grandchild_and_held_output() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let ex = executor(tmp.path(), false)?;
@@ -263,5 +317,39 @@ async fn dirty_linked_checkout_includes_deletions_and_prevents_git_writes() -> R
         assert_ne!(out.code, 0);
     }
     assert_eq!(fs::read_to_string(root.join("tracked"))?, "v2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_cargo_home_across_sessions() -> Result<()> {
+    let host_cargo = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap().join(".cargo"));
+    if !host_cargo.join("registry").is_dir() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let a = executor(dir.path(), false)?;
+    let b = executor(dir.path(), false)?;
+    let script = r#"
+        cache="${CARGO_HOME:-$HOME/.cargo}"
+        test -d "$cache/registry" &&
+        test "$(ls -A "$cache")" = registry &&
+        test ! -w "$cache" &&
+        printf '%s\n%s\n' "$HOME" "$cache"
+    "#;
+    let req = json!({"command": script});
+    let (ra, rb) = tokio::join!(a.execute("bash", &req), b.execute("bash", &req));
+    let a_out = ra?;
+    let b_out = rb?;
+    assert_eq!(a_out.code, 0, "{a_out:?}");
+    assert_eq!(b_out.code, 0, "{b_out:?}");
+    let a_lines: Vec<_> = a_out.stdout.lines().collect();
+    let b_lines: Vec<_> = b_out.stdout.lines().collect();
+    assert_eq!(a_lines.len(), 2, "{a_out:?}");
+    assert_eq!(b_lines.len(), 2, "{b_out:?}");
+    assert_ne!(a_lines[0], b_lines[0]);
+    assert_eq!(a_lines[1], b_lines[1]);
+    assert!(Path::new(&a_lines[1]).is_absolute());
     Ok(())
 }

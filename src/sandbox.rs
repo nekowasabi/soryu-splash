@@ -1,5 +1,5 @@
 use crate::{
-    commands::{Config, git_inspection},
+    commands::{Config, read_only_inspection},
     skills::{Catalog, expand},
     tools::{CAP, ToolExecutor, ToolOutput, arg, captured, seconds},
 };
@@ -54,7 +54,21 @@ fn cargo_home() -> Option<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
 }
 
-fn rust_tools(home: &Path, work: &Path, mounts: &mut Vec<PathBuf>) -> Result<OsString> {
+// Why: Reuse one normalized CARGO_HOME so Cargo source paths stay stable across runs without exposing host credentials.
+static CARGO_HOME_DIR: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
+
+fn shared_cargo_home(registry: &Path) -> Result<Arc<tempfile::TempDir>> {
+    let mut cache = CARGO_HOME_DIR.lock().unwrap();
+    if let Some(dir) = cache.upgrade() {
+        return Ok(dir);
+    }
+    let dir = Arc::new(tempfile::tempdir_in(env::temp_dir().canonicalize()?)?);
+    std::os::unix::fs::symlink(registry, dir.path().join("registry"))?;
+    *cache = Arc::downgrade(&dir);
+    Ok(dir)
+}
+
+fn rust_tools(work: &Path, mounts: &mut Vec<PathBuf>, shared: Option<&Path>) -> Result<OsString> {
     let Some(cargo) = cargo_home().filter(|p| !p.starts_with(work)) else {
         return Ok(PATH.into());
     };
@@ -66,12 +80,9 @@ fn rust_tools(home: &Path, work: &Path, mounts: &mut Vec<PathBuf>) -> Result<OsS
         mounts.push(cargo.join("bin"));
         dirs.push(cargo.join("bin"));
     }
-    let registry = cargo.join("registry");
-    if registry.is_dir() {
-        // Why: Share only cached crates so Cargo can take its locks without exposing credentials.
-        fs::create_dir(home.join(".cargo"))?;
-        std::os::unix::fs::symlink(&registry, home.join(".cargo/registry"))?;
-        mounts.push(registry);
+    if let Some(path) = shared {
+        mounts.push(cargo.join("registry"));
+        mounts.push(path.to_owned());
     }
     Ok(env::join_paths(
         dirs.into_iter().chain(env::split_paths(PATH)),
@@ -202,6 +213,7 @@ pub struct LocalSandboxExecutor {
     skills: Vec<PathBuf>,
     pub(crate) gate: Arc<AsyncMutex<()>>,
     read_only: bool,
+    cargo_home: Option<Arc<tempfile::TempDir>>,
 }
 
 impl LocalSandboxExecutor {
@@ -210,6 +222,13 @@ impl LocalSandboxExecutor {
         let frozen = metadata(&work)?;
         let root = frozen.first().and_then(|p| p.parent()).unwrap_or(&work);
         let gate = queue(root);
+        let cargo_home = cargo_home()
+            .filter(|p| !p.starts_with(&work))
+            .and_then(|p| {
+                let registry = p.join("registry");
+                registry.is_dir().then(|| shared_cargo_home(&registry))
+            })
+            .transpose()?;
         Ok(Self {
             work,
             exe: exe.canonicalize()?,
@@ -217,6 +236,7 @@ impl LocalSandboxExecutor {
             skills: global.roots(),
             gate,
             read_only,
+            cargo_home,
         })
     }
     pub fn trust_root(&self) -> &Path {
@@ -273,8 +293,12 @@ impl LocalSandboxExecutor {
         access.git = config.authorize(command)?;
         access.deny = config.deny;
         let Some(argv) = &access.git else {
-            access.read_only |= git_inspection(command.trim());
-            access.path = rust_tools(home, &self.work, &mut access.frozen)?;
+            access.read_only |= read_only_inspection(command.trim());
+            access.path = rust_tools(
+                &self.work,
+                &mut access.frozen,
+                self.cargo_home.as_ref().map(|dir| dir.path()),
+            )?;
             return Ok(access);
         };
         let dot = self.work.join(".git");
@@ -363,6 +387,14 @@ impl LocalSandboxExecutor {
         ].into_iter().find(|path| Path::new(path).is_dir()) {
             cmd.env("SDKROOT", sdk);
         }
+        // Why: On a real machine, DYLD_* is removed when /bin/bash starts, so pass SORYU_RUST_LIB and let bash export it after startup.
+        if access.git.is_none()
+            && let Some(root) = TOOLCHAIN.as_ref()
+            && access.frozen.contains(root)
+            && root.join("lib").join("libLLVM.dylib").is_file()
+        {
+            cmd.env("SORYU_RUST_LIB", root.join("lib"));
+        }
         cmd.arg("-p").arg(rules).arg(&self.exe);
         Ok(cmd)
     }
@@ -440,6 +472,9 @@ impl LocalSandboxExecutor {
     pub(crate) async fn run(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
+        // Why: Keep dot-prefixed temporary files out of the home root, where allowed() treats them as private workspaces.
+        let tmpdir = home.join("tmp");
+        fs::create_dir(&tmpdir)?;
         let access = match self.prepare(&home, name, args) {
             Ok(access) => access,
             Err(error) => return Ok(ToolOutput::failure(format!("{error:#}"))),
@@ -453,11 +488,11 @@ impl LocalSandboxExecutor {
         input.rewind()?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
-        let mut child = self
-            .launch(&home, &access)?
+        let mut child = self.launch(&home, &access)?;
+        child
             .arg("exec-tool")
             .env("HOME", &home)
-            .env("TMPDIR", &home)
+            .env("TMPDIR", &tmpdir)
             .env("SORYU_BOXED", "1")
             .env("CARGO_NET_OFFLINE", "true")
             .env("LANG", "en_US.UTF-8")
@@ -467,9 +502,14 @@ impl LocalSandboxExecutor {
             .stderr(err.try_clone()?)
             .current_dir(&self.work)
             .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .context("cannot start sandbox")?;
+            .kill_on_drop(true);
+        if name == "bash"
+            && access.git.is_none()
+            && let Some(dir) = &self.cargo_home
+        {
+            child.env("CARGO_HOME", dir.path());
+        }
+        let mut child = child.spawn().context("cannot start sandbox")?;
         let group = Group {
             pid: child.id().context("missing sandbox pid")? as i32,
             #[cfg(target_os = "macos")]

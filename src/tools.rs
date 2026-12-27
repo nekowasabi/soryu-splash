@@ -130,11 +130,14 @@ pub fn edited(mut text: String, args: &Value) -> Result<String> {
         .context("missing edits")?;
     for e in edits {
         let old = arg(e, "oldText")?;
+        let Some(start) = text.find(old) else {
+            bail!("expected one literal match");
+        };
         ensure!(
-            !old.is_empty() && text.matches(old).take(2).count() == 1,
+            !old.is_empty() && text.rfind(old) == Some(start),
             "expected one literal match"
         );
-        text = text.replacen(old, arg(e, "newText")?, 1);
+        text.replace_range(start..start + old.len(), arg(e, "newText")?);
     }
     Ok(text)
 }
@@ -242,8 +245,17 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "bash" => {
             let mut cmd = Command::new("/bin/bash");
-            cmd.args(["--noprofile", "--norc", "-c"])
-                .arg(bash_script(a)?);
+            cmd.args(["--noprofile", "--norc", "-c"]);
+            let script = bash_script(a)?;
+            #[cfg(target_os = "macos")]
+            let script = if std::env::var_os("SORYU_RUST_LIB").is_some() {
+                format!(
+                    "export DYLD_FALLBACK_LIBRARY_PATH=\"$SORYU_RUST_LIB\"\nunset SORYU_RUST_LIB\n{script}"
+                )
+            } else {
+                script
+            };
+            cmd.arg(script);
             return command(cmd);
         }
         "todolist" => serde_json::to_string(&a["todos"])?,
