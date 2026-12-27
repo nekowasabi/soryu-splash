@@ -111,10 +111,14 @@ pub(crate) fn git_inspection(line: &str) -> bool {
         && parts
             .into_iter()
             .filter(|part| !part.trim().is_empty())
-            .all(|part| {
-                matches!(shlex::split(part).as_deref(), Some([program, op, args @ ..])
-                if program == "git" && matches!(op.as_str(), "diff" | "status")
-                    && !args.iter().any(|a| a.starts_with("--output")))
+            .all(|part| match shlex::split(part).as_deref() {
+                Some([cmd, ..]) if matches!(cmd.as_str(), "echo" | "printf") => true,
+                Some([cmd, op, args @ ..]) => {
+                    cmd == "git"
+                        && matches!(op.as_str(), "diff" | "status")
+                        && !args.iter().any(|a| a.starts_with("--output"))
+                }
+                _ => false,
             })
 }
 
@@ -239,10 +243,15 @@ mod tests {
     #[test]
     fn restrict_only_standalone_git_inspections_to_read_only() {
         assert!(git_inspection("git status --short && git diff -- test.py"));
+        assert!(git_inspection("git status --short; echo ---; git diff"));
+        assert!(git_inspection("git status; printf '%s\\n' '--'; git diff"));
         for cmd in [
             "git diff --output=patch",
             "git diff > patch",
             "git status; touch file",
+            "git status; echo --- > file; git diff",
+            "git status; echo $(touch file); git diff",
+            "git status; printf 'x'; git diff --output=patch",
             "git diff $(echo path)",
             "git add -- file",
         ] {

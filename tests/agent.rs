@@ -66,6 +66,10 @@ impl InferenceBackend for Probe {
                     "bash",
                     json!({"command":"git status --short; git diff --stat", "verify":true}),
                 ),
+                "labeldiff" => (
+                    "bash",
+                    json!({"command":"git status --short; echo ---; git diff", "verify":true}),
+                ),
                 "change" => (
                     "bash",
                     json!({"command":"git status --short; printf changed > file"}),
@@ -257,6 +261,9 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
     for (script, edit_after, want) in [
         ("checkfile diff", None, Status::Complete),
         ("checkfile gitclaim", None, Status::Complete),
+        ("checkfile labeldiff", None, Status::Complete),
+        ("labeldiff", None, Status::Partial),
+        ("checkfile labeldiff", Some(1), Status::Partial),
         ("checkfile diff", Some(1), Status::Partial),
         ("checkfile gitclaim", Some(1), Status::Partial),
         ("checkfile read", Some(1), Status::Partial),
