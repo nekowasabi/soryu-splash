@@ -23,7 +23,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     env, fs,
-    io::Write,
+    io::{BufReader, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -149,7 +149,11 @@ impl Service {
             history: snap.history,
             refs: snap.memory.refs(),
         };
-        serde_json::to_writer(&mut temp, &saved)?;
+        {
+            let mut writer = BufWriter::new(&mut temp);
+            serde_json::to_writer(&mut writer, &saved)?;
+            writer.flush()?;
+        }
         temp.as_file().sync_all()?;
         temp.persist(path)?;
         Ok(())
@@ -183,8 +187,8 @@ impl Service {
         if let Some(entry) = sessions.get(id) {
             return Ok(entry.clone());
         }
-        let saved: Saved =
-            serde_json::from_reader(fs::File::open(self.data.join(format!("{id}.json")))?)?;
+        let file = fs::File::open(self.data.join(format!("{id}.json")))?;
+        let saved: Saved = serde_json::from_reader(BufReader::new(file))?;
         let local = self.local(&saved.workdir)?;
         ensure!(
             saved.history.id.0 == id && saved.history.salt == self.scope(&local),
@@ -370,7 +374,12 @@ async fn drive(
             text,
         });
     }
-    let project = e.tools.local.catalog().await?;
+    let first = h.messages.len() == 1;
+    let project = if first || req.content.trim_start().starts_with('/') {
+        e.tools.local.catalog().await?
+    } else {
+        Catalog::default()
+    };
     let command = project
         .command(&req.content)
         .or_else(|| s.global.command(&req.content));
@@ -379,7 +388,7 @@ async fn drive(
         .local
         .prompt(&s.global, &project, &req.content)
         .await?;
-    let text = if h.messages.len() == 1 {
+    let text = if first {
         format!(
             "Working directory: {}\nProject skills:\n{}\n{}",
             e.tools.local.work().display(),
@@ -422,6 +431,15 @@ async fn drive(
         }
     };
     let remaining = workers.collect().await;
+    if cancel.is_cancelled() && result.is_err() {
+        // Why: The request was saved before inference. Its interruption must survive resume and compaction too.
+        e.session
+            .append(
+                "user",
+                "[soryu] The previous request was interrupted. Do not resume it unless asked. Check the workspace before retrying.".into(),
+            )
+            .await;
+    }
     s.save(&e)?;
     match result {
         Err(err) if err.is::<Approval>() => Ok(Outcome {

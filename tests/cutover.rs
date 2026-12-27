@@ -126,7 +126,10 @@ impl Fixture {
             let always_empty=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("always empty"));
             let text=if always_empty || last.contains("empty once"){String::new()}else if last.contains("answer.py"){
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
-            }else{format!("history {}",body["messages"].as_array().unwrap().len())};
+            }else if last.trim()=="show previous message"{
+                attempts[attempts.len()-2]["content"].as_str().unwrap().to_owned()
+            }else if last.ends_with("show input"){last.to_owned()}
+            else{format!("history {}",body["messages"].as_array().unwrap().len())};
             let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
                 .or_else(||last.contains("require approval").then_some("touch unexpected"));
             let tool=command.is_some();
@@ -141,6 +144,199 @@ impl Fixture {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Ok(())
     }
+}
+
+struct Terminal {
+    port: fs::File,
+    screen: vt100::Parser,
+    child: tokio::process::Child,
+}
+
+impl Terminal {
+    fn start(f: &Fixture, utf8: bool, args: &[&str]) -> Result<Self> {
+        use nix::{
+            pty::{Winsize, openpty},
+            sys::termios::{InputFlags, SetArg, tcgetattr, tcsetattr},
+        };
+        let size = Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let tty = openpty(&size, None)?;
+        let mut mode = tcgetattr(&tty.slave)?;
+        mode.input_flags.set(InputFlags::IUTF8, utf8);
+        tcsetattr(&tty.slave, SetArg::TCSANOW, &mode)?;
+        let child = tokio::process::Command::from(f.command())
+            .args(args)
+            .env("TERM", "xterm-256color")
+            .stdin(tty.slave.try_clone()?)
+            .stderr(tty.slave)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut terminal = Self {
+            port: tty.master.into(),
+            screen: vt100::Parser::default(),
+            child,
+        };
+        terminal.send("", |text| text.ends_with("soryu>"))?;
+        Ok(terminal)
+    }
+
+    fn send(&mut self, keys: &str, ready: impl Fn(&str) -> bool) -> Result<String> {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::{
+            io::{Read, Write},
+            os::fd::AsFd,
+            time::Instant,
+        };
+        self.port.write_all(keys.as_bytes())?;
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut fds = [PollFd::new(self.port.as_fd(), PollFlags::POLLIN)];
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as u16;
+            let screen = self.screen.screen().contents();
+            anyhow::ensure!(
+                left > 0 && poll(&mut fds, left)? > 0,
+                "terminal timed out: {screen}"
+            );
+            let mut buf = [0; 1024];
+            let n = self.port.read(&mut buf)?;
+            anyhow::ensure!(n > 0, "terminal closed: {screen}");
+            self.screen.process(&buf[..n]);
+            let text = self.screen.screen().contents();
+            if ready(text.trim_end()) {
+                return Ok(text);
+            }
+        }
+    }
+
+    async fn finish(mut self) -> Result<Output> {
+        use std::io::Write;
+        self.port.write_all(b"\r")?;
+        Ok(timeout(Duration::from_secs(5), self.child.wait_with_output()).await??)
+    }
+}
+
+#[tokio::test]
+async fn interactive_backspace_erases_japanese_on_screen_and_in_input() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.start().await?;
+    for utf8 in [true, false] {
+        let mut terminal = Terminal::start(&f, utf8, &[])?;
+        let screen = terminal.send("/exiあ\x7fか\u{3099}\x7ft", |text| text.ends_with('t'))?;
+        assert_eq!(screen.lines().last(), Some("soryu> /exit"));
+        let out = terminal.finish().await?;
+        assert!(out.status.success() && out.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_summary_separates_failed_checks_from_verified_results() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    let bad = terminal.send("run bash: false | tail -1\r", |screen| {
+        screen.contains("未完了") && screen.ends_with("soryu>")
+    })?;
+    assert!(bad.contains("失敗1回"));
+    assert!(!bad.contains("検証成功"));
+    terminal.send("run bash: test 7 -eq 7\r", |screen| {
+        screen.contains("検証成功") && screen.ends_with("soryu>")
+    })?;
+    let repeated = terminal.send("\x1b[A\r", |screen| {
+        screen.matches("test 7 -eq 7").count() == 2 && screen.ends_with("soryu>")
+    })?;
+    assert_eq!(repeated.matches("検証成功").count(), 2, "{repeated}");
+    terminal.send("/exit", |s| s.ends_with("/exit"))?;
+    let out = terminal.finish().await?;
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(out.status.success());
+    assert_eq!(stdout.lines().count(), 3);
+    assert!(!stdout.contains('\x1b'));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_inference_failure_does_not_close_the_session() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    terminal.send("fail deliberately\r", |s| {
+        s.contains("failed") && s.ends_with("soryu>")
+    })?;
+    terminal.send("続けて\r", |s| {
+        s.contains("続けて") && s.ends_with("soryu>")
+    })?;
+    terminal.send("/exit", |s| s.ends_with("/exit"))?;
+    let out = terminal.finish().await?;
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "history 3");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_history_and_cancel_keep_the_prompt_usable() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    terminal.send("最初の依頼\r", |s| {
+        s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
+    })?;
+    terminal.send("\x1b[A", |s| s.ends_with("soryu> 最初の依頼"))?;
+    terminal.send("\x15cancellable\r", |s| s.contains("処理中"))?;
+    assert_eq!(
+        unsafe { libc::kill(terminal.child.id().unwrap() as i32, libc::SIGINT) },
+        0
+    );
+    terminal.send("", |s| s.contains("中断しました") && s.ends_with("soryu>"))?;
+    terminal.send("show previous message\r", |s| {
+        s.contains("show previous message") && s.ends_with("soryu>")
+    })?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    let out = terminal.finish().await?;
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(out.status.success());
+    assert_eq!(stdout.lines().next(), Some("history 2"));
+    assert!(
+        stdout.lines().nth(1).unwrap().contains("was interrupted"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_priority_honors_explicit_choice_and_survives_resume() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let priority = |out: Output| -> Result<Value> {
+        let events = String::from_utf8(out.stdout)?;
+        let event: Value = serde_json::from_str(events.lines().next().context("missing session")?)?;
+        Ok(event["data"]["priority"].clone())
+    };
+    let batch = f.client(&["--mode", "json", "-p", "hello"]).await?;
+    assert_eq!(priority(batch)?, "normal");
+    for (args, want) in [
+        (&[][..], "foreground"),
+        (&["--priority", "normal"][..], "normal"),
+    ] {
+        let mut terminal = Terminal::start(&f, true, args)?;
+        let screen = terminal.send("/exit", |s| s.ends_with("/exit"))?;
+        let id = screen.split_whitespace().nth(2).context("missing ID")?;
+        assert!(terminal.finish().await?.status.success());
+        let out = f
+            .client(&["--resume", id, "--mode", "json", "-p", "hello"])
+            .await?;
+        assert_eq!(priority(out)?, want);
+    }
+    Ok(())
 }
 
 #[test]
@@ -235,6 +431,30 @@ async fn code_one_resume_and_failure_exits() -> Result<()> {
             .status
             .success()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn followup_reads_project_skills_only_for_invocations() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let dir = f.work.join(".agents/skills/demo");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("SKILL.md");
+    let header = "---\nname: demo\ndescription: advertised on first turn\n---\n";
+    fs::write(&file, format!("{header}original body"))?;
+    let first = f.client(&["--session-id", &id, "-p", "show input"]).await?;
+    assert!(String::from_utf8(first.stdout)?.contains("advertised on first turn"));
+    fs::write(&file, "incomplete front matter")?;
+    let plain = f.client(&["--resume", &id, "-p", "show input"]).await?;
+    assert_eq!(String::from_utf8(plain.stdout)?.trim(), "show input");
+    fs::write(&file, format!("{header}new skill body"))?;
+    let invoked = f
+        .client(&["--resume", &id, "-p", "  /skill:demo show input"])
+        .await?;
+    assert!(String::from_utf8(invoked.stdout)?.contains("new skill body"));
     Ok(())
 }
 

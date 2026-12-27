@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Seek, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -16,6 +16,9 @@ pub struct ToolOutput {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    // Why: Only the local launcher can attest that the workspace was mounted read-only.
+    #[serde(skip)]
+    pub read_only: bool,
 }
 impl ToolOutput {
     pub fn text(text: impl Into<String>) -> Self {
@@ -23,6 +26,7 @@ impl ToolOutput {
             code: 0,
             stdout: text.into(),
             stderr: String::new(),
+            read_only: false,
         }
     }
     pub fn failure(e: impl std::fmt::Display) -> Self {
@@ -30,6 +34,7 @@ impl ToolOutput {
             code: 1,
             stdout: String::new(),
             stderr: e.to_string(),
+            read_only: false,
         }
     }
     pub fn content(self) -> String {
@@ -76,7 +81,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         definition(
             "bash",
-            "Run a shell command. Set verify=true for an actual test of your work. Timeout in seconds, default 120, maximum 600.",
+            "Run Bash. Set verify=true on a real check of the result. Verification uses set -eo pipefail and stops on errors. Timeout in seconds, default 120, maximum 600.",
             json!({"command":text,"verify":{"type":"boolean"},"timeout":{"type":"integer","minimum":1,"maximum":600}}),
             &["command"],
         ),
@@ -109,6 +114,15 @@ pub fn seconds(args: &Value) -> u64 {
     args["timeout"].as_u64().unwrap_or(120).clamp(1, 600)
 }
 
+pub(crate) fn bash_script(args: &Value) -> Result<String> {
+    let command = arg(args, "command")?;
+    Ok(if args["verify"] == true {
+        format!("set -eo pipefail\n{command}")
+    } else {
+        command.to_owned()
+    })
+}
+
 pub fn edited(mut text: String, args: &Value) -> Result<String> {
     let edits = args["edits"]
         .as_array()
@@ -135,6 +149,28 @@ pub fn lines(text: String, args: &Value) -> String {
         .collect()
 }
 
+fn read_file(path: &Path, args: &Value) -> Result<String> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    for _ in 1..args["offset"].as_u64().unwrap_or(1) {
+        if reader.skip_until(b'\n')? == 0 {
+            return Ok(String::new());
+        }
+    }
+    let mut reader = reader.take(CAP + 1);
+    let mut data = Vec::new();
+    if let Some(limit) = args["limit"].as_u64() {
+        for _ in 0..limit {
+            if reader.read_until(b'\n', &mut data)? == 0 {
+                break;
+            }
+        }
+    } else {
+        reader.read_to_end(&mut data)?;
+    }
+    ensure!(data.len() as u64 <= CAP, "output limit exceeded");
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
 pub(crate) fn captured(mut file: fs::File, limit: u64) -> Result<Vec<u8>> {
     file.rewind()?;
     let mut buf = Vec::new();
@@ -156,16 +192,14 @@ fn command(mut command: Command) -> Result<ToolOutput> {
         code: status.code().unwrap_or(1),
         stdout: String::from_utf8_lossy(&captured(out, CAP)?).into_owned(),
         stderr: String::from_utf8_lossy(&captured(err, CAP)?).into_owned(),
+        read_only: false,
     })
 }
 
 fn local(name: &str, a: &Value) -> Result<ToolOutput> {
     let path = Path::new(a["path"].as_str().unwrap_or("."));
     let result = match name {
-        "read" => {
-            let data = captured(fs::File::open(path)?, CAP)?;
-            lines(String::from_utf8_lossy(&data).into_owned(), a)
-        }
+        "read" => read_file(path, a)?,
         "edit" | "write" => {
             let text = if name == "edit" {
                 edited(fs::read_to_string(path)?, a)?
@@ -208,7 +242,8 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "bash" => {
             let mut cmd = Command::new("/bin/bash");
-            cmd.args(["--noprofile", "--norc", "-c", arg(a, "command")?]);
+            cmd.args(["--noprofile", "--norc", "-c"])
+                .arg(bash_script(a)?);
             return command(cmd);
         }
         "todolist" => serde_json::to_string(&a["todos"])?,

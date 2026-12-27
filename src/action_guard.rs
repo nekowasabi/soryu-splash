@@ -16,13 +16,13 @@ struct Seen {
     turn: u64,
     source: SegmentId,
     refused: bool,
+    #[serde(skip)]
+    shared_scan: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct ActionLoopGuard {
     history: VecDeque<Seen>,
-    #[serde(skip)]
-    started: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -31,10 +31,48 @@ pub enum Action {
 }
 
 impl ActionLoopGuard {
-    pub(crate) fn begin_request(&mut self, turn: u64) {
-        self.started = turn;
-        self.history
-            .retain(|hit| turn.saturating_sub(hit.turn) < 12);
+    fn args_key(args: &Value) -> String {
+        let mut canonical = args.clone();
+        canonical.sort_all_objects();
+        blake3::hash(canonical.to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    pub(crate) fn share_read(
+        &mut self,
+        turn: u64,
+        tool: &str,
+        args: &Value,
+        tree: &str,
+        source: SegmentId,
+    ) -> bool {
+        let args = Self::args_key(args);
+        if self
+            .history
+            .iter()
+            .any(|hit| hit.key.tool == tool && hit.key.args == args)
+        {
+            return false;
+        }
+        // Why: A batch scan predates this read. Remember the call, but never block a retry on that evidence.
+        self.history.push_back(Seen {
+            key: Key {
+                tool: tool.into(),
+                args,
+                tree: tree.into(),
+            },
+            turn,
+            source,
+            refused: false,
+            shared_scan: true,
+        });
+        true
+    }
+
+    pub(crate) fn begin_request(&mut self) {
+        // Why: A user can explicitly request the same check again in an unchanged workspace.
+        self.history.clear();
     }
     pub(crate) fn unexecuted(&mut self, id: SegmentId) {
         if self
@@ -53,22 +91,20 @@ impl ActionLoopGuard {
         tree: String,
         next: SegmentId,
     ) -> Action {
-        let mut canonical = args.clone();
-        canonical.sort_all_objects();
         let key = Key {
             tool: name.to_owned(),
-            args: blake3::hash(canonical.to_string().as_bytes())
-                .to_hex()
-                .to_string(),
+            args: Self::args_key(args),
             tree,
         };
         let recent = |item: &Seen| turn.saturating_sub(item.turn) < 12;
         // Why: Instead of forgetting executed calls after 12 turns, retain them for sparse cycles until the request or tree changes.
-        self.history.retain(|item| {
-            item.key.tree == key.tree
-                && (recent(item) || (!item.refused && item.turn >= self.started))
-        });
-        let mut prior = self.history.iter().rev().filter(|hit| hit.key == key);
+        self.history
+            .retain(|item| item.key.tree == key.tree && (recent(item) || !item.refused));
+        let mut prior = self
+            .history
+            .iter()
+            .rev()
+            .filter(|hit| !hit.shared_scan && hit.key == key);
         let mut action = Action::Run;
         let mut source = next;
         let consecutive = self
@@ -76,11 +112,7 @@ impl ActionLoopGuard {
             .back()
             .is_some_and(|v| v.key == key && recent(v));
         let frequent = prior.clone().filter(|v| recent(v)).nth(1).is_some();
-        let sparse = prior
-            .clone()
-            .filter(|v| v.turn >= self.started && !v.refused)
-            .nth(2)
-            .is_some();
+        let sparse = prior.clone().filter(|v| !v.refused).nth(2).is_some();
         if (consecutive || frequent || sparse)
             && let Some(last) = prior.next()
         {
@@ -95,6 +127,7 @@ impl ActionLoopGuard {
             turn,
             source,
             refused: action != Action::Run,
+            shared_scan: false,
         });
         action
     }
@@ -206,14 +239,14 @@ mod tests {
         }
         assert_eq!(executed, 3);
         let mut next = guard.clone();
-        next.begin_request(200);
+        next.begin_request();
         assert_eq!(
             next.check(
-                200,
+                186,
                 "bash",
                 &json!({"command":"inspect"}),
                 "same".into(),
-                SegmentId(200)
+                SegmentId(186)
             ),
             Action::Run
         );

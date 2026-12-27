@@ -254,7 +254,8 @@ impl Workers {
     async fn preload(&self) -> Result<()> {
         let mut snap = self.parent.snapshot();
         let h = &mut snap.history;
-        h.messages.push(json!({"role":"user","content":"First state the common objective for all workers in one sentence. No solutions, scores or tool calls. Wait for your individual assignment."}));
+        let instruction = json!({"role":"user","content":"First state the common objective for all workers in one sentence. No solutions, scores or tool calls. Wait for your individual assignment."});
+        h.messages.push(instruction.clone());
         let mut defs = crate::tools::definitions();
         defs.extend(crate::vcm::definitions());
         defs.push(task_tool());
@@ -280,6 +281,10 @@ impl Workers {
             )
             .await?;
         if reply.finish_reason == "stop" {
+            // Why: Keep this instruction for preload even if prepare compacts history, then omit it from later rebuilds.
+            if let Some(saved) = h.messages.iter_mut().rfind(|m| **m == instruction) {
+                saved["internal"] = json!(true);
+            }
             h.retain_interventions(&turn);
             h.messages.push(reply.message);
             self.parent.commit(&mut snap);
@@ -397,27 +402,39 @@ impl Child {
             path.display(),
             self.read_only
         );
-        let outcome = agent
-            .run(
-                &session,
-                &self.local,
-                Some(prompt),
-                cancel,
-                &mut forward(events.clone()),
-            )
-            .await?;
-        let mut diff = String::new();
-        if !self.read_only {
-            let raw = self.local.local.changes().await?;
-            diff = String::from_utf8_lossy(&STANDARD.decode(raw)?)
-                .chars()
-                .take(6000)
-                .collect();
+        let result: Result<Value> = async {
+            let outcome = agent
+                .run(
+                    &session,
+                    &self.local,
+                    Some(prompt),
+                    cancel,
+                    &mut forward(events.clone()),
+                )
+                .await?;
+            let mut diff = String::new();
+            if !self.read_only {
+                let raw = self.local.local.changes().await?;
+                diff = String::from_utf8_lossy(&STANDARD.decode(raw)?)
+                    .chars()
+                    .take(6000)
+                    .collect();
+            }
+            Ok(json!({
+                "id": id, "index": self.index, "status": outcome.status, "workdir": path,
+                "report": outcome.text.chars().take(6000).collect::<String>(), "diff": diff
+            }))
         }
-        let report = json!({"id":id,"index":self.index,"status":outcome.status,"workdir":path,
-            "report":outcome.text.chars().take(6000).collect::<String>(),"diff":diff});
-        let _=events.send(json!({"type":"child_end","id":id,"index":self.index,"status":outcome.status,"workdir":path}));
-        Ok(report)
+        .await;
+        let status = match &result {
+            Ok(report) => report["status"].clone(),
+            Err(err) if err.is::<Approval>() => json!(Status::Blocked),
+            Err(_) => json!("error"),
+        };
+        let _ = events.send(
+            json!({"type":"child_end","id":id,"index":self.index,"status":status,"workdir":path}),
+        );
+        result
     }
 }
 impl ToolExecutor for Workers {
@@ -437,11 +454,20 @@ impl ToolExecutor for Workers {
             }
         }
         let results = self.collect().await?;
+        if results.is_empty() {
+            // Why: A wait must not launch work, even if the caller also supplied a prompt.
+            return Ok(ToolOutput::failure(
+                "No tasks were pending. wait=true only collects results. No task started. \
+                 To start a worker, call task with a prompt and run_in_background=true, omitting wait. \
+                 Then call task separately with only wait=true.",
+            ));
+        }
         let ok = results.iter().any(|r| r["status"] == "complete");
         Ok(ToolOutput {
             code: if ok { 0 } else { 1 },
             stdout: serde_json::to_string(&results)?,
             stderr: String::new(),
+            read_only: false,
         })
     }
 }
@@ -449,6 +475,66 @@ impl ToolExecutor for Workers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_workers(dir: &std::path::Path, events: Events) -> Result<Workers> {
+        let global = Arc::new(Catalog::default());
+        let history = crate::agent::History::new(SessionId("parent".into()), "test".into(), vec![]);
+        Ok(Workers {
+            agent: Arc::new(Agent::new(Splash::new(dir.join("offline.sock")))),
+            parent: Arc::new(Session::new(history, dir)?),
+            tools: GatedTools {
+                local: LocalSandboxExecutor::new(dir, &std::env::current_exe()?, &global, true)?,
+                hook: None,
+            },
+            global,
+            cancel: CancellationToken::new(),
+            events,
+            pending: Mutex::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_empty_wait_explains_how_to_start_without_launching_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        let args = json!({"prompt":"check","run_in_background":true,"wait":true});
+        let result = workers.execute("task", &args).await?;
+        assert_ne!(result.code, 0);
+        assert!(
+            result.stderr.contains("wait=true") && result.stderr.contains("run_in_background=true")
+        );
+        assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_child_closes_its_progress_event() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let workers = offline_workers(dir.path(), tx)?;
+        let child = Child {
+            index: 1,
+            prompt: "inspect".into(),
+            scope: workers.parent.snapshot(),
+            local: workers.tools,
+            read_only: true,
+            copied: false,
+        };
+        assert!(
+            child
+                .run(&workers.agent, &workers.cancel, workers.events)
+                .await
+                .is_err()
+        );
+        let start = rx.try_recv()?;
+        let end = rx.try_recv()?;
+        assert_eq!(start["type"], "child_start");
+        assert_eq!(end["type"], "child_end");
+        assert_eq!(end["id"], start["id"]);
+        assert_eq!(end["status"], "error");
+        Ok(())
+    }
+
     #[test]
     fn arena_reports_three_candidates_and_the_skipped_judge() {
         let rows: Vec<_> = (1..=3)

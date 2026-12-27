@@ -1,5 +1,5 @@
 use crate::{
-    commands::Config,
+    commands::{Config, git_inspection},
     skills::{Catalog, expand},
     tools::{CAP, ToolExecutor, ToolOutput, arg, captured, seconds},
 };
@@ -103,8 +103,10 @@ fn git_identity(home: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Access {
+struct Access<'a> {
     path: OsString,
+    read_only: bool,
+    skills: &'a [PathBuf],
     frozen: Vec<PathBuf>,
     deny: Vec<String>,
     git: Option<Vec<String>>,
@@ -253,9 +255,12 @@ impl LocalSandboxExecutor {
         Ok(expand(skill, &text, worker.as_deref(), input))
     }
 
-    fn prepare(&self, home: &Path, name: &str, args: &Value) -> Result<Access> {
+    fn prepare(&self, home: &Path, name: &str, args: &Value) -> Result<Access<'_>> {
+        let digest = name == "_digest";
         let mut access = Access {
             path: PATH.into(),
+            read_only: self.read_only || digest,
+            skills: if digest { &[] } else { &self.skills },
             frozen: self.frozen.iter().rev().cloned().collect(),
             deny: vec![],
             git: None,
@@ -264,15 +269,17 @@ impl LocalSandboxExecutor {
             return Ok(access);
         }
         let config = Config::current()?;
-        access.git = config.authorize(arg(args, "command")?)?;
+        let command = arg(args, "command")?;
+        access.git = config.authorize(command)?;
         access.deny = config.deny;
         let Some(argv) = &access.git else {
+            access.read_only |= git_inspection(command.trim());
             access.path = rust_tools(home, &self.work, &mut access.frozen)?;
             return Ok(access);
         };
         let dot = self.work.join(".git");
         ensure!(
-            !self.read_only
+            !access.read_only
                 && self.frozen.as_slice() == std::slice::from_ref(&dot)
                 && dot.is_dir()
                 && !dot.is_symlink(),
@@ -332,10 +339,10 @@ impl LocalSandboxExecutor {
                     quote(&self.frozen[0].join(path))?
                 );
             }
-        } else if !self.read_only {
+        } else if !access.read_only {
             rules += &format!("(allow file-write* (subpath {}))", quote(&self.work)?);
         }
-        for p in self.skills.iter().chain(&access.frozen) {
+        for p in access.skills.iter().chain(&access.frozen) {
             let p = quote(p)?;
             rules += &format!("(allow file-read* (subpath {p}))(deny file-write* (subpath {p}))");
         }
@@ -367,12 +374,6 @@ impl LocalSandboxExecutor {
         cmd.env_clear().env("PATH", PATH);
         cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
         cmd.args(["--setenv", "PATH"]).arg(&access.path);
-        if access.path != PATH
-            && let Some(root) = TOOLCHAIN.as_ref()
-        {
-            cmd.args(["--setenv", "LD_LIBRARY_PATH"])
-                .arg(root.join("lib"));
-        }
         for d in [
             "/usr",
             "/bin",
@@ -387,7 +388,7 @@ impl LocalSandboxExecutor {
         // Why: Instead of mounting procfs, keep it absent so nested Linux sandboxes work without host process access.
         cmd.args(["--dev", "/dev", "--tmpfs", "/tmp"]);
         cmd.arg("--bind").arg(home).arg(home);
-        cmd.arg(if self.read_only || access.git.is_some() {
+        cmd.arg(if access.read_only || access.git.is_some() {
             "--ro-bind"
         } else {
             "--bind"
@@ -401,8 +402,23 @@ impl LocalSandboxExecutor {
         if other.is_dir() {
             cmd.arg("--tmpfs").arg(other);
         }
-        for path in self.skills.iter().chain(&access.frozen) {
+        for path in access.skills.iter().chain(&access.frozen) {
             cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+        if access.path != PATH
+            && let Some(root) = TOOLCHAIN.as_ref()
+        {
+            cmd.args(["--setenv", "LD_LIBRARY_PATH"])
+                .arg(root.join("lib"));
+            let host = format!("{}-unknown-linux-gnu", env::consts::ARCH);
+            let bin = root.join("lib/rustlib").join(host).join("bin");
+            let lld = bin.join("rust-lld");
+            let wrapper = bin.join("gcc-ld/ld.lld");
+            if lld.is_file() && wrapper.is_file() {
+                // Why: Bypass lld-wrapper's /proc/self/exe lookup without exposing /proc
+                // or overriding project rustflags through the environment.
+                cmd.arg("--ro-bind").arg(lld).arg(wrapper);
+            }
         }
         for dir in env::split_paths(&access.path) {
             for name in &access.deny {
@@ -454,7 +470,14 @@ impl LocalSandboxExecutor {
             .kill_on_drop(true)
             .spawn()
             .context("cannot start sandbox")?;
-        let group = Group(child.id().context("missing sandbox pid")? as i32);
+        let group = Group {
+            pid: child.id().context("missing sandbox pid")? as i32,
+            #[cfg(target_os = "macos")]
+            scan_descendants: !matches!(
+                name,
+                "read" | "edit" | "write" | "ls" | "todolist" | "_digest" | "_project_skills"
+            ),
+        };
         let result = timeout(Duration::from_secs(seconds(args)), child.wait()).await;
         drop(group);
         let Ok(status) = result else {
@@ -463,6 +486,7 @@ impl LocalSandboxExecutor {
                 code: 124,
                 stdout: String::new(),
                 stderr: "command timed out".into(),
+                read_only: access.read_only,
             });
         };
         ensure!(
@@ -470,21 +494,27 @@ impl LocalSandboxExecutor {
             "sandbox failed: {}",
             String::from_utf8_lossy(&captured(err, 65536)?)
         );
-        Ok(serde_json::from_slice(&captured(out, CAP * 6)?)?)
+        let mut output: ToolOutput = serde_json::from_slice(&captured(out, CAP * 6)?)?;
+        output.read_only = access.read_only;
+        Ok(output)
     }
 }
 
-struct Group(i32);
+struct Group {
+    pid: i32,
+    #[cfg(target_os = "macos")]
+    scan_descendants: bool,
+}
 impl Drop for Group {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        {
+        if self.scan_descendants {
             // Why: Instead of killpg alone, include descendants which started their own session.
             if let Ok(ps) = std::process::Command::new("/bin/ps")
                 .args(["-axo", "pid=,ppid="])
                 .output()
             {
-                let mut children = std::collections::HashSet::from([self.0]);
+                let mut children = std::collections::HashSet::from([self.pid]);
                 let text = String::from_utf8_lossy(&ps.stdout);
                 loop {
                     let old = children.len();
@@ -503,7 +533,7 @@ impl Drop for Group {
                     }
                 }
                 for pid in children {
-                    if pid != self.0 {
+                    if pid != self.pid {
                         unsafe {
                             libc::kill(pid, libc::SIGKILL);
                         }
@@ -512,7 +542,7 @@ impl Drop for Group {
             }
         }
         unsafe {
-            libc::killpg(self.0, libc::SIGKILL);
+            libc::killpg(self.pid, libc::SIGKILL);
         }
     }
 }

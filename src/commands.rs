@@ -59,7 +59,7 @@ impl Config {
     pub fn authorize(&self, command: &str) -> Result<Option<Vec<String>>> {
         self.check("bash")?;
         let line = command.trim();
-        let (parts, literal) = commands(line);
+        let (parts, literal) = commands(line, ";&|()<>\n");
         for part in parts {
             let mut words = shlex::Shlex::new(part);
             while let Some(word) = words.next() {
@@ -103,8 +103,60 @@ fn git_write(args: &[String]) -> bool {
     }
 }
 
+pub(crate) fn git_inspection(line: &str) -> bool {
+    let (parts, literal) = commands(line, ";&|\n");
+    literal
+        && line.starts_with("git ")
+        && !line.contains(['<', '>', '(', ')'])
+        && parts
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .all(|part| match shlex::split(part).as_deref() {
+                Some([cmd, ..]) if matches!(cmd.as_str(), "echo" | "printf") => true,
+                Some([cmd, op, args @ ..]) => {
+                    cmd == "git"
+                        && matches!(op.as_str(), "diff" | "status")
+                        && !args.iter().any(|a| a.starts_with("--output"))
+                }
+                _ => false,
+            })
+}
+
+// Why: Plain status and diff succeed even if the files are wrong.
+fn git_displays_only(mut words: shlex::Shlex<'_>) -> bool {
+    match words.next().as_deref() {
+        Some("status") => true,
+        Some("diff") => !words
+            .take_while(|arg| arg != "--")
+            .any(|arg| matches!(arg.as_str(), "--check" | "--exit-code" | "--quiet")),
+        _ => false,
+    }
+}
+
+pub(crate) fn has_check(line: &str) -> bool {
+    for step in commands(line, ";").0 {
+        // Why: An unquoted || can hide a failed check or skip it entirely despite set -e.
+        let conditional = step.contains("||") && commands(step, "|").0.contains(&"");
+        for part in commands(step, "&|\n").0 {
+            let mut words = shlex::Shlex::new(part);
+            let Some(word) = words.find(|w| !w.contains('=')) else {
+                continue;
+            };
+            match word.rsplit('/').next().unwrap_or_default() {
+                "exit" | "return" => return false,
+                _ if conditional => continue,
+                ":" | "true" | "false" | "echo" | "printf" | "set" => continue,
+                fd if fd.bytes().all(|c| c.is_ascii_digit()) => continue,
+                "git" if git_displays_only(words) => continue,
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 // Why: Check literal commands before side effects. The OS also blocks denied executables in descendants.
-fn commands(line: &str) -> (Vec<&str>, bool) {
+fn commands<'a>(line: &'a str, separators: &str) -> (Vec<&'a str>, bool) {
     let mut quote = None;
     let mut escape = false;
     let mut literal = true;
@@ -122,7 +174,7 @@ fn commands(line: &str) -> (Vec<&str>, bool) {
             } else if quote.is_none() {
                 match c {
                     '\'' | '"' => quote = Some(c),
-                    ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n' => return true,
+                    _ if separators.contains(c) => return true,
                     _ => {}
                 }
             }
@@ -158,6 +210,52 @@ mod tests {
             "test -e rm",
         ] {
             assert!(config.authorize(cmd).is_ok(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn printing_a_label_or_redirecting_it_is_not_a_check() {
+        for cmd in [
+            "echo 'cargo test; PASS'",
+            "printf result >&2",
+            "set -e; printf done; true",
+            "exit 0; cargo test",
+            "false || true",
+            "echo checking; test -s missing || echo FAILED",
+            "echo checking || cargo test",
+            "test -s missing || true",
+            "true || cargo test",
+            "false || exit 0; cargo test",
+            "git diff --stat; git status --short",
+            "git diff -- --check",
+        ] {
+            assert!(!has_check(cmd), "{cmd}");
+        }
+        assert!(has_check("echo progress; cargo test"));
+        assert!(has_check("printf 'data' | grep data"));
+        assert!(has_check("test 'a||b' = 'a||b'"));
+        assert!(has_check("grep optional log || true; cargo test"));
+        assert!(has_check("git diff --check"));
+        assert!(has_check("git diff --quiet -- src"));
+        assert!(has_check("git status --short | grep modified"));
+    }
+
+    #[test]
+    fn restrict_only_standalone_git_inspections_to_read_only() {
+        assert!(git_inspection("git status --short && git diff -- test.py"));
+        assert!(git_inspection("git status --short; echo ---; git diff"));
+        assert!(git_inspection("git status; printf '%s\\n' '--'; git diff"));
+        for cmd in [
+            "git diff --output=patch",
+            "git diff > patch",
+            "git status; touch file",
+            "git status; echo --- > file; git diff",
+            "git status; echo $(touch file); git diff",
+            "git status; printf 'x'; git diff --output=patch",
+            "git diff $(echo path)",
+            "git add -- file",
+        ] {
+            assert!(!git_inspection(cmd), "{cmd}");
         }
     }
 

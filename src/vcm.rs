@@ -241,15 +241,30 @@ impl WorkingMemory {
             notes.push(format!("{}: {part}", m["name"].as_str().unwrap_or("tool")));
         }
         notes.reverse();
-        let goal = messages[2..]
+        let mut requests = Vec::new();
+        let mut remaining = CHARS;
+        for message in messages[2..]
             .iter()
             .rev()
-            .find(|m| m["role"] == "user" && m["internal"] != true)
-            .cloned();
-        messages.truncate(2);
-        if let Some(goal) = goal {
-            messages.push(goal)
+            .filter(|m| m["role"] == "user" && m["internal"] != true)
+        {
+            // Why: Always keep the latest request; never cut an earlier correction mid-instruction.
+            if !requests.is_empty() {
+                let len = message["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(remaining + 1)
+                    .count();
+                if len > remaining {
+                    break;
+                }
+                remaining -= len;
+            }
+            requests.push(message.clone());
         }
+        messages.truncate(2);
+        messages.extend(requests.into_iter().rev());
         let tasks = todos.to_string().chars().take(2000).collect::<String>();
         messages.push(json!({"role":"user","content":format!("Continue the task. Checklist: {}\nRecent tool results (use mem_read for details):\n{}",tasks,notes.join("\n")),"internal":true}));
     }
@@ -258,6 +273,39 @@ impl WorkingMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compaction_keeps_recent_corrections_in_order_without_reviving_internal_instructions() {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"original goal"}),
+            json!({"role":"user","content":"古".repeat(CHARS + 1)}),
+            json!({"role":"assistant","content":"superseded plan"}),
+            json!({"role":"user","content":"keep input order for ties"}),
+            json!({"role":"user","content":"retry a tool","internal":true}),
+            json!({"role":"user","content":"do not change tests"}),
+            json!({"role":"user","content":"continue"}),
+        ];
+        for _ in 0..2 {
+            WorkingMemory::rebuild(&mut messages, &Value::Null);
+            let kept: Vec<_> = messages
+                .iter()
+                .filter(|m| m["internal"] != true)
+                .map(|m| m["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    "system",
+                    "original goal",
+                    "keep input order for ties",
+                    "do not change tests",
+                    "continue"
+                ]
+            );
+            assert_eq!(messages.len(), 6);
+        }
+    }
+
     #[test]
     fn bounded_preview_binary_and_branch() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -81,6 +81,36 @@ impl History {
         self.messages
             .push(json!({"role":"user","content":text,"internal":true}))
     }
+    fn append(&mut self, role: &str, text: String) {
+        if role == "user" && self.repeats_inspection(&text) {
+            self.instruct("The workspace may have changed. For the repeated request below, use fresh read-only tool results instead of the earlier answer.");
+        }
+        self.messages.push(json!({"role":role,"content":text}));
+    }
+    fn repeats_inspection(&self, text: &str) -> bool {
+        let mut inspected = false;
+        for (i, m) in self.messages.iter().enumerate().rev() {
+            match m["role"].as_str() {
+                Some("tool") => {
+                    if !matches!(m["name"].as_str(), Some("read" | "ls" | "glob" | "grep")) {
+                        return false;
+                    }
+                    inspected = true;
+                }
+                Some("user") if m["internal"] != true => {
+                    let old = m["content"].as_str().unwrap_or_default();
+                    let prefix = old
+                        .trim_end_matches('\n')
+                        .strip_suffix(text.trim_end_matches('\n'));
+                    // Why: The first request is prefixed with the working directory and project skills.
+                    return inspected
+                        && prefix.is_some_and(|p| p.is_empty() || (i == 1 && p.ends_with('\n')));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -127,9 +157,7 @@ impl Session {
     pub(crate) async fn append(&self, role: &str, content: String) {
         let _lock = self.serial.lock().await;
         let mut s = self.snapshot();
-        s.history
-            .messages
-            .push(json!({"role":role,"content":content}));
+        s.history.append(role, content);
         self.commit(&mut s);
     }
     pub(crate) fn commit(&self, s: &mut Snapshot) {
@@ -192,6 +220,12 @@ impl<B: InferenceBackend> Agent<B> {
             WorkingMemory::rebuild(&mut h.messages, &h.todos);
             body = h.request(defs, penalty);
             tokens = self.backend.count(&body).await?;
+            if tokens > WINDOW - OUTPUT && h.messages.len() > 4 {
+                // Why: Only intervening requests are optional between the system/goal and latest request/summary.
+                h.messages.drain(2..h.messages.len() - 2);
+                body = h.request(defs, penalty);
+                tokens = self.backend.count(&body).await?;
+            }
         }
         ensure!(
             tokens <= WINDOW - OUTPUT,
@@ -213,11 +247,9 @@ impl<B: InferenceBackend> Agent<B> {
             guard=session.serial.lock()=>guard
         };
         let mut s = session.snapshot();
-        s.history.guard.begin_request(s.history.turn + 1);
+        s.history.guard.begin_request();
         if let Some(text) = prompt {
-            s.history
-                .messages
-                .push(json!({"role":"user","content":text}));
+            s.history.append("user", text);
         }
         let mut defs = tools::definitions();
         defs.extend(vcm::definitions());
@@ -325,9 +357,17 @@ impl<B: InferenceBackend> Agent<B> {
             }
             h.messages.push(message);
             if reply.calls.is_empty() {
-                if (h.require_verification || progress.changed) && !progress.verified {
+                if (h.require_verification || progress.changed || progress.task_failed)
+                    && progress.verified_tree.is_none()
+                {
                     progress.unverified += 1;
-                    h.instruct("Before finishing, compare your proposed result with each original requirement. Identify the weakest assumption and run an independent regression or edge-case check against the actual deliverable using bash with verify=true. Inspect the result and fix failures. A printed claim or a build alone is insufficient.");
+                    h.instruct(
+                        "Before finishing, respect all user constraints. Never repeat a one-shot command. \
+                         Use bash with verify=true for an independent check. To report an observed result, \
+                         corroborate the recorded exit status by inspecting the script, logs or artifacts without rerunning it. \
+                         For changes, test actual behavior and edge cases against the requirements and fix failures. \
+                         A printed claim or a build alone is insufficient.",
+                    );
                     session.commit(&mut s);
                     if progress.unverified >= 3 {
                         return Ok(s.outcome(Status::Partial, "verification missing"));
@@ -345,6 +385,7 @@ impl<B: InferenceBackend> Agent<B> {
                 return Ok(s.outcome(Status::Complete, text));
             }
             let mut error = None;
+            let mut read_tree = None;
             for call in &reply.calls {
                 let result = if error.is_some() {
                     Ok("Skipped after tool failure.".to_owned())
@@ -352,7 +393,7 @@ impl<B: InferenceBackend> Agent<B> {
                     tokio::select! {
                         biased;
                         _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
-                        result=progress.execute(&mut s,tools,call,&mut turn,observer)=>result
+                        result=progress.execute(&mut s,tools,call,&mut turn,observer,&mut read_tree)=>result
                     }
                 };
                 let text = result.unwrap_or_else(|e| {
@@ -380,14 +421,25 @@ impl<B: InferenceBackend> Agent<B> {
 
 #[derive(Default)]
 struct Progress {
-    verified: bool,
+    verified_tree: Option<String>,
     changed: bool,
+    task_failed: bool,
     penalty: bool,
     cuts: u32,
     unverified: u32,
     invalid: u32,
     warning: u8,
     rebuilt: bool,
+}
+
+async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
+    let scan = executor.execute("_digest", &Value::Null).await?;
+    ensure!(
+        scan.code == 0 && !scan.stdout.trim().is_empty(),
+        "workspace digest failed: {}",
+        scan.stderr
+    );
+    Ok(scan.stdout.trim().to_owned())
 }
 
 impl Progress {
@@ -398,9 +450,14 @@ impl Progress {
         call: &ToolCall,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
+        read_tree: &mut Option<String>,
     ) -> Result<String> {
         let name = call.name.as_str();
         let args = &call.arguments;
+        let read = matches!(name, "read" | "grep" | "glob" | "ls");
+        if !read {
+            *read_tree = None;
+        }
         if matches!(name, "mem_read" | "mem_grep") {
             return Ok(s
                 .memory
@@ -410,16 +467,21 @@ impl Progress {
         let id = s.memory.next_id()?;
         let h = &mut s.history;
         let mut digest = None;
-        if matches!(name, "read" | "grep" | "glob" | "ls" | "bash") {
-            let tree = executor.execute("_digest", &Value::Null).await?;
-            ensure!(
-                tree.code == 0 && !tree.stdout.trim().is_empty(),
-                "workspace digest failed: {}",
-                tree.stderr
-            );
-            digest = Some(tree.stdout.trim().to_owned());
-            if let Action::Block { source, escalate } =
-                h.guard.check(h.turn, name, args, tree.stdout, id)
+        if self.verified_tree.is_none()
+            && let Some(tree) = read_tree.as_deref()
+            && h.guard.share_read(h.turn, name, args, tree, id)
+        {
+            digest = Some(tree.to_owned());
+        } else if read || name == "bash" {
+            let tree = workspace_digest(executor).await?;
+            if read {
+                *read_tree = Some(tree.clone());
+            }
+            digest = Some(tree.clone());
+            if self.verified_tree.is_some() && self.verified_tree != digest {
+                self.verified_tree = None;
+            }
+            if let Action::Block { source, escalate } = h.guard.check(h.turn, name, args, tree, id)
             {
                 self.penalty |= escalate;
                 emit(
@@ -438,14 +500,14 @@ impl Progress {
             turn,
             observer,
             "tool_start",
-            json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str()}),
+            json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str(),"verify":args["verify"] == true}),
         );
         let output = executor.execute(name, args).await.inspect_err(|e| {
             if e.is::<crate::tasks::Approval>() {
                 h.guard.unexecuted(id);
             }
         })?;
-        self.observe(name, args, &output);
+        self.observe(name, args, &output, digest, executor).await?;
         if name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
         }
@@ -458,24 +520,49 @@ impl Progress {
             turn,
             observer,
             "tool_end",
-            json!({"name":name,"segment":id,"code":code,"verified":self.verified}),
+            json!({"name":name,"segment":id,"code":code,"verified":self.verified_tree.is_some()}),
         );
         Ok(preview)
     }
 
-    fn observe(&mut self, name: &str, args: &Value, output: &ToolOutput) {
-        if matches!(name, "edit" | "write" | "task") {
+    async fn observe(
+        &mut self,
+        name: &str,
+        args: &Value,
+        output: &ToolOutput,
+        digest: Option<String>,
+        executor: &impl ToolExecutor,
+    ) -> Result<()> {
+        if name == "task" {
+            // Why: Workers verify their own worktrees. A successful collection neither edits nor checks the parent.
+            self.task_failed = output.code != 0;
+            if self.task_failed {
+                self.verified_tree = None;
+            }
+        }
+        if matches!(name, "edit" | "write") {
             self.changed = true;
-            self.verified = false;
+            self.verified_tree = None;
         }
         if name == "bash" {
-            self.changed = true;
             let cmd = args["command"].as_str().unwrap_or_default().trim();
-            self.verified = args["verify"] == true
-                && output.code == 0
-                && !matches!(cmd, "" | "true" | ":")
-                && !cmd.starts_with("echo ")
-                && !cmd.starts_with("printf ");
+            let check = args["verify"] == true && crate::commands::has_check(cmd);
+            if output.read_only && output.code == 0 && !check {
+                return Ok(());
+            }
+            self.changed = true;
+            if check && output.code == 0 {
+                // Why: Logs written by a check belong to its verified state. Later edits invalidate it.
+                self.verified_tree = if output.read_only {
+                    digest
+                } else {
+                    Some(workspace_digest(executor).await?)
+                };
+                self.unverified = 0;
+            } else {
+                self.verified_tree = None;
+            }
         }
+        Ok(())
     }
 }
