@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Seek, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -135,6 +135,28 @@ pub fn lines(text: String, args: &Value) -> String {
         .collect()
 }
 
+fn read_file(path: &Path, args: &Value) -> Result<String> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    for _ in 1..args["offset"].as_u64().unwrap_or(1) {
+        if reader.skip_until(b'\n')? == 0 {
+            return Ok(String::new());
+        }
+    }
+    let mut reader = reader.take(CAP + 1);
+    let mut data = Vec::new();
+    if let Some(limit) = args["limit"].as_u64() {
+        for _ in 0..limit {
+            if reader.read_until(b'\n', &mut data)? == 0 {
+                break;
+            }
+        }
+    } else {
+        reader.read_to_end(&mut data)?;
+    }
+    ensure!(data.len() as u64 <= CAP, "output limit exceeded");
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
 pub(crate) fn captured(mut file: fs::File, limit: u64) -> Result<Vec<u8>> {
     file.rewind()?;
     let mut buf = Vec::new();
@@ -162,10 +184,7 @@ fn command(mut command: Command) -> Result<ToolOutput> {
 fn local(name: &str, a: &Value) -> Result<ToolOutput> {
     let path = Path::new(a["path"].as_str().unwrap_or("."));
     let result = match name {
-        "read" => {
-            let data = captured(fs::File::open(path)?, CAP)?;
-            lines(String::from_utf8_lossy(&data).into_owned(), a)
-        }
+        "read" => read_file(path, a)?,
         "edit" | "write" => {
             let text = if name == "edit" {
                 edited(fs::read_to_string(path)?, a)?

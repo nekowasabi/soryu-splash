@@ -38,6 +38,33 @@ async fn cargo_runs_tests_in_the_box() -> Result<()> {
 }
 
 #[tokio::test]
+async fn read_limit_applies_to_selected_lines_of_a_large_file() -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir()?;
+    let mut file = fs::File::create(dir.path().join("large.log"))?;
+    file.write_all("先頭\r\n二行目\n".as_bytes())?;
+    file.seek(SeekFrom::Start(soryu::tools::CAP + 32))?;
+    file.write_all(b"\nlast")?;
+    let ex = executor(dir.path(), true)?;
+    for (offset, limit, expected) in [(1, 2, "先頭\r\n二行目\n"), (4, 1, "last"), (5, 1, "")] {
+        let result = ex
+            .execute(
+                "read",
+                &json!({"path":"large.log","offset":offset,"limit":limit}),
+            )
+            .await?;
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        assert_eq!(result.stdout, expected);
+    }
+    let too_large = ex
+        .execute("read", &json!({"path":"large.log","offset":3,"limit":1}))
+        .await?;
+    assert_ne!(too_large.code, 0);
+    assert!(too_large.stderr.contains("limit"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn real_box_confines_tools_and_freezes_git() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let work = tmp.path().join("repo");
