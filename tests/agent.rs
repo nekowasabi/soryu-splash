@@ -237,11 +237,13 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
         &Catalog::default(),
         false,
     )?;
-    for (script, want) in [
-        ("checkfile diff", Status::Complete),
-        ("diff", Status::Partial),
-        ("checkfile change", Status::Partial),
-        ("checkfile failed", Status::Partial),
+    for (script, external_edit, want) in [
+        ("checkfile diff", false, Status::Complete),
+        ("checkfile diff", true, Status::Partial),
+        ("checkfile read", true, Status::Partial),
+        ("diff", false, Status::Partial),
+        ("checkfile change", false, Status::Partial),
+        ("checkfile failed", false, Status::Partial),
     ] {
         let state = tempfile::tempdir()?;
         std::fs::write(dir.path().join("file"), "initial")?;
@@ -252,10 +254,14 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
                 &worker,
                 None,
                 &CancellationToken::new(),
-                &mut |_| {},
+                &mut |event| {
+                    if external_edit && event.kind == "tool_end" && event.data["segment"] == 1 {
+                        std::fs::write(dir.path().join("file"), "").unwrap();
+                    }
+                },
             )
             .await?;
-        assert_eq!(out.status, want, "{script}");
+        assert_eq!(out.status, want, "{script}, external_edit={external_edit}");
         if script == "checkfile change" {
             assert_eq!(std::fs::read_to_string(dir.path().join("file"))?, "changed");
         }

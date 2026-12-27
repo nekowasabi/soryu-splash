@@ -331,7 +331,8 @@ impl<B: InferenceBackend> Agent<B> {
             }
             h.messages.push(message);
             if reply.calls.is_empty() {
-                if (h.require_verification || progress.changed) && !progress.verified {
+                if (h.require_verification || progress.changed) && progress.verified_tree.is_none()
+                {
                     progress.unverified += 1;
                     h.instruct("Before finishing, compare your proposed result with each original requirement. Identify the weakest assumption and run an independent regression or edge-case check against the actual deliverable using bash with verify=true. Inspect the result and fix failures. A printed claim or a build alone is insufficient.");
                     session.commit(&mut s);
@@ -387,7 +388,7 @@ impl<B: InferenceBackend> Agent<B> {
 
 #[derive(Default)]
 struct Progress {
-    verified: bool,
+    verified_tree: Option<String>,
     changed: bool,
     penalty: bool,
     cuts: u32,
@@ -440,6 +441,9 @@ impl Progress {
                 *read_tree = Some(tree.clone());
             }
             digest = Some(tree.trim().to_owned());
+            if self.verified_tree.is_some() && self.verified_tree != digest {
+                self.verified_tree = None;
+            }
             if let Action::Block { source, escalate } = h.guard.check(h.turn, name, args, tree, id)
             {
                 self.penalty |= escalate;
@@ -466,7 +470,7 @@ impl Progress {
                 h.guard.unexecuted(id);
             }
         })?;
-        self.observe(name, args, &output);
+        self.observe(name, args, &output, digest);
         if name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
         }
@@ -479,15 +483,15 @@ impl Progress {
             turn,
             observer,
             "tool_end",
-            json!({"name":name,"segment":id,"code":code,"verified":self.verified}),
+            json!({"name":name,"segment":id,"code":code,"verified":self.verified_tree.is_some()}),
         );
         Ok(preview)
     }
 
-    fn observe(&mut self, name: &str, args: &Value, output: &ToolOutput) {
+    fn observe(&mut self, name: &str, args: &Value, output: &ToolOutput, digest: Option<String>) {
         if matches!(name, "edit" | "write" | "task") {
             self.changed = true;
-            self.verified = false;
+            self.verified_tree = None;
         }
         if name == "bash" {
             if output.read_only && output.code == 0 && args["verify"] != true {
@@ -495,10 +499,11 @@ impl Progress {
             }
             self.changed = true;
             let cmd = args["command"].as_str().unwrap_or_default().trim();
-            self.verified =
-                args["verify"] == true && output.code == 0 && crate::commands::has_check(cmd);
-            if self.verified {
+            if args["verify"] == true && output.code == 0 && crate::commands::has_check(cmd) {
+                self.verified_tree = digest;
                 self.unverified = 0;
+            } else {
+                self.verified_tree = None;
             }
         }
     }
