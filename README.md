@@ -6,7 +6,7 @@ Mac Studio の Splash と Unix ソケットで通信する Rust 製コーディ�
 
 このリポジトリで `make` を実行すると、リリース版をビルドし、`~/.local/bin/soryu` から `bin/soryu` へのリンクを作る。更新時も同じコマンドを使う。既存の別ファイルやシェルの設定は変更しない。`~/.local/bin` が PATH にない環境では、シェルの起動設定に `export PATH="$HOME/.local/bin:$PATH"` を追加しておく。
 
-作業したいリポジトリで `soryu` を実行する。サーバーが未起動なら、現在のディレクトリを許可範囲として専用 Splash とデーモンを起動し、接続できるまで待つ。次回からは起動中のサーバーを再利用する。ログは `~/.local/state/soryu/server.log` に残る。
+作業したいリポジトリで `soryu` を実行する。サーバーが未起動なら、登録済みのプロジェクト（未設定時は現在のディレクトリ）を許可範囲として専用 Splash とデーモンを起動し、接続できるまで待つ。次回からは起動中のサーバーを再利用する。ログは `~/.local/state/soryu/server.log` に残る。
 
 ```sh
 soryu
@@ -16,9 +16,24 @@ soryu
 
 ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
 
-専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.1-muse-affine/splash`、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。
+専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.2-muse-affine/splash`、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。
 
 手動で起動するには `soryu serve --root DIR` を使う。既に管理している Splash があれば `SORYU_SPLASH_SOCKET` または `soryu serve --splash-socket PATH --root DIR` で指定できる。外部から指定した Splash は `soryu stop` でも停止しない。
+
+## 複数のプロジェクトで並列実行する
+
+状態ディレクトリの `projects.json` に、依頼を受けるプロジェクトの絶対パスを登録する。既定の保存場所は `~/.local/state/soryu/projects.json`。以下は toybox と soryu-splash を使う場合の例。
+
+```json
+[
+  "/Users/takets/repos/toybox",
+  "/Users/takets/repos/soryu-splash"
+]
+```
+
+設定は利用者本人が所有する通常のファイルに保存する。重複や親子関係にあるルートは登録できない。起動済みのサーバーに登録変更を反映するには、実行中の依頼が終わってから一度 `soryu stop` する。次回から muse や dots は、各プロジェクトの作業ディレクトリで `soryu -p '依頼'` を実行するだけでよい。手動起動で登録を上書きする場合は `soryu serve --root DIR_A --root DIR_B` と指定する。
+
+各クライアントは独立したセッションを持つ。全プロジェクトでデーモンと専用 Splash を共有し、GPU の推論順を調停する。あるプロジェクトでツールが動いている間にも、別のプロジェクトは作業を進められる。再開は対象プロジェクトの中で `soryu --resume ID` を実行する。実行中のクライアントで Ctrl+C を押すとその依頼を中断する。`soryu stop` は共有サーバー全体を停止する。
 
 ## 使用例
 
@@ -84,6 +99,8 @@ allow_git_commit: true
 ## セッション API
 
 Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <token>` が必要。送信本文は JSON とする。
+
+複数ルートで API を直接使う場合、セッション一覧と ID を使う操作には `x-soryu-workdir` ヘッダーを付ける。値は作業ディレクトリの絶対パスのバイト列を Base64 URL 形式で符号化し、末尾のパディングを除いたもの。新規作成では本文の `workdir` からも選べる。単一ルートでは従来どおりヘッダーを省略できる。CLI は自動で付与する。
 
 | メソッドとパス | 内容 |
 |---|---|

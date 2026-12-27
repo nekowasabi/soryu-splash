@@ -13,6 +13,9 @@ class ProbeTest(unittest.TestCase):
         argv = isolated_splash.command(
             262144, "auto", "/tmp/isolated.sock", Path("/models")
         )
+        self.assertEqual(
+            Path(argv[0]), Path.home() / "opt/splash-1.9.2-muse-affine/splash"
+        )
         for flag, value in {
             "--host": "unix:/tmp/isolated.sock",
             "--max-context": "262144",

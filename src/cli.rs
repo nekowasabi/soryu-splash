@@ -4,6 +4,7 @@ use crate::{
     daemon::{self, Endpoint},
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Incoming, client::conn::http1};
@@ -14,7 +15,8 @@ use std::{
     env, fs,
     io::{self, IsTerminal, Read, Write},
     os::unix::{
-        fs::{FileTypeExt, OpenOptionsExt},
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -86,15 +88,56 @@ async fn stop_server() -> Result<()> {
     Ok(())
 }
 
+fn project_roots(home: &Path, explicit: &[PathBuf], cwd: &Path) -> Result<Vec<PathBuf>> {
+    if !explicit.is_empty() {
+        return daemon::allowed_roots(home, explicit);
+    }
+    let path = home.join("projects.json");
+    let file = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return daemon::allowed_roots(home, &[cwd.to_owned()]);
+        }
+        Err(e) => return Err(e).with_context(|| path.display().to_string()),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o022 == 0,
+        "projects.json must be a trusted regular file"
+    );
+    let roots: Vec<PathBuf> = serde_json::from_reader(io::BufReader::new(file))
+        .with_context(|| path.display().to_string())?;
+    ensure!(
+        roots.iter().all(|root| root.is_absolute()),
+        "projects.json requires absolute paths"
+    );
+    daemon::allowed_roots(home, &roots)
+}
+
+fn root_args(roots: &[PathBuf]) -> impl Iterator<Item = &std::ffi::OsStr> {
+    roots
+        .iter()
+        .flat_map(|root| [std::ffi::OsStr::new("--root"), root.as_os_str()])
+}
+
 async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8>> {
     use tokio::time::{sleep, timeout};
     let (home, socket) = Endpoint::paths(true)?;
     if listening(&socket).await? {
+        eprintln!("soryu サーバーを再利用します {}", socket.display());
         return Ok(None);
     }
     // Why: Instead of racing two GPU launches, serialize cold starts until the API accepts connections.
     let _lock = startup_lock(&home)?;
     if listening(&socket).await? {
+        eprintln!("soryu サーバーを再利用します {}", socket.display());
         return Ok(None);
     }
     if let Ok(meta) = socket.symlink_metadata() {
@@ -104,7 +147,7 @@ async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8
             socket.display()
         );
     }
-    let root = daemon::allowed_root(&home, root)?;
+    let roots = project_roots(&home, &[], root)?;
     if let Some(path) = splash {
         ensure!(
             listening(path).await?,
@@ -123,8 +166,8 @@ async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8
     log.lock()?;
     eprintln!("soryu サーバーを起動しています。ログ {}", path.display());
     let mut child = tokio::process::Command::new(env::current_exe()?)
-        .args(["serve", "--root"])
-        .arg(root)
+        .arg("serve")
+        .args(root_args(&roots))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
@@ -178,14 +221,20 @@ impl Endpoint {
             .map(serde_json::to_vec)
             .transpose()?
             .unwrap_or_default();
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(if payload.is_some() { "POST" } else { "GET" })
             .uri(path)
             .header("Host", "localhost")
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
-            .header("Connection", "close")
-            .body(Full::new(Bytes::from(body)))?;
+            .header("Connection", "close");
+        if path.starts_with("/v1/sessions") {
+            request = request.header(
+                daemon::WORKDIR_HEADER,
+                URL_SAFE_NO_PAD.encode(env::current_dir()?.as_os_str().as_bytes()),
+            );
+        }
+        let request = request.body(Full::new(Bytes::from(body)))?;
         let reply = sender.send_request(request).await?;
         let code = reply.status();
         if !code.is_success() {
@@ -297,11 +346,11 @@ pub const HELP: &str =
       [--priority foreground|normal|background]
 soryu --print < 指示.txt
 soryu code-N  (1〜15)
-soryu serve [--root DIR] [--splash-socket PATH]
+soryu serve [--root DIR]... [--splash-socket PATH]
 soryu stop
 
 対話中は ↑↓ で入力履歴を呼び出せます。実行中の Ctrl+C で中断し、/exit で対話を終了します。
-サーバーが未起動の場合は現在のディレクトリを作業範囲にして自動起動します。";
+自動起動時は状態ディレクトリの projects.json の登録先を使います。未設定時の作業範囲は現在のディレクトリです。";
 
 fn input() -> Result<String> {
     let mut prompt = String::new();
@@ -322,7 +371,8 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     }
     let server = args.first().is_some_and(|a| a == "serve");
     let mut args = args.into_iter().skip(usize::from(server));
-    let mut root = env::current_dir()?;
+    let root = env::current_dir()?;
+    let mut explicit_roots = Vec::new();
     let mut splash = env::var_os("SORYU_SPLASH_SOCKET").map(PathBuf::from);
     let (mut json_mode, mut contract, mut print) = (false, false, false);
     let (mut resume, mut session, mut prompt) = (None, None, None);
@@ -333,7 +383,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} の値が必要です"));
         match arg.as_str() {
-            "--root" if server => root = value()?.into(),
+            "--root" if server => explicit_roots.push(PathBuf::from(value()?)),
             "--splash-socket" if server => splash = Some(value()?.into()),
             "--mode" if !server => {
                 ensure!(value()? == "json", "--mode json のみ指定可能です");
@@ -372,19 +422,24 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     );
     if server {
         let endpoint = Endpoint::load(true)?;
+        let roots = project_roots(&endpoint.home, &explicit_roots, &root)?;
         let Some(socket) = splash else {
-            let root = daemon::allowed_root(&endpoint.home, &root)?;
+            eprintln!("soryu 専用 Splash を起動します");
             let script =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/start-splash-soryu.sh");
             return Err(Command::new(script)
                 .args(["--wait-gpu-sec", "0", "--"])
                 .arg(env::current_exe()?)
-                .args(["serve", "--root"])
-                .arg(root)
+                .arg("serve")
+                .args(root_args(&roots))
                 .exec()
                 .into());
         };
-        daemon::serve(endpoint, &root, &socket).await?;
+        eprintln!(
+            "soryu は指定された Splash ソケットを使用します {}",
+            socket.display()
+        );
+        daemon::serve_projects(endpoint, &roots, &socket).await?;
         return Ok(0);
     }
     if print {
@@ -491,5 +546,34 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         if !interactive {
             return Ok(last);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_roots_override_registration_and_invalid_registration_fails_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let state = base.join("state");
+        let a = base.join("A");
+        let b = base.join("B");
+        for path in [&state, &a, &b] {
+            fs::create_dir(path)?;
+        }
+        let path = state.join("projects.json");
+        assert_eq!(project_roots(&state, &[], &a)?, std::slice::from_ref(&a));
+        let registered = vec![a.clone(), b.clone()];
+        fs::write(&path, serde_json::to_vec(&registered)?)?;
+        assert_eq!(project_roots(&state, &[], &b)?, registered);
+        fs::write(&path, r#"["relative/path"]"#)?;
+        assert!(project_roots(&state, &[], &a).is_err());
+        assert_eq!(project_roots(&state, std::slice::from_ref(&b), &a)?, [b]);
+        fs::rename(&path, a.join("untrusted"))?;
+        std::os::unix::fs::symlink(a.join("untrusted"), path)?;
+        assert!(project_roots(&state, &[], &a).is_err());
+        Ok(())
     }
 }

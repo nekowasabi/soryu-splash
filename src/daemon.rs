@@ -11,19 +11,23 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path as Param, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    extract::{DefaultBodyLimit, FromRequestParts, Path as Param, Request, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     convert::Infallible,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{BufReader, BufWriter, Write},
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -111,7 +115,55 @@ impl Entry {
         json!({"id":h.id,"history_version":h.version,"workdir":self.tools.local.work(),"effort":h.effort,"priority":h.priority})
     }
 }
+pub(crate) const WORKDIR_HEADER: &str = "x-soryu-workdir";
+
 struct Service {
+    agent: Arc<Agent<Splash>>,
+    secret: blake3::Hash,
+    projects: Vec<Arc<Project>>,
+}
+type Shared = Arc<Service>;
+
+impl Service {
+    fn resolve(&self, work: &Path) -> Result<&Arc<Project>> {
+        let work = allowed(work)?;
+        self.projects
+            .iter()
+            .find(|p| work.starts_with(&p.root))
+            .context("workdir outside authorized root")
+    }
+
+    fn header_project(&self, headers: &HeaderMap) -> Result<Option<&Arc<Project>>> {
+        let mut values = headers.get_all(WORKDIR_HEADER).iter();
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        ensure!(values.next().is_none(), "duplicate workdir header");
+        let bytes = URL_SAFE_NO_PAD
+            .decode(value.as_bytes())
+            .context("invalid workdir header")?;
+        let path = Path::new(OsStr::from_bytes(&bytes));
+        ensure!(path.is_absolute(), "absolute workdir required");
+        self.resolve(path).map(Some)
+    }
+}
+
+struct Selected(Arc<Project>);
+
+impl FromRequestParts<Shared> for Selected {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, s: &Shared) -> Result<Self, Response> {
+        let project = match s.header_project(&parts.headers) {
+            Ok(Some(project)) => project,
+            Ok(None) if s.projects.len() == 1 => &s.projects[0],
+            Ok(None) => return Err(error(StatusCode::BAD_REQUEST, "project workdir required")),
+            Err(e) => return Err(error(StatusCode::BAD_REQUEST, e)),
+        };
+        Ok(Selected(Arc::clone(project)))
+    }
+}
+
+struct Project {
     agent: Arc<Agent<Splash>>,
     global: Arc<Catalog>,
     root: PathBuf,
@@ -121,16 +173,19 @@ struct Service {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
     contracts: AsyncMutex<()>,
 }
-type Shared = Arc<Service>;
-
-impl Service {
+impl Project {
     fn local(&self, work: &Path) -> Result<LocalSandboxExecutor> {
         let work = allowed(work)?;
         ensure!(
-            work.starts_with(&self.root) && !self.data.starts_with(&work),
+            work.starts_with(&self.root),
             "workdir outside authorized root"
         );
-        LocalSandboxExecutor::new(&work, &env::current_exe()?, &self.global, false)
+        let local = LocalSandboxExecutor::new(&work, &env::current_exe()?, &self.global, false)?;
+        ensure!(
+            local.work().starts_with(&self.root),
+            "workdir outside authorized root"
+        );
+        Ok(local)
     }
     fn scope(&self, local: &LocalSandboxExecutor) -> String {
         blake3::keyed_hash(
@@ -235,8 +290,19 @@ struct Create {
     #[serde(default)]
     require_verification: bool,
 }
-async fn create(State(s): State<Shared>, Json(req): Json<Create>) -> Response {
+async fn create(
+    State(service): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<Create>,
+) -> Response {
     let result = (|| -> Result<Value> {
+        let s = service.resolve(&req.workdir)?;
+        if let Some(selected) = service.header_project(&headers)? {
+            ensure!(
+                Arc::ptr_eq(s, selected),
+                "session workdir belongs to a different project"
+            );
+        }
         let local = s.local(&req.workdir)?;
         let id = if let Some(id) = req.session_id {
             Uuid::parse_str(&id)?
@@ -259,7 +325,7 @@ async fn create(State(s): State<Shared>, Json(req): Json<Create>) -> Response {
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
-async fn list(State(s): State<Shared>) -> Response {
+async fn list(Selected(s): Selected) -> Response {
     let entries = match fs::read_dir(&s.data) {
         Ok(dir) => dir,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -281,7 +347,7 @@ async fn list(State(s): State<Shared>) -> Response {
     ids.sort();
     Json(json!({"sessions":ids})).into_response()
 }
-async fn info(State(s): State<Shared>, Param(id): Param<String>) -> Response {
+async fn info(Selected(s): Selected, Param(id): Param<String>) -> Response {
     match s.find(&id) {
         Ok(e) => Json(e.info()).into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "session not found"),
@@ -291,11 +357,7 @@ async fn info(State(s): State<Shared>, Param(id): Param<String>) -> Response {
 struct Fork {
     history_version: HistoryVersion,
 }
-async fn fork(
-    State(s): State<Shared>,
-    Param(id): Param<String>,
-    Json(req): Json<Fork>,
-) -> Response {
+async fn fork(Selected(s): Selected, Param(id): Param<String>, Json(req): Json<Fork>) -> Response {
     let Ok(parent) = s.find(&id) else {
         return error(StatusCode::NOT_FOUND, "session not found");
     };
@@ -308,7 +370,7 @@ async fn fork(
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
-async fn cancel(State(s): State<Shared>, Param(id): Param<String>) -> Response {
+async fn cancel(Selected(s): Selected, Param(id): Param<String>) -> Response {
     let Ok(e) = s.find(&id) else {
         return error(StatusCode::NOT_FOUND, "session not found");
     };
@@ -338,7 +400,7 @@ struct Message {
 }
 
 async fn drive(
-    s: Shared,
+    s: Arc<Project>,
     e: Arc<Entry>,
     req: Message,
     cancel: CancellationToken,
@@ -356,7 +418,10 @@ async fn drive(
     ensure!(!req.content.trim().is_empty(), "empty message");
     let _ = tx.send(json!({"type":"session","data":e.info()}));
     if req.contract {
-        let _contract = s.contracts.lock().await;
+        let _contract = tokio::select! {
+            _=cancel.cancelled()=>anyhow::bail!("cancelled"),
+            lock=s.contracts.lock()=>lock,
+        };
         let mut turn = TurnEnvelope::new(h.id.clone(), h.version, 0, h.salt.clone());
         let (status, text) = contracts::run(
             &s.agent,
@@ -462,7 +527,7 @@ async fn drive(
     }
 }
 async fn messages(
-    State(s): State<Shared>,
+    Selected(s): Selected,
     Param(id): Param<String>,
     Json(req): Json<Message>,
 ) -> Response {
@@ -497,12 +562,30 @@ pub(crate) fn allowed_root(home: &Path, root: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+pub(crate) fn allowed_roots(home: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    ensure!(!roots.is_empty(), "at least one authorized root required");
+    let mut checked = Vec::<PathBuf>::with_capacity(roots.len());
+    for path in roots {
+        let root = allowed_root(home, path)?;
+        ensure!(
+            !checked
+                .iter()
+                .any(|other| root.starts_with(other) || other.starts_with(&root)),
+            "authorized roots must not overlap: {}",
+            root.display()
+        );
+        checked.push(root);
+    }
+    Ok(checked)
+}
+
 pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()> {
-    let root = allowed_root(&endpoint.home, root)?;
+    serve_projects(endpoint, &[root.to_owned()], splash).await
+}
+
+pub async fn serve_projects(endpoint: Endpoint, roots: &[PathBuf], splash: &Path) -> Result<()> {
+    let roots = allowed_roots(&endpoint.home, roots)?;
     let secret = blake3::hash(endpoint.token.as_bytes());
-    let scope = blake3::keyed_hash(secret.as_bytes(), root.as_os_str().as_encoded_bytes());
-    let data = endpoint.home.join(scope.to_hex().as_str());
-    fs::create_dir_all(&data)?;
     let lock = fs::File::create(endpoint.home.join("daemon.lock"))?;
     lock.try_lock()
         .context("another daemon holds this state directory")?;
@@ -519,25 +602,39 @@ pub async fn serve(endpoint: Endpoint, root: &Path, splash: &Path) -> Result<()>
     }
     let mut hook = env::var_os("SORYU_PRE_TOOL_USE").map(PathBuf::from);
     if let Some(path) = &hook {
+        let canonical = path.canonicalize()?;
         ensure!(
-            path.is_absolute() && !path.canonicalize()?.starts_with(&root),
+            path.is_absolute() && !roots.iter().any(|r| canonical.starts_with(r)),
             "hook must be trusted and outside the worktree"
         );
-        hook = Some(path.canonicalize()?);
+        hook = Some(canonical);
     }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(env::home_dir().context("no home")?.join(".soryu/skills"))?;
+    let agent = Arc::new(Agent::new(Splash::new(splash)));
+    let global = Arc::new(Catalog::global()?);
+    let mut projects = Vec::with_capacity(roots.len());
+    for root in roots {
+        let scope = blake3::keyed_hash(secret.as_bytes(), root.as_os_str().as_encoded_bytes());
+        let data = endpoint.home.join(scope.to_hex().as_str());
+        fs::create_dir_all(&data)?;
+        projects.push(Arc::new(Project {
+            agent: agent.clone(),
+            root,
+            data,
+            secret,
+            hook: hook.clone(),
+            global: global.clone(),
+            sessions: Mutex::new(HashMap::new()),
+            contracts: AsyncMutex::new(()),
+        }));
+    }
     let service = Arc::new(Service {
-        agent: Arc::new(Agent::new(Splash::new(splash))),
-        root,
-        data,
+        agent,
         secret,
-        hook,
-        global: Arc::new(Catalog::global()?),
-        sessions: Mutex::new(HashMap::new()),
-        contracts: AsyncMutex::new(()),
+        projects,
     });
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
