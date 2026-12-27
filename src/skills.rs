@@ -81,18 +81,35 @@ impl Catalog {
         ])
     }
     pub fn advertised(&self) -> String {
-        self.0
-            .values()
-            .filter(|s| !s.manual)
-            .map(|s| {
-                format!(
-                    "- {}: {}\n  {}\n",
-                    s.name,
-                    s.description.trim(),
-                    s.path.display()
-                )
-            })
-            .collect()
+        let visible = self.0.values().filter(|s| !s.manual);
+        let mut roots = BTreeMap::new();
+        for skill in visible.clone() {
+            if let Some(dir) = skill.path.parent()
+                && dir.file_name().is_some_and(|s| s == skill.name.as_str())
+                && let Some(root) = dir.parent()
+            {
+                *roots.entry(root).or_insert(0) += 1;
+            }
+        }
+        let common = roots
+            .into_iter()
+            .filter(|(_, n)| *n >= 3)
+            .max_by_key(|(_, n)| *n)
+            .map(|(root, _)| root);
+        let mut output = String::new();
+        if let Some(root) = common {
+            output += &format!(
+                "Unless listed otherwise, read {}/<name>/SKILL.md (replace <name> with the skill name).\n",
+                root.display()
+            );
+        }
+        for skill in visible {
+            output += &format!("- {}: {}\n", skill.name, skill.description.trim());
+            if !common.is_some_and(|root| root.join(&skill.name).join("SKILL.md") == skill.path) {
+                output += &format!("  {}\n", skill.path.display());
+            }
+        }
+        output
     }
     pub fn command<'a>(&'a self, input: &str) -> Option<&'a Skill> {
         let slash = input.split_whitespace().next()?.strip_prefix('/')?;
@@ -126,16 +143,12 @@ pub fn initial_messages(
 }
 
 pub fn expand(skill: &Skill, text: &str, worker: Option<&str>, input: &str) -> String {
-    let task = input
-        .trim_start()
-        .split_once(char::is_whitespace)
-        .map_or("", |(_, s)| s);
     format!(
-        "{}\nSkill file: {}\n{}\nUser task:\n{}",
+        "{}\nThe user explicitly invoked this skill. Its file has already been read.\nSkill file: {}\n{}\nUser request:\n{}",
         worker.unwrap_or(""),
         skill.path.display(),
         text,
-        task
+        input.trim_start()
     )
 }
 
@@ -163,11 +176,13 @@ mod tests {
         assert!(!ad.contains("hidden"));
         let skill = cat.command("/skill:hidden run").unwrap();
         assert_eq!(skill.path, cat.command("/hidden run").unwrap().path);
+        let request = expand(skill, "body", None, "  /skill:hidden");
+        assert!(request.ends_with("/skill:hidden"));
         let m = expand(skill, "body", Some("worker"), "/hidden run");
         assert!(
             m.starts_with("worker")
                 && m.contains(&skill.path.display().to_string())
-                && m.ends_with("run")
+                && m.ends_with("/hidden run")
         );
         assert_eq!(
             initial_messages(&cat, &Catalog::default(), Path::new("/x"), "a")[0],
@@ -175,6 +190,34 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn shared_skill_paths_keep_nonstandard_locations_explicit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        for (name, folder) in [
+            ("b", "b"),
+            ("a", "a"),
+            ("c", "c"),
+            ("alias", "custom/place"),
+        ] {
+            let skill = root.join(folder);
+            fs::create_dir_all(&skill)?;
+            fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: use {name}\n---\n"),
+            )?;
+        }
+        let cat = Catalog::load(&root)?;
+        let list = cat.advertised();
+        assert!(list.contains(&root.join("<name>/SKILL.md").display().to_string()));
+        assert!(list.contains(&root.join("custom/place/SKILL.md").display().to_string()));
+        assert!(!list.contains(&root.join("a/SKILL.md").display().to_string()));
+        for name in ["a", "b", "c", "alias"] {
+            assert!(list.contains(&format!("- {name}: use {name}")));
+        }
+        Ok(())
+    }
+
     #[test]
     fn later_root_overrides_earlier_root() -> Result<()> {
         let dir = tempfile::tempdir()?;
