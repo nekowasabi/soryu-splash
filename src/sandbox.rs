@@ -367,12 +367,6 @@ impl LocalSandboxExecutor {
         cmd.env_clear().env("PATH", PATH);
         cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
         cmd.args(["--setenv", "PATH"]).arg(&access.path);
-        if access.path != PATH
-            && let Some(root) = TOOLCHAIN.as_ref()
-        {
-            cmd.args(["--setenv", "LD_LIBRARY_PATH"])
-                .arg(root.join("lib"));
-        }
         for d in [
             "/usr",
             "/bin",
@@ -403,6 +397,21 @@ impl LocalSandboxExecutor {
         }
         for path in self.skills.iter().chain(&access.frozen) {
             cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+        if access.path != PATH
+            && let Some(root) = TOOLCHAIN.as_ref()
+        {
+            cmd.args(["--setenv", "LD_LIBRARY_PATH"])
+                .arg(root.join("lib"));
+            let host = format!("{}-unknown-linux-gnu", env::consts::ARCH);
+            let bin = root.join("lib/rustlib").join(host).join("bin");
+            let lld = bin.join("rust-lld");
+            let wrapper = bin.join("gcc-ld/ld.lld");
+            if lld.is_file() && wrapper.is_file() {
+                // Why: Bypass lld-wrapper's /proc/self/exe lookup without exposing /proc
+                // or overriding project rustflags through the environment.
+                cmd.arg("--ro-bind").arg(lld).arg(wrapper);
+            }
         }
         for dir in env::split_paths(&access.path) {
             for name in &access.deny {
