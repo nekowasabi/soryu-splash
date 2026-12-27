@@ -43,6 +43,8 @@ soryu code-1
 
 矢印キー用の入力履歴はメモリ内だけに保持する。送信した依頼は、先頭が空白のものも含めてセッションに保存する。`--resume` で会話を再開できる。
 
+直前の依頼でファイルの閲覧や検索だけを行い、同じ依頼を再送すると、現在の内容を読み直すようモデルに伝える。以前のシェルコマンドを履歴から自動実行することはない。
+
 | 終了コード | 意味 |
 |---:|---|
 | 0 | 正常完了。固定課題は契約を検証済み |
@@ -98,6 +100,8 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 
 `--priority` は `foreground`、`normal`、`background` から選ぶ。新しい通常の対話では `foreground` が既定で、実行中の `background` の推論に一度だけ割り込める。先行処理を待たせたくないときは `soryu --priority normal` を使う。`-p`、`--mode json`、標準入力からの一括実行と API の既定は `normal`。`--resume` では作成時の優先度を維持する。
 
+`--mode json` とセッションのイベントでは、`tool_start` の `data.verify` が検証指定の有無、`tool_end` の `data.verified` がその時点の検証状態を表す。読み取り専用の確認でも、先に行った検証の結果が残ることがある。個々の操作の成否は `tool_end` の `data.code` を見る。子タスクの処理でエラーが発生した場合も `child_end` を通知する。
+
 [旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `high` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
 
 ## スキルと子タスク
@@ -109,11 +113,13 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 - `/poteto-mode` は `worker.md` を先頭に置き、絶対パス付きで展開する。
 - `/interrogate` は未コミット変更を含む2つの検証用作業ツリーで読み取り専用の検証を行う。
 - `/arena` は独立した3つの作業ツリーで候補を作る。異ベンダー審査を省略したことを明示し、同じモデルで候補の結果を比較する。選択した内容を親へ自動適用しない。
-- `task` は子に `effort` を指定できる。`run_in_background=true` で開始し、`wait=true` で回収する。`copy_changes` は未追跡ファイルを含む変更の複製、`read_only` は書き込みの禁止を指定する。
+- `task` は子に `effort` を指定できる。`run_in_background=true` で開始し、別の呼び出しで `wait=true` を指定して回収する。`wait=true` は待機専用で、回収対象がなければエラーを返す。`copy_changes` は未追跡ファイルを含む変更の複製、`read_only` は書き込みの禁止を指定する。
 
-子の作業ツリーは `git wt` で作り、レビューのため残す。API の通常の `fork` は作業ツリーを複製しない。
+子の作業ツリーは `git wt` で作り、レビューのため残す。子の検証は子の作業ツリーが対象で、親に変更があれば親でも検証する。API の通常の `fork` は作業ツリーを複製しない。
 
 ## 測定と検証
+
+[対話画面・速度・課題実行の測定結果](docs/evidence/interactive/README.md)に、実モデルの試行と、応答を固定してローカル処理の時間を測った試行を掲載している。
 
 ```sh
 cargo fmt --check
