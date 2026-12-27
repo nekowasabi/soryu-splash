@@ -254,7 +254,8 @@ impl Workers {
     async fn preload(&self) -> Result<()> {
         let mut snap = self.parent.snapshot();
         let h = &mut snap.history;
-        h.messages.push(json!({"role":"user","content":"First state the common objective for all workers in one sentence. No solutions, scores or tool calls. Wait for your individual assignment."}));
+        let instruction = json!({"role":"user","content":"First state the common objective for all workers in one sentence. No solutions, scores or tool calls. Wait for your individual assignment."});
+        h.messages.push(instruction.clone());
         let mut defs = crate::tools::definitions();
         defs.extend(crate::vcm::definitions());
         defs.push(task_tool());
@@ -280,6 +281,10 @@ impl Workers {
             )
             .await?;
         if reply.finish_reason == "stop" {
+            // Why: Keep this instruction for preload even if prepare compacts history, then omit it from later rebuilds.
+            if let Some(saved) = h.messages.iter_mut().rfind(|m| **m == instruction) {
+                saved["internal"] = json!(true);
+            }
             h.retain_interventions(&turn);
             h.messages.push(reply.message);
             self.parent.commit(&mut snap);

@@ -7,7 +7,7 @@ use soryu::{
     stream_guard::{Reply, ToolCall},
     tools::{ToolExecutor, ToolOutput},
     types::{Priority, SessionId, TurnEnvelope},
-    vcm::WINDOW,
+    vcm::{OUTPUT, WINDOW},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -378,6 +378,31 @@ async fn rebuild_and_recount_before_inference() -> Result<()> {
             assert!(sent[0].to_string().len() < 10000);
         }
     }
+    Ok(())
+}
+#[tokio::test]
+async fn oversized_rebuilt_history_preserves_the_initial_and_current_requests() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    let cap = WINDOW - OUTPUT;
+    *agent.backend.counts.lock().unwrap() = vec![cap, cap + 1, WINDOW];
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            Some("current request".into()),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    let sent = agent.backend.sent.lock().unwrap();
+    let messages = sent[0]["messages"].as_array().unwrap();
+    assert_eq!(messages[1]["content"], "goal");
+    assert_eq!(messages[2]["content"], "current request");
+    assert_eq!(messages.len(), 4);
     Ok(())
 }
 #[tokio::test]

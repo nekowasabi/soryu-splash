@@ -192,6 +192,12 @@ impl<B: InferenceBackend> Agent<B> {
             WorkingMemory::rebuild(&mut h.messages, &h.todos);
             body = h.request(defs, penalty);
             tokens = self.backend.count(&body).await?;
+            if tokens > WINDOW - OUTPUT && h.messages.len() > 4 {
+                // Why: Only intervening requests are optional between the system/goal and latest request/summary.
+                h.messages.drain(2..h.messages.len() - 2);
+                body = h.request(defs, penalty);
+                tokens = self.backend.count(&body).await?;
+            }
         }
         ensure!(
             tokens <= WINDOW - OUTPUT,
