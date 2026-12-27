@@ -143,6 +143,67 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn interactive_backspace_erases_japanese_on_screen_and_in_input() -> Result<()> {
+    use nix::{
+        poll::{PollFd, PollFlags, poll},
+        pty::{Winsize, openpty},
+        sys::termios::{InputFlags, SetArg, tcgetattr, tcsetattr},
+    };
+    use std::{
+        io::{Read, Write},
+        os::fd::AsFd,
+    };
+
+    let mut f = Fixture::new()?;
+    f.start().await?;
+    let size = Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    for utf8 in [true, false] {
+        let tty = openpty(&size, None)?;
+        let mut mode = tcgetattr(&tty.slave)?;
+        mode.input_flags.set(InputFlags::IUTF8, utf8);
+        tcsetattr(&tty.slave, SetArg::TCSANOW, &mode)?;
+        let mut terminal = fs::File::from(tty.master);
+        let child = tokio::process::Command::from(f.command())
+            .env("TERM", "xterm-256color")
+            .stdin(tty.slave.try_clone()?)
+            .stderr(tty.slave)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut screen = vt100::Parser::default();
+        for (typed, suffix) in [("", "soryu>"), ("/exiあ\x7fか\u{3099}\x7ft", "t")] {
+            terminal.write_all(typed.as_bytes())?;
+            while !screen.screen().contents().trim_end().ends_with(suffix) {
+                let mut fds = [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+                assert_ne!(
+                    poll(&mut fds, 5000u16)?,
+                    0,
+                    "{}",
+                    screen.screen().contents()
+                );
+                let mut buf = [0; 1024];
+                let n = terminal.read(&mut buf)?;
+                assert_ne!(n, 0);
+                screen.process(&buf[..n]);
+            }
+        }
+        assert_eq!(
+            screen.screen().contents().lines().last(),
+            Some("soryu> /exit")
+        );
+        terminal.write_all(b"\r")?;
+        let out = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+        assert!(out.status.success() && out.stdout.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn internal_failures_never_succeed() -> Result<()> {
     let f = Fixture::new()?;
