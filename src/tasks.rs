@@ -402,27 +402,39 @@ impl Child {
             path.display(),
             self.read_only
         );
-        let outcome = agent
-            .run(
-                &session,
-                &self.local,
-                Some(prompt),
-                cancel,
-                &mut forward(events.clone()),
-            )
-            .await?;
-        let mut diff = String::new();
-        if !self.read_only {
-            let raw = self.local.local.changes().await?;
-            diff = String::from_utf8_lossy(&STANDARD.decode(raw)?)
-                .chars()
-                .take(6000)
-                .collect();
+        let result: Result<Value> = async {
+            let outcome = agent
+                .run(
+                    &session,
+                    &self.local,
+                    Some(prompt),
+                    cancel,
+                    &mut forward(events.clone()),
+                )
+                .await?;
+            let mut diff = String::new();
+            if !self.read_only {
+                let raw = self.local.local.changes().await?;
+                diff = String::from_utf8_lossy(&STANDARD.decode(raw)?)
+                    .chars()
+                    .take(6000)
+                    .collect();
+            }
+            Ok(json!({
+                "id": id, "index": self.index, "status": outcome.status, "workdir": path,
+                "report": outcome.text.chars().take(6000).collect::<String>(), "diff": diff
+            }))
         }
-        let report = json!({"id":id,"index":self.index,"status":outcome.status,"workdir":path,
-            "report":outcome.text.chars().take(6000).collect::<String>(),"diff":diff});
-        let _=events.send(json!({"type":"child_end","id":id,"index":self.index,"status":outcome.status,"workdir":path}));
-        Ok(report)
+        .await;
+        let status = match &result {
+            Ok(report) => report["status"].clone(),
+            Err(err) if err.is::<Approval>() => json!(Status::Blocked),
+            Err(_) => json!("error"),
+        };
+        let _ = events.send(
+            json!({"type":"child_end","id":id,"index":self.index,"status":status,"workdir":path}),
+        );
+        result
     }
 }
 impl ToolExecutor for Workers {
@@ -455,6 +467,44 @@ impl ToolExecutor for Workers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_child_closes_its_progress_event() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = crate::agent::History::new(SessionId("child".into()), "test".into(), vec![]);
+        let child = Child {
+            index: 1,
+            prompt: "inspect".into(),
+            scope: Session::new(history, dir.path())?.snapshot(),
+            local: GatedTools {
+                local: LocalSandboxExecutor::new(
+                    dir.path(),
+                    &std::env::current_exe()?,
+                    &Catalog::default(),
+                    true,
+                )?,
+                hook: None,
+            },
+            read_only: true,
+            copied: false,
+        };
+        let agent = Agent::new(Splash::new(dir.path().join("offline.sock")));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(
+            child
+                .run(&agent, &CancellationToken::new(), tx)
+                .await
+                .is_err()
+        );
+        let start = rx.try_recv()?;
+        let end = rx.try_recv()?;
+        assert_eq!(start["type"], "child_start");
+        assert_eq!(end["type"], "child_end");
+        assert_eq!(end["id"], start["id"]);
+        assert_eq!(end["status"], "error");
+        Ok(())
+    }
+
     #[test]
     fn arena_reports_three_candidates_and_the_skipped_judge() {
         let rows: Vec<_> = (1..=3)
