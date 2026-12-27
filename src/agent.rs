@@ -334,7 +334,13 @@ impl<B: InferenceBackend> Agent<B> {
                 if (h.require_verification || progress.changed) && progress.verified_tree.is_none()
                 {
                     progress.unverified += 1;
-                    h.instruct("Before finishing, compare your proposed result with each original requirement. Identify the weakest assumption and run an independent regression or edge-case check against the actual deliverable using bash with verify=true. Inspect the result and fix failures. A printed claim or a build alone is insufficient.");
+                    h.instruct(
+                        "Before finishing, respect all user constraints. Never repeat a one-shot command. \
+                         Use bash with verify=true for an independent check. To report an observed result, \
+                         corroborate the recorded exit status by inspecting the script, logs or artifacts without rerunning it. \
+                         For changes, test actual behavior and edge cases against the requirements and fix failures. \
+                         A printed claim or a build alone is insufficient.",
+                    );
                     session.commit(&mut s);
                     if progress.unverified >= 3 {
                         return Ok(s.outcome(Status::Partial, "verification missing"));
