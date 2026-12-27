@@ -1,4 +1,5 @@
 """隔離した実デーモンで、推論前のセッション作成を観測する。"""
+
 import json
 import os
 import subprocess
@@ -18,8 +19,12 @@ def probe(binary, first):
         state = base / "state"
         socket = state / "api.sock"
         token = "project-admission-test-only-token"
-        env = dict(os.environ, SORYU_HOME=str(state), SORYU_SOCKET=str(socket),
-                   SORYU_TOKEN=token)
+        env = dict(
+            os.environ,
+            SORYU_HOME=str(state),
+            SORYU_SOCKET=str(socket),
+            SORYU_TOKEN=token,
+        )
         env.pop("SORYU_PRE_TOOL_USE", None)
         root = projects if first == "shared" else projects / first
         proc = subprocess.Popen(
@@ -36,13 +41,27 @@ def probe(binary, first):
 
             def create(project):
                 work = projects / project
-                result = subprocess.check_output([
-                    "curl", "--silent", "--show-error", "--max-time", "5",
-                    "--unix-socket", str(socket), "-H", "Authorization: Bearer " + token,
-                    "-H", "Content-Type: application/json", "--data",
-                    json.dumps({"workdir": str(work)}), "-w", "\\n%{http_code}",
-                    "http://localhost/v1/sessions",
-                ], text=True)
+                result = subprocess.check_output(
+                    [
+                        "curl",
+                        "--silent",
+                        "--show-error",
+                        "--max-time",
+                        "5",
+                        "--unix-socket",
+                        str(socket),
+                        "-H",
+                        "Authorization: Bearer " + token,
+                        "-H",
+                        "Content-Type: application/json",
+                        "--data",
+                        json.dumps({"workdir": str(work)}),
+                        "-w",
+                        "\\n%{http_code}",
+                        "http://localhost/v1/sessions",
+                    ],
+                    text=True,
+                )
                 body, status = result.rsplit("\n", 1)
                 data = json.loads(body)
                 print(project, status, data.get("id") or data.get("error"), flush=True)
