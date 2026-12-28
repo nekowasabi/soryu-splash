@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -22,44 +22,84 @@ pub struct Catalog(pub BTreeMap<String, Skill>);
 impl Catalog {
     pub fn load(root: &Path) -> Result<Self> {
         let mut catalog = Self::default();
-        if root.try_exists()? {
-            let mut dirs = vec![root.to_owned()];
-            let mut seen = HashSet::new();
-            while let Some(dir) = dirs.pop() {
-                let real = dir.canonicalize()?;
-                if !seen.insert(real.clone()) {
+        if !root.try_exists()? {
+            return Ok(catalog);
+        }
+        let mut dirs = vec![root.canonicalize()?];
+        let mut seen = HashSet::new();
+        let mut first = true;
+        while let Some(dir) = dirs.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let file = dir.join("SKILL.md");
+            if file.is_file() {
+                match parse_skill(&file) {
+                    Ok(skill) => {
+                        if catalog.0.contains_key(&skill.name) {
+                            eprintln!("{}: duplicate skill name `{}`", file.display(), skill.name);
+                        } else {
+                            catalog.0.insert(skill.name.clone(), skill);
+                        }
+                        first = false;
+                        continue;
+                    }
+                    Err(reason) => eprintln!("{}: {}", file.display(), reason),
+                }
+            } else if let Ok(meta) = fs::symlink_metadata(&file)
+                && meta.file_type().is_symlink()
+                && !file.exists()
+            {
+                eprintln!("{}: broken symlink", file.display());
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => {
+                    first = false;
+                    entries
+                }
+                Err(err) if first => return Err(err.into()),
+                Err(err) => {
+                    eprintln!("{}: {}", dir.display(), single_line(&err.to_string()));
                     continue;
                 }
-                let file = real.join("SKILL.md");
-                if file.is_file() {
-                    let text = fs::read_to_string(&file)?.replace("\r\n", "\n");
-                    let front = text
-                        .strip_prefix("---\n")
-                        .and_then(|s| s.split_once("\n---"))
-                        .context("skill frontmatter missing")?
-                        .0;
-                    let mut skill: Skill = serde_yaml_ng::from_str(front)
-                        .with_context(|| file.display().to_string())?;
-                    ensure!(
-                        !skill.name.is_empty() && !skill.name.contains(['/', ' ', '\n']),
-                        "invalid skill name"
-                    );
-                    skill.path = file;
-                    ensure!(
-                        catalog.0.insert(skill.name.clone(), skill).is_none(),
-                        "duplicate skill in {}",
-                        root.display()
-                    );
-                } else {
-                    for entry in fs::read_dir(real)? {
-                        let entry = entry?;
-                        if !entry.file_name().to_string_lossy().starts_with('.')
-                            && entry.path().is_dir()
-                        {
-                            dirs.push(entry.path());
-                        }
+            };
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        eprintln!("{}: {}", dir.display(), single_line(&err.to_string()));
+                        continue;
+                    }
+                };
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.file_type().is_symlink()
+                    && !path.exists()
+                {
+                    eprintln!("{}: broken symlink", path.display());
+                    continue;
+                }
+                if !path.is_dir() {
+                    continue;
+                }
+                paths.push(path);
+            }
+            paths.sort();
+            let mut children: Vec<PathBuf> = Vec::new();
+            for path in paths {
+                match path.canonicalize() {
+                    Ok(real) => children.push(real),
+                    Err(err) => {
+                        eprintln!("{}: {}", path.display(), single_line(&err.to_string()));
                     }
                 }
+            }
+            for child in children.into_iter().rev() {
+                dirs.push(child);
             }
         }
         Ok(catalog)
@@ -121,6 +161,27 @@ impl Catalog {
             .filter_map(|s| s.path.parent().map(Path::to_owned))
             .collect()
     }
+}
+
+fn single_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+fn parse_skill(file: &Path) -> Result<Skill, String> {
+    let text = fs::read_to_string(file).map_err(|err| single_line(&err.to_string()))?;
+    let normalized = text.replace("\r\n", "\n");
+    let front = normalized
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .map(|(front, _)| front)
+        .ok_or_else(|| "skill frontmatter missing".to_string())?;
+    let mut skill: Skill =
+        serde_yaml_ng::from_str(front).map_err(|err| single_line(&err.to_string()))?;
+    if skill.name.is_empty() || skill.name.contains(['/', ' ', '\n']) {
+        return Err("invalid skill name".to_string());
+    }
+    skill.path = file.to_owned();
+    Ok(skill)
 }
 
 pub fn head(global: &Catalog) -> String {
@@ -252,6 +313,125 @@ mod tests {
         assert_eq!(cat.0["shared"].path.parent().unwrap(), soryu.join("shared"));
         assert!(cat.roots().contains(&agents.join("only-agents")));
         assert!(cat.roots().contains(&soryu.join("only-soryu")));
+        Ok(())
+    }
+
+    #[test]
+    fn broken_skill_skips_and_keeps_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let valid = root.join("valid");
+        fs::create_dir_all(&valid)?;
+        fs::write(
+            valid.join("SKILL.md"),
+            "---\nname: valid\ndescription: valid skill\n---\nbody",
+        )?;
+        for (folder, content) in [
+            ("no-frontmatter", "name: broken\ndescription: broken\n"),
+            (
+                "bad-yaml",
+                "---\nname: [unclosed\ndescription: broken\n---\nbody",
+            ),
+            (
+                "bad-name",
+                "---\nname: bad/name\ndescription: broken\n---\nbody",
+            ),
+            (
+                "space-name",
+                "---\nname: bad name\ndescription: broken\n---\nbody",
+            ),
+        ] {
+            let path = root.join(folder);
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("SKILL.md"), content)?;
+        }
+        let non_utf8 = root.join("non-utf8");
+        fs::create_dir_all(&non_utf8)?;
+        fs::write(
+            non_utf8.join("SKILL.md"),
+            vec![0xFF, 0xFE, b'\n'] as Vec<u8>,
+        )?;
+        let cat = Catalog::load(&root)?;
+        assert_eq!(cat.0.len(), 1);
+        assert_eq!(cat.0["valid"].description, "valid skill");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_keeps_first_by_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        // Create z first, then a; path order must win over creation order.
+        for (folder, desc) in [("z/dup", "z version"), ("a/dup", "a version")] {
+            let path = root.join(folder);
+            fs::create_dir_all(&path)?;
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: dup\ndescription: {desc}\n---\nbody"),
+            )?;
+        }
+        let cat = Catalog::load(&root)?;
+        assert_eq!(cat.0.len(), 1);
+        assert_eq!(cat.0["dup"].description, "a version");
+        assert_eq!(cat.0["dup"].path, root.join("a/dup/SKILL.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn broken_symlink_skips() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let valid = root.join("valid");
+        fs::create_dir_all(&valid)?;
+        fs::write(
+            valid.join("SKILL.md"),
+            "---\nname: valid\ndescription: valid skill\n---\nbody",
+        )?;
+        std::os::unix::fs::symlink(root.join("missing"), root.join("broken"))?;
+        let cat = Catalog::load(&root)?;
+        assert_eq!(cat.0.len(), 1);
+        assert_eq!(cat.0["valid"].description, "valid skill");
+        Ok(())
+    }
+
+    #[test]
+    fn broken_skill_keeps_nested_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let bad = root.join("bad");
+        fs::create_dir_all(&bad)?;
+        fs::write(
+            bad.join("SKILL.md"),
+            "---\nname: [unclosed\ndescription: broken\n---\nbody",
+        )?;
+        let nested = root.join("bad/nested");
+        fs::create_dir_all(&nested)?;
+        fs::write(
+            nested.join("SKILL.md"),
+            "---\nname: nested\ndescription: nested skill\n---\nbody",
+        )?;
+        let broken = root.join("broken");
+        fs::create_dir_all(&broken)?;
+        std::os::unix::fs::symlink(root.join("missing"), broken.join("SKILL.md"))?;
+        let nested2 = root.join("broken/nested");
+        fs::create_dir_all(&nested2)?;
+        fs::write(
+            nested2.join("SKILL.md"),
+            "---\nname: nested2\ndescription: nested2 skill\n---\nbody",
+        )?;
+        let cat = Catalog::load(&root)?;
+        assert_eq!(cat.0.len(), 2);
+        assert_eq!(cat.0["nested"].description, "nested skill");
+        assert_eq!(cat.0["nested2"].description, "nested2 skill");
+        Ok(())
+    }
+
+    #[test]
+    fn root_file_still_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, "x")?;
+        assert!(Catalog::load(&file).is_err());
         Ok(())
     }
 }

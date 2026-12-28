@@ -663,7 +663,7 @@ async fn input_skills_prefer_project_over_global_and_include_manual() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn input_failure_is_reported_once_and_the_dialogue_continues() -> Result<()> {
+async fn broken_skill_is_skipped_and_the_dialogue_continues() -> Result<()> {
     let mut f = Fixture::new()?;
     let bad = f.work.join(".agents/skills/bad");
     fs::create_dir_all(&bad)?;
@@ -674,13 +674,25 @@ async fn input_failure_is_reported_once_and_the_dialogue_continues() -> Result<(
     let screen = terminal.screen_text();
     assert_eq!(
         screen.matches("入力履歴の取得に失敗しました").count(),
-        1,
+        0,
         "{screen}"
     );
-    fs::remove_dir_all(&bad)?;
-    terminal.send("通常の行\r", |s| {
+    let first = terminal.send("通常の行\r", |s| {
         s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
     })?;
+    assert_eq!(
+        first.matches("入力履歴の取得に失敗しました").count(),
+        0,
+        "{first}"
+    );
+    let second = terminal.send("通常の行2\r", |s| {
+        s.matches("soryu>").count() >= 3 && s.ends_with("soryu>")
+    })?;
+    assert_eq!(
+        second.matches("入力履歴の取得に失敗しました").count(),
+        0,
+        "{second}"
+    );
     terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
     let out = terminal.finish().await?;
     assert!(out.status.success());
