@@ -559,10 +559,13 @@ impl LocalSandboxExecutor {
             return Ok(output);
         };
         let status = status?;
-        // Why: A signal death means the worker died before writing its JSON, so it is a tool failure, not a launcher failure.
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        // Why: The worker itself exits with 0 or 1. A signal, which bwrap reports as 128+n, means the command killed it.
+        let killed = std::os::unix::process::ExitStatusExt::signal(&status)
+            .map(|signal| 128 + signal)
+            .or(status.code().filter(|code| *code > 128));
+        if let Some(code) = killed {
             return Ok(ToolOutput {
-                code: 128 + signal,
+                code,
                 stdout: String::new(),
                 stderr:
                     "the command terminated its own execution environment before producing output"
