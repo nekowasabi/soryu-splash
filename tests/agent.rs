@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use soryu::{
     agent::{Agent, History, Session, Status},
     scheduler::TurnScheduler,
-    splash::{InferenceBackend, Observer},
+    splash::{Event, InferenceBackend, Observer, RepeatedGeneration},
     stream_guard::{Reply, ToolCall},
     tools::{ToolExecutor, ToolOutput},
     types::{Priority, SessionId, TurnEnvelope},
@@ -19,18 +19,20 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct Probe {
     sent: Mutex<Vec<Value>>,
+    counted: Mutex<Vec<Value>>,
     counts: Mutex<Vec<u32>>,
     script: Mutex<Vec<&'static str>>,
 }
 impl InferenceBackend for Probe {
-    async fn count(&self, _: &Value) -> Result<u32> {
+    async fn count(&self, body: &Value) -> Result<u32> {
+        self.counted.lock().unwrap().push(body.clone());
         Ok(self.counts.lock().unwrap().pop().unwrap_or(1000))
     }
     async fn infer(
         &self,
         body: Value,
         _: &mut TurnEnvelope,
-        _: &CancellationToken,
+        cancel: &CancellationToken,
         _: &mut Observer<'_>,
     ) -> Result<Reply> {
         self.sent.lock().unwrap().push(body);
@@ -38,6 +40,46 @@ impl InferenceBackend for Probe {
         let mut calls = vec![];
         let mut message =
             json!({"role":"assistant","content":"answer","reasoning_content":"reason"});
+        if action == "handoff" {
+            return Ok(Reply {
+                message: json!({"role":"assistant","content":"結論: 原因特定の結論。棄却した仮説: 棄却した仮説。#1 を参照。","reasoning_content":"reason"}),
+                calls: vec![],
+                finish_reason: "stop".into(),
+                usage: json!({"summary": true}),
+                timings: json!({"summary": true}),
+                metrics: Value::Null,
+            });
+        }
+        if action == "empty" {
+            return Ok(Reply {
+                message: json!({"role":"assistant","content":"  ","reasoning_content":"reason"}),
+                calls: vec![],
+                finish_reason: "empty".into(),
+                usage: Value::Null,
+                timings: Value::Null,
+                metrics: Value::Null,
+            });
+        }
+        if action == "length" {
+            return Ok(Reply {
+                message: json!({"role":"assistant","content":"truncated","reasoning_content":"reason"}),
+                calls: vec![],
+                finish_reason: "length".into(),
+                usage: Value::Null,
+                timings: Value::Null,
+                metrics: Value::Null,
+            });
+        }
+        if action == "error" {
+            return Err(anyhow::anyhow!("probe error"));
+        }
+        if action == "repeated" {
+            return Err(RepeatedGeneration.into());
+        }
+        if action == "cancel" {
+            cancel.cancel();
+            return Err(anyhow::anyhow!("cancelled"));
+        }
         if action == "invalid" {
             return Ok(Reply {
                 message: json!({"content":"invalid arguments for edit"}),
@@ -625,6 +667,226 @@ async fn oversized_rebuilt_history_preserves_the_initial_and_current_requests() 
             .unwrap()
             .contains("read: preserved result")
     );
+    Ok(())
+}
+#[tokio::test]
+async fn handoff_summary_prefix_matches_the_counted_body_after_a_normal_turn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&["read", "handoff", "done"]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    *agent.backend.counts.lock().unwrap() = vec![1000, 190000, 1000];
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    let sent = agent.backend.sent.lock().unwrap();
+    let counted = agent.backend.counted.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    let summary = &sent[1];
+    let counted_body = &counted[1];
+    let summary_messages = summary["messages"].as_array().unwrap();
+    let counted_messages = counted_body["messages"].as_array().unwrap();
+    assert_eq!(
+        serde_json::to_string(&summary_messages[..counted_messages.len()]).unwrap(),
+        serde_json::to_string(&counted_messages).unwrap()
+    );
+    assert_eq!(summary["tools"], counted_body["tools"]);
+    assert_eq!(summary["cache_salt"], counted_body["cache_salt"]);
+    assert_eq!(
+        summary["reasoning_effort"],
+        counted_body["reasoning_effort"]
+    );
+    assert_eq!(summary_messages.len(), counted_messages.len() + 1);
+    assert!(
+        summary_messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Summarize the current work")
+    );
+    assert_eq!(summary["max_tokens"], json!(2048));
+    assert_eq!(summary["thinking_token_budget"], json!(1024));
+    Ok(())
+}
+#[tokio::test]
+async fn handoff_summary_reaches_the_main_request_without_its_instruction_or_key() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&["handoff", "done"]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    *agent.backend.counts.lock().unwrap() = vec![1000, 190000];
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    let sent = agent.backend.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let main = sent[1].to_string();
+    assert!(main.contains("原因特定の結論"));
+    assert!(main.contains("棄却した仮説"));
+    assert!(main.contains("#1"));
+    assert!(!main.contains("Summarize the current work"));
+    assert!(!main.contains("\"handoff_note\""));
+    Ok(())
+}
+#[tokio::test]
+async fn handoff_window_boundary_is_exact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&["handoff", "done"]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    *agent.backend.counts.lock().unwrap() = vec![1000, WINDOW - 4096];
+    let out = agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 2);
+    let dir2 = tempfile::tempdir()?;
+    let (agent2, tools2, mut h2) = setup(&["done"]);
+    h2.require_verification = false;
+    h2.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    *agent2.backend.counts.lock().unwrap() = vec![1000, WINDOW - 4096 + 1];
+    let out2 = agent2
+        .run(
+            &Session::new(h2, dir2.path())?,
+            &tools2,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out2.status, Status::Complete);
+    assert_eq!(agent2.backend.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+#[tokio::test]
+async fn handoff_failure_falls_back_and_keeps_the_previous_note() -> Result<()> {
+    for action in ["error", "empty", "length", "grep", "invalid"] {
+        let dir = tempfile::tempdir()?;
+        let (agent, tools, mut h) = setup(&[action, "done"]);
+        h.require_verification = false;
+        h.messages.push(json!({"role":"user","content":"previous: 原因特定の結論。棄却した仮説。#2", "internal": true, "handoff_note": "previous: 原因特定の結論。棄却した仮説。#2"}));
+        *agent.backend.counts.lock().unwrap() = vec![1000, 190000];
+        let out = agent
+            .run(
+                &Session::new(h, dir.path())?,
+                &tools,
+                None,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await?;
+        assert_eq!(out.status, Status::Complete);
+        assert_eq!(agent.backend.sent.lock().unwrap().len(), 2);
+        assert!(tools.calls.lock().unwrap().is_empty());
+        let main = agent.backend.sent.lock().unwrap()[1].to_string();
+        assert!(
+            main.contains("previous: 原因特定の結論"),
+            "{action}: {main}"
+        );
+        assert!(main.contains("#2"));
+        assert!(!main.contains("\"handoff_note\""));
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn repeated_generation_recovery_skips_summary_and_keeps_the_previous_note() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&["repeated", "done"]);
+    h.require_verification = false;
+    h.messages.push(json!({"role":"user","content":"previous: 原因特定の結論。棄却した仮説。#3", "internal": true, "handoff_note": "previous: 原因特定の結論。棄却した仮説。#3"}));
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    let sent = agent.backend.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["max_tokens"], json!(OUTPUT));
+    let main = sent[1].to_string();
+    assert!(main.contains("previous: 原因特定の結論"));
+    assert!(main.contains("#3"));
+    Ok(())
+}
+#[tokio::test]
+async fn cancelling_during_summary_stops_before_the_main_inference() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&["cancel", "done"]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    *agent.backend.counts.lock().unwrap() = vec![1000, 190000];
+    let token = CancellationToken::new();
+    let r = agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &token,
+            &mut |_| {},
+        )
+        .await;
+    assert!(r.is_err());
+    assert!(r.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+#[tokio::test]
+async fn summary_text_does_not_leak_to_the_observer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&["handoff", "done"]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    *agent.backend.counts.lock().unwrap() = vec![1000, 190000];
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.data.to_string().contains("原因特定の結論"))
+    );
+    let rebuilds: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "memory_rebuild")
+        .collect();
+    assert_eq!(rebuilds.len(), 1);
+    assert_eq!(rebuilds[0].data["handoff"], json!("ok"));
+    assert_eq!(rebuilds[0].data["usage"], json!({"summary": true}));
+    assert_eq!(rebuilds[0].data["timings"], json!({"summary": true}));
     Ok(())
 }
 #[tokio::test]

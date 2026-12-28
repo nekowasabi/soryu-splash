@@ -266,6 +266,13 @@ impl Workers {
             self.parent.next_turn(),
             h.salt.clone(),
         );
+        let mut observer = forward(self.events.clone());
+        let (mut body, n) = self
+            .agent
+            .prepare(h, &defs, false, &self.cancel, &mut turn, &mut observer)
+            .await?;
+        body["max_tokens"] = json!(512);
+        body["thinking_token_budget"] = json!(256);
         let reply = self
             .agent
             .infer_turn(
@@ -273,13 +280,8 @@ impl Workers {
                 h.priority,
                 512,
                 &mut turn,
-                &mut forward(self.events.clone()),
-                async {
-                    let (mut body, n) = self.agent.prepare(h, &defs, false).await?;
-                    body["max_tokens"] = json!(512);
-                    body["thinking_token_budget"] = json!(256);
-                    Ok::<_, anyhow::Error>((body, n))
-                },
+                &mut observer,
+                async move { Ok::<_, anyhow::Error>((body, n)) },
             )
             .await?;
         if reply.finish_reason == "stop" {

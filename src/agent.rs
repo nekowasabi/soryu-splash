@@ -22,6 +22,10 @@ use tokio_util::sync::CancellationToken;
 
 mod inspections;
 use inspections::{REPEAT_INSTRUCTION, compact_repeat};
+// Why: Reserve headroom so a summary request can be appended to the counted body without overflowing the window.
+const HANDOFF_HEADROOM: u32 = 4096;
+const SUMMARY_MAX_TOKENS: u32 = 2048;
+const SUMMARY_THINKING_BUDGET: u32 = 1024;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +72,7 @@ impl History {
             if let Some(obj) = m.as_object_mut() {
                 obj.remove("internal");
                 obj.remove("tool_notes");
+                obj.remove("handoff_note");
             }
         }
         let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
@@ -218,18 +223,102 @@ impl<B: InferenceBackend> Agent<B> {
         h: &mut History,
         defs: &[Value],
         penalty: bool,
+        cancel: &CancellationToken,
+        turn: &mut TurnEnvelope,
+        observer: &mut Observer<'_>,
     ) -> Result<(Value, u32)> {
         let mut body = h.request(defs, penalty);
-        let mut tokens = self.backend.count(&body).await?;
+        let mut tokens = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("cancelled"),
+            result = self.backend.count(&body) => result?,
+        };
         if tokens >= HIGH_WATER {
-            WorkingMemory::rebuild(&mut h.messages, &h.todos);
+            if h.messages.len() > 2
+                && u64::from(tokens) + u64::from(HANDOFF_HEADROOM) <= u64::from(WINDOW)
+            {
+                let mut summary_body = body.clone();
+                summary_body["messages"].as_array_mut().context("invalid summary body")?.push(json!({
+                    "role": "user",
+                    "content": "Summarize the current work as a handoff note for the next turn. Do not call any tools and do not answer the unfinished request. Write only these four items concisely: (1) confirmed facts and current work state; (2) changed files and their intent; (3) hypotheses tried and discarded and the reason for failure, so they are not retried; (4) tool result numbers (#N) to consult and the next step. If a previous handoff note exists, include any of its content that is still valid."
+                }));
+                summary_body["max_tokens"] = json!(SUMMARY_MAX_TOKENS);
+                summary_body["thinking_token_budget"] = json!(SUMMARY_THINKING_BUDGET);
+                let summary_tokens = tokens;
+                let mut summary_turn =
+                    TurnEnvelope::new(h.id.clone(), h.version, turn.turn_id, h.salt.clone());
+                let summary_result = self
+                    .infer_turn(
+                        cancel,
+                        h.priority,
+                        SUMMARY_MAX_TOKENS,
+                        &mut summary_turn,
+                        &mut |_| {},
+                        async move { Ok::<_, anyhow::Error>((summary_body, summary_tokens)) },
+                    )
+                    .await;
+                let (handoff, usage, timings, reason) = match summary_result {
+                    Ok(reply)
+                        if reply.finish_reason == "stop"
+                            && reply.calls.is_empty()
+                            && reply.message["content"]
+                                .as_str()
+                                .is_some_and(|text| !text.trim().is_empty()) =>
+                    {
+                        (
+                            Some(
+                                reply.message["content"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            ),
+                            reply.usage,
+                            reply.timings,
+                            "ok".to_owned(),
+                        )
+                    }
+                    Ok(reply) => (
+                        None,
+                        reply.usage,
+                        reply.timings,
+                        reply.finish_reason.clone(),
+                    ),
+                    Err(e) if cancel.is_cancelled() => return Err(e),
+                    Err(_) => (None, Value::Null, Value::Null, "error".to_owned()),
+                };
+                WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, handoff.as_deref());
+                emit(
+                    turn,
+                    observer,
+                    "memory_rebuild",
+                    json!({"reason": "high_water", "handoff": reason, "usage": usage, "timings": timings}),
+                );
+            } else if u64::from(tokens) + u64::from(HANDOFF_HEADROOM) > u64::from(WINDOW) {
+                WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, None);
+                emit(
+                    turn,
+                    observer,
+                    "memory_rebuild",
+                    json!({"reason": "high_water", "handoff": "window", "usage": Value::Null, "timings": Value::Null}),
+                );
+            } else {
+                WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, None);
+            }
             body = h.request(defs, penalty);
-            tokens = self.backend.count(&body).await?;
+            tokens = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("cancelled"),
+                result = self.backend.count(&body) => result?,
+            };
             if tokens > WINDOW - OUTPUT && h.messages.len() > 4 {
                 // Why: Only intervening requests are optional between the system/goal and latest request/summary.
                 h.messages.drain(2..h.messages.len() - 2);
                 body = h.request(defs, penalty);
-                tokens = self.backend.count(&body).await?;
+                tokens = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => bail!("cancelled"),
+                    result = self.backend.count(&body) => result?,
+                };
             }
         }
         ensure!(
@@ -312,6 +401,9 @@ impl<B: InferenceBackend> Agent<B> {
                     h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
                 }
             }
+            let prepared = self
+                .prepare(h, &defs, progress.penalty, cancel, &mut turn, observer)
+                .await?;
             let reply = self
                 .infer_turn(
                     cancel,
@@ -319,7 +411,7 @@ impl<B: InferenceBackend> Agent<B> {
                     OUTPUT,
                     &mut turn,
                     observer,
-                    self.prepare(h, &defs, progress.penalty),
+                    async move { Ok::<_, anyhow::Error>(prepared) },
                 )
                 .await;
             let reply = match reply {
