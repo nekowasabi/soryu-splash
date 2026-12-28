@@ -1387,6 +1387,114 @@ async fn digest_ignores_target_and_symlink_target_at_1024_entries() -> Result<()
 }
 
 #[tokio::test]
+async fn digest_tolerates_an_unreadable_file_in_the_serial_path() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    std::fs::write(dir.path().join("secret"), "secret-content")?;
+    std::fs::write(dir.path().join("other"), "other-content")?;
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("secret"))?.permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(dir.path().join("secret"), permissions.clone())?;
+    let unreadable = workspace_digest(&worker).await?;
+    assert_ne!(readable, unreadable);
+    assert_eq!(unreadable, workspace_digest(&worker).await?);
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(dir.path().join("secret"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_tolerates_an_unreadable_directory() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    std::fs::create_dir_all(dir.path().join("locked"))?;
+    std::fs::write(dir.path().join("locked/inner"), "inner-content")?;
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("locked"))?.permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(dir.path().join("locked"), permissions.clone())?;
+    let unreadable = workspace_digest(&worker).await?;
+    assert_ne!(readable, unreadable);
+    assert_eq!(unreadable, workspace_digest(&worker).await?);
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(dir.path().join("locked"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_tolerates_a_read_only_directory() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    std::fs::create_dir_all(dir.path().join("locked"))?;
+    std::fs::write(dir.path().join("locked/inner"), "inner-content")?;
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("locked"))?.permissions();
+    permissions.set_mode(0o400);
+    std::fs::set_permissions(dir.path().join("locked"), permissions.clone())?;
+    let read_only = workspace_digest(&worker).await?;
+    assert_ne!(readable, read_only);
+    assert_eq!(read_only, workspace_digest(&worker).await?);
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(dir.path().join("locked"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_tolerates_an_unreadable_file_in_the_parallel_path() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    for i in 1..=1025 {
+        std::fs::write(
+            dir.path().join(format!("file-{i:04}")),
+            format!("content-{i}"),
+        )?;
+    }
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("file-0500"))?.permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(dir.path().join("file-0500"), permissions.clone())?;
+    let unreadable = workspace_digest(&worker).await?;
+    assert_ne!(readable, unreadable);
+    assert_eq!(unreadable, workspace_digest(&worker).await?);
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(dir.path().join("file-0500"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() -> Result<()> {
     for timed in [false, true] {
         let trial = tempfile::tempdir()?;

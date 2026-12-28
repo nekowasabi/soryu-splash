@@ -146,14 +146,65 @@ impl ActionLoopGuard {
 
 pub(crate) fn digest() -> Result<String> {
     fn file_digest(path: &Path) -> std::io::Result<(u32, blake3::Hash)> {
-        let mut file = fs::File::open(path)?;
-        let mode = file.metadata()?.mode();
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Why: stat needs only parent execute, so an unreadable file still reports its mode.
+                let mode = match fs::metadata(path) {
+                    Ok(metadata) => metadata.mode(),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => 0,
+                    Err(error) => return Err(error),
+                };
+                return Ok((mode, blake3::hash(b"unreadable-file")));
+            }
+            Err(error) => return Err(error),
+        };
+        let mode = match file.metadata() {
+            Ok(metadata) => metadata.mode(),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => 0,
+            Err(error) => return Err(error),
+        };
         let mut hash = blake3::Hasher::new();
-        std::io::copy(&mut file, &mut hash)?;
-        Ok((mode, hash.finalize()))
+        match std::io::copy(&mut file, &mut hash) {
+            Ok(_) => Ok((mode, hash.finalize())),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Ok((mode, blake3::hash(b"unreadable-file")))
+            }
+            Err(error) => Err(error),
+        }
     }
-    fn visit(dir: &Path, h: &mut blake3::Hasher) -> Result<()> {
-        let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    enum VisitOutcome {
+        Done,
+        NotFound,
+        PermissionDenied,
+    }
+    fn visit(dir: &Path, h: &mut blake3::Hasher) -> Result<VisitOutcome> {
+        let mut entries: Vec<fs::DirEntry> = Vec::new();
+        let read = match fs::read_dir(dir) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(VisitOutcome::NotFound);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(VisitOutcome::PermissionDenied);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for result in read {
+            match result {
+                Ok(entry) => entries.push(entry),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Why: entries that vanish or cannot be listed are absent from the digest.
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         entries.retain(|e| {
             !matches!(
                 e.file_name().to_str(),
@@ -177,8 +228,29 @@ pub(crate) fn digest() -> Result<String> {
                         move || -> std::io::Result<()> {
                             for (entry, slot) in entries_chunk.iter().zip(results_chunk.iter_mut())
                             {
-                                if entry.file_type()?.is_file() {
-                                    *slot = Some(file_digest(&entry.path())?);
+                                match entry.file_type() {
+                                    Ok(kind) if kind.is_file() => {
+                                        match file_digest(&entry.path()) {
+                                            Ok(value) => *slot = Some(value),
+                                            Err(error)
+                                                if error.kind() == std::io::ErrorKind::NotFound =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(error) => return Err(error),
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(error)
+                                        if matches!(
+                                            error.kind(),
+                                            std::io::ErrorKind::NotFound
+                                                | std::io::ErrorKind::PermissionDenied
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(error) => return Err(error),
                                 }
                             }
                             Ok(())
@@ -194,7 +266,20 @@ pub(crate) fn digest() -> Result<String> {
             })?;
         }
         for (index, entry) in entries.into_iter().enumerate() {
-            let kind = entry.file_type()?;
+            let path = entry.path();
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Why: stat needs parent execute, so an inaccessible entry still reports its path.
+                    h.update(path.as_os_str().as_encoded_bytes());
+                    h.update(&[0]);
+                    h.update(&0u32.to_be_bytes());
+                    h.update(b"unreadable-entry");
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             if matches!(
                 entry.file_name().to_str(),
                 Some("target" | "__pycache__" | ".pytest_cache" | "node_modules")
@@ -202,33 +287,77 @@ pub(crate) fn digest() -> Result<String> {
             {
                 continue;
             }
-            let path = entry.path();
-            h.update(path.as_os_str().as_encoded_bytes());
-            h.update(&[0]);
             if kind.is_file() {
                 let (mode, hash) = if file_digests.is_empty() {
-                    file_digest(&path)?
+                    match file_digest(&path) {
+                        Ok(value) => value,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.into()),
+                    }
                 } else {
                     match file_digests[index] {
-                        Some(v) => v,
-                        None => return Err(anyhow::anyhow!("missing file digest")),
+                        Some(value) => value,
+                        // Why: a file that reappears after a parallel pre-read is read again here.
+                        None => match file_digest(&path) {
+                            Ok(value) => value,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error.into()),
+                        },
                     }
                 };
+                h.update(path.as_os_str().as_encoded_bytes());
+                h.update(&[0]);
                 h.update(&mode.to_be_bytes());
                 h.update(hash.as_bytes());
             } else {
-                h.update(&entry.metadata()?.mode().to_be_bytes());
+                let mode = match entry.metadata() {
+                    Ok(metadata) => metadata.mode(),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => 0,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 if kind.is_dir() {
-                    visit(&path, h)?;
+                    let mut child = blake3::Hasher::new();
+                    match visit(&path, &mut child)? {
+                        VisitOutcome::NotFound => continue,
+                        VisitOutcome::PermissionDenied => {
+                            h.update(path.as_os_str().as_encoded_bytes());
+                            h.update(&[0]);
+                            h.update(&mode.to_be_bytes());
+                            h.update(b"unreadable-dir");
+                        }
+                        VisitOutcome::Done => {
+                            h.update(path.as_os_str().as_encoded_bytes());
+                            h.update(&[0]);
+                            h.update(&mode.to_be_bytes());
+                            h.update(child.finalize().as_bytes());
+                        }
+                    }
                 } else if kind.is_symlink() {
-                    h.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+                    let target = match fs::read_link(&path) {
+                        Ok(target) => Some(target),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    h.update(path.as_os_str().as_encoded_bytes());
+                    h.update(&[0]);
+                    h.update(&mode.to_be_bytes());
+                    match target {
+                        Some(target) => h.update(target.as_os_str().as_encoded_bytes()),
+                        None => h.update(b"unreadable-link"),
+                    };
+                } else {
+                    h.update(path.as_os_str().as_encoded_bytes());
+                    h.update(&[0]);
+                    h.update(&mode.to_be_bytes());
                 }
             }
         }
-        Ok(())
+        Ok(VisitOutcome::Done)
     }
     let mut h = blake3::Hasher::new();
-    visit(Path::new("."), &mut h)?;
+    let _ = visit(Path::new("."), &mut h)?;
     Ok(h.finalize().to_hex().to_string())
 }
 
