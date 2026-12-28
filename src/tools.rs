@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
 };
@@ -218,7 +219,10 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
             };
             fs::create_dir_all(parent)?;
             ensure!(!path.is_symlink(), "refusing to replace a symlink");
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            // Why: A new file should get the usual 0666 & ~umask permissions, not the temp file's 0600.
+            let mut file = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(parent)?;
             file.write_all(text.as_bytes())?;
             if let Ok(meta) = path.metadata() {
                 file.as_file().set_permissions(meta.permissions())?;
@@ -286,4 +290,87 @@ pub fn worker() -> Result<()> {
     .unwrap_or_else(ToolOutput::failure);
     serde_json::to_writer(std::io::stdout().lock(), &output)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct UmaskGuard(u16);
+    impl UmaskGuard {
+        fn new(mask: u16) -> Self {
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe { libc::umask(self.0) };
+        }
+    }
+
+    fn mode(path: &Path) -> Result<u32> {
+        Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[test]
+    fn write_new_file_applies_umask_and_existing_file_keeps_permissions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        {
+            let _guard = UmaskGuard::new(0o077);
+            let strict = dir.path().join("strict.txt");
+            local(
+                "write",
+                &json!({"path": strict.display().to_string(), "content": "hello"}),
+            )?;
+            assert_eq!(mode(&strict)?, 0o600);
+        }
+        {
+            let _guard = UmaskGuard::new(0);
+            let open = dir.path().join("open.txt");
+            local(
+                "write",
+                &json!({"path": open.display().to_string(), "content": "hello"}),
+            )?;
+            assert_eq!(mode(&open)?, 0o666);
+        }
+        let _guard = UmaskGuard::new(0o022);
+        let new = dir.path().join("new.txt");
+        local(
+            "write",
+            &json!({"path": new.display().to_string(), "content": "hello"}),
+        )?;
+        assert_eq!(mode(&new)?, 0o644);
+        let existing = dir.path().join("existing.txt");
+        fs::write(&existing, "old")?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o640))?;
+        local(
+            "write",
+            &json!({"path": existing.display().to_string(), "content": "new"}),
+        )?;
+        assert_eq!(mode(&existing)?, 0o640);
+        let edit_target = dir.path().join("edit.txt");
+        fs::write(&edit_target, "old")?;
+        fs::set_permissions(&edit_target, fs::Permissions::from_mode(0o640))?;
+        local(
+            "edit",
+            &json!({
+                "path": edit_target.display().to_string(),
+                "edits": [{"oldText": "old", "newText": "new"}]
+            }),
+        )?;
+        assert_eq!(mode(&edit_target)?, 0o640);
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "target")?;
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link)?;
+        assert!(
+            local(
+                "write",
+                &json!({"path": link.display().to_string(), "content": "x"})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }
