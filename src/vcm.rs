@@ -34,6 +34,95 @@ fn directory(root: &Path, id: &SessionId) -> Result<PathBuf> {
     Ok(root.join(&id.0))
 }
 
+// Why: Skipping continuation bytes only makes sense inside a valid multi-byte character; a leading continuation byte is invalid data and must become a replacement character.
+fn skip_mid_char(data: &[u8], offset: usize) -> usize {
+    if offset == 0 || offset >= data.len() {
+        return offset;
+    }
+    for back in 1..=3 {
+        if back > offset {
+            break;
+        }
+        let j = offset - back;
+        if (0xc2..=0xf4).contains(&data[j]) {
+            let (_, next) = decode_char(data, j);
+            if next > offset {
+                return next;
+            }
+        }
+    }
+    offset
+}
+
+// Why: Lossy decoding loses the original byte position, so decode one character at a time to keep the next offset on the source bytes.
+fn decode_char(data: &[u8], i: usize) -> (char, usize) {
+    let b = data[i];
+    if b == 0 {
+        return ('\u{FFFD}', i + 1);
+    }
+    if b < 0x80 {
+        return (b as char, i + 1);
+    }
+    let cont = |j: usize| -> Option<u8> {
+        match data.get(j) {
+            Some(&b) if (0x80..=0xbf).contains(&b) => Some(b),
+            _ => None,
+        }
+    };
+    match b {
+        0xc2..=0xdf => {
+            let Some(b2) = cont(i + 1) else {
+                return ('\u{FFFD}', i + 1);
+            };
+            let cp = ((b as u32 & 0x1f) << 6) | (b2 as u32 & 0x3f);
+            (char::from_u32(cp).unwrap_or('\u{FFFD}'), i + 2)
+        }
+        0xe0..=0xef => {
+            let Some(b2) = cont(i + 1) else {
+                return ('\u{FFFD}', i + 1);
+            };
+            let valid_second = match b {
+                0xe0 => (0xa0..=0xbf).contains(&b2),
+                0xed => (0x80..=0x9f).contains(&b2),
+                _ => true,
+            };
+            let Some(b3) = cont(i + 2) else {
+                return ('\u{FFFD}', i + 1);
+            };
+            if !valid_second {
+                return ('\u{FFFD}', i + 1);
+            }
+            let cp = ((b as u32 & 0x0f) << 12) | ((b2 as u32 & 0x3f) << 6) | (b3 as u32 & 0x3f);
+            (char::from_u32(cp).unwrap_or('\u{FFFD}'), i + 3)
+        }
+        0xf0..=0xf4 => {
+            let Some(b2) = cont(i + 1) else {
+                return ('\u{FFFD}', i + 1);
+            };
+            let valid_second = match b {
+                0xf0 => (0x90..=0xbf).contains(&b2),
+                0xf4 => (0x80..=0x8f).contains(&b2),
+                _ => true,
+            };
+            let Some(b3) = cont(i + 2) else {
+                return ('\u{FFFD}', i + 1);
+            };
+            let Some(b4) = cont(i + 3) else {
+                return ('\u{FFFD}', i + 1);
+            };
+            if !valid_second {
+                return ('\u{FFFD}', i + 1);
+            }
+            let cp = ((b as u32 & 0x07) << 18)
+                | ((b2 as u32 & 0x3f) << 12)
+                | ((b3 as u32 & 0x3f) << 6)
+                | (b4 as u32 & 0x3f);
+            (char::from_u32(cp).unwrap_or('\u{FFFD}'), i + 4)
+        }
+        _ => ('\u{FFFD}', i + 1),
+    }
+}
+
 #[derive(Clone)]
 pub struct VcmStore {
     root: PathBuf,
@@ -118,18 +207,22 @@ impl VcmStore {
         Ok(self.segments.get(i).context("unknown segment")?.1.as_ref())
     }
     pub fn read(&self, id: SegmentId, offset: usize) -> Result<String> {
+        Ok(self.read_range(id, offset)?.0)
+    }
+    fn read_range(&self, id: SegmentId, offset: usize) -> Result<(String, usize, usize, usize)> {
         let data = self.get(id)?;
         ensure!(offset <= data.len(), "offset out of range");
-        let mut start = offset;
-        while start < data.len() && data[start] & 0xc0 == 0x80 {
-            start += 1
+        let start = skip_mid_char(data, offset);
+        let mut text = String::new();
+        let mut end = start;
+        let mut count = 0;
+        while end < data.len() && count < CHARS {
+            let (ch, next) = decode_char(data, end);
+            text.push(ch);
+            end = next;
+            count += 1;
         }
-        let text = String::from_utf8_lossy(&data[start..data.len().min(start + 4 * CHARS)]);
-        Ok(text
-            .chars()
-            .take(CHARS)
-            .collect::<String>()
-            .replace('\0', "�"))
+        Ok((text, start, end, data.len()))
     }
     pub fn grep(&self, needle: &str, id: Option<SegmentId>) -> Result<String> {
         ensure!(!needle.is_empty() && needle.len() <= 1024, "invalid query");
@@ -168,11 +261,27 @@ impl VcmStore {
             .transpose()?
             .map(SegmentId);
         match name {
-            "mem_read" => self.read(
-                id.context("id required")?,
-                args["offset"].as_u64().unwrap_or(0) as usize,
-            ),
-            "mem_grep" => self.grep(arg(args, "query")?, id),
+            "mem_read" => {
+                let (text, start, end, total) = self.read_range(
+                    id.context("id required")?,
+                    args["offset"].as_u64().unwrap_or(0) as usize,
+                )?;
+                if end < total {
+                    Ok(format!(
+                        "{text}\nBytes {start}..{end} of {total} bytes; next offset {end}"
+                    ))
+                } else {
+                    Ok(text)
+                }
+            }
+            "mem_grep" => {
+                let out = self.grep(arg(args, "query")?, id)?;
+                if out.is_empty() {
+                    Ok("No matches.".to_string())
+                } else {
+                    Ok(out)
+                }
+            }
             _ => bail!("not a memory operation"),
         }
     }
@@ -570,6 +679,125 @@ mod tests {
         assert_eq!(original.read(SegmentId(2), 0)?, "original second");
         let renewed = VcmStore::open(tmp.path(), owner, reopened.refs())?;
         assert_eq!(renewed.read(SegmentId(2), 0)?, "new second");
+        Ok(())
+    }
+
+    fn parse_next_offset(result: &str) -> Option<usize> {
+        let marker = "next offset ";
+        let rest = result.split_once(marker)?.1;
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    }
+
+    fn strip_footer(result: &str) -> &str {
+        match result.rfind("\nBytes ") {
+            Some(i) => &result[..i],
+            None => result,
+        }
+    }
+
+    #[test]
+    fn mem_read_chains_japanese_data_by_next_offset() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut v = VcmStore::open(tmp.path(), SessionId("owner".into()), vec![])?;
+        let data = format!("{}{}", "日".repeat(7000), "文".repeat(7000));
+        let (id, _) = v.save(HistoryVersion(1), data.as_bytes())?;
+        let mut offset = 0usize;
+        let mut collected = String::new();
+        loop {
+            let result = v.recall("mem_read", &json!({"id": id.0, "offset": offset}))?;
+            let next = parse_next_offset(&result);
+            collected += strip_footer(&result);
+            match next {
+                Some(n) => {
+                    assert!(n > offset, "next offset must advance");
+                    offset = n;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(collected, data);
+        Ok(())
+    }
+
+    #[test]
+    fn mem_read_counts_invalid_utf8_by_original_bytes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut v = VcmStore::open(tmp.path(), SessionId("owner".into()), vec![])?;
+        let (id, _) = v.save(HistoryVersion(1), &vec![0xff; 7000])?;
+        let first = v.recall("mem_read", &json!({"id": id.0, "offset": 0}))?;
+        assert_eq!(parse_next_offset(&first), Some(6000));
+        assert_eq!(strip_footer(&first).chars().count(), CHARS);
+        let second = v.recall("mem_read", &json!({"id": id.0, "offset": 6000}))?;
+        assert_eq!(parse_next_offset(&second), None);
+        assert_eq!(
+            format!("{}{}", strip_footer(&first), strip_footer(&second)),
+            "\u{FFFD}".repeat(7000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mem_read_leading_continuation_bytes_are_not_skipped() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut v = VcmStore::open(tmp.path(), SessionId("owner".into()), vec![])?;
+        let (id, _) = v.save(HistoryVersion(1), &vec![0x80; 7000])?;
+        let first = v.recall("mem_read", &json!({"id": id.0, "offset": 0}))?;
+        assert_eq!(parse_next_offset(&first), Some(6000));
+        assert_eq!(strip_footer(&first).chars().count(), CHARS);
+        let second = v.recall("mem_read", &json!({"id": id.0, "offset": 6000}))?;
+        assert_eq!(parse_next_offset(&second), None);
+        assert_eq!(
+            format!("{}{}", strip_footer(&first), strip_footer(&second)),
+            "\u{FFFD}".repeat(7000)
+        );
+        let mut v2 = VcmStore::open(tmp.path(), SessionId("owner2".into()), vec![])?;
+        let mut data = vec![b'a'];
+        data.extend(vec![0x80; 7000]);
+        let (id2, _) = v2.save(HistoryVersion(1), &data)?;
+        let first2 = v2.recall("mem_read", &json!({"id": id2.0, "offset": 1}))?;
+        assert_eq!(parse_next_offset(&first2), Some(6001));
+        assert_eq!(strip_footer(&first2).chars().count(), CHARS);
+        Ok(())
+    }
+
+    #[test]
+    fn mem_read_mid_char_offset_chains_without_gap_or_duplication() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut v = VcmStore::open(tmp.path(), SessionId("owner".into()), vec![])?;
+        let data = format!("{}{}", "日".repeat(7000), "文".repeat(7000));
+        let (id, _) = v.save(HistoryVersion(1), data.as_bytes())?;
+        let mut offset = 1usize;
+        let mut collected = String::new();
+        loop {
+            let result = v.recall("mem_read", &json!({"id": id.0, "offset": offset}))?;
+            let next = parse_next_offset(&result);
+            collected += strip_footer(&result);
+            match next {
+                Some(n) => {
+                    assert!(n > offset, "next offset must advance");
+                    offset = n;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            collected,
+            format!("{}{}", "日".repeat(6999), "文".repeat(7000))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mem_grep_no_matches_returns_no_matches_via_recall_only() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut v = VcmStore::open(tmp.path(), SessionId("owner".into()), vec![])?;
+        let (id, _) = v.save(HistoryVersion(1), b"hello")?;
+        assert_eq!(
+            v.recall("mem_grep", &json!({"query": "zzz", "id": id.0}))?,
+            "No matches."
+        );
+        assert_eq!(v.grep("zzz", Some(id))?, "");
         Ok(())
     }
 }
