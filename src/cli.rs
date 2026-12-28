@@ -4,13 +4,13 @@ use crate::{
     daemon::{self, Endpoint},
     types::{Effort, Priority},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use rustyline::{Config, Editor, OutputStreamType, error::ReadlineError};
+use rustyline::error::ReadlineError;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -30,7 +30,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod input;
 mod progress;
+use input::{Input, Source};
 use progress::Progress;
 
 pub async fn signal_exit() -> u8 {
@@ -264,9 +266,9 @@ impl Endpoint {
         text: String,
         json_mode: bool,
         contract: bool,
-        terminal: Option<&mut Editor<()>>,
+        live: bool,
     ) -> Result<u8> {
-        let mut progress = terminal.map(Progress::new);
+        let mut progress = live.then(Progress::new);
         let path = format!("/v1/sessions/{id}/messages");
         let mut body = self
             .request(&path, Some(json!({"content":text,"contract":contract})))
@@ -368,6 +370,14 @@ fn input() -> Result<String> {
 fn parse_enum<T: serde::de::DeserializeOwned>(raw: String, flag: &str) -> Result<T> {
     serde_json::from_value::<T>(Value::String(raw))
         .with_context(|| format!("{flag} の値が不正です"))
+}
+
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 pub async fn run(args: Vec<String>) -> Result<u8> {
@@ -500,23 +510,29 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     if !json_mode && !contract {
         eprintln!("soryu --resume {id}")
     }
-    // Why: rustyline writes the prompt to stdout on unsupported terminals, even in stderr mode.
-    let unsupported = env::var("TERM").is_ok_and(|term| {
-        ["dumb", "cons25", "emacs"]
-            .iter()
-            .any(|name| term.eq_ignore_ascii_case(name))
-    });
-    let mut editor = (interactive && io::stderr().is_terminal() && !unsupported).then(|| {
-        let config = Config::builder()
-            .output_stream(OutputStreamType::Stderr)
-            .auto_add_history(true)
-            .history_ignore_space(true)
-            .build();
-        Editor::<()>::with_config(config)
-    });
-    let live = editor.is_some() && !json_mode;
-    if let Some(terminal) = editor.as_mut().filter(|_| live) {
-        eprintln!("{}", progress::hints(terminal));
+    let source = if interactive {
+        match endpoint
+            .api(&format!("/v1/sessions/{id}/input"), None)
+            .await
+            .and_then(|value| serde_json::from_value::<Source>(value).map_err(|e| anyhow!(e)))
+        {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("入力履歴の取得に失敗しました: {}", one_line(&e.to_string()));
+                Source::default()
+            }
+        }
+    } else {
+        Source::default()
+    };
+    let mut input = if interactive {
+        Input::open(&root, source)?
+    } else {
+        None
+    };
+    let live = input.is_some() && !json_mode;
+    if live {
+        eprintln!("{}", progress::hints());
     }
     let mut last = 0;
     loop {
@@ -524,9 +540,9 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             text
         } else {
             const PROMPT: &str = "soryu> ";
-            let text = if let Some(editor) = &mut editor {
-                match editor.readline(PROMPT) {
-                    Ok(text) => text + "\n",
+            let text = if let Some(input) = &mut input {
+                match input.read() {
+                    Ok(text) => text,
                     Err(ReadlineError::Eof) => return Ok(last),
                     Err(ReadlineError::Interrupted) => return Ok(130),
                     Err(err) => return Err(err.into()),
@@ -547,7 +563,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             }
         };
         last = tokio::select! {
-            r=endpoint.message(id,line,json_mode,contract,editor.as_mut().filter(|_| live))=>r?,
+            r=endpoint.message(id,line,json_mode,contract,live)=>r?,
             exit=signal_exit()=>{
                 let cancelled=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
                 if !live || exit != 130 || !matches!(cancelled, Ok(Ok(ref response)) if response["cancelled"] == true) {
