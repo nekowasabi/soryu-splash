@@ -138,6 +138,8 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 | `POST /v1/shutdown` | 新規接続の受け付けを止め、処理中の要求が終わったらデーモンを停止 |
 | `POST /v1/chat/completions` | OpenAI 形式の単発要求。ストリーミング時の使用量は `stream_options.include_usage=true` で取得。ツール呼び出しの実行は呼び出し元が担当 |
 
+`POST /v1/chat/completions` のストリームは `delta.reasoning_content` も逐次返す。セッション API と `--mode json` には流さない。
+
 `require_verification=true` を明示すると、読み取り専用の依頼にも検証を要求する。検証成功後に回答を確定する直前にも作業ツリーの変化を調べる追加照合を行う。通常の CLI では、他の依頼の独立した変更を妨げないため、この追加照合は行わない。
 
 `--effort` は `low`、`medium`、`high`（既定）、`xhigh`。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
@@ -145,6 +147,8 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 `--priority` は `foreground`、`normal`、`background` から選ぶ。新しい通常の対話では `foreground` が既定で、実行中の `background` の推論に一度だけ割り込める。先行処理を待たせたくないときは `soryu --priority normal` を使う。`-p`、`--mode json`、標準入力からの一括実行と API の既定は `normal`。`--resume` では作成時の優先度を維持する。
 
 `--mode json` とセッションのイベントでは、`tool_start` の `data.verify` が検証指定の有無、`tool_end` の `data.verified` がその時点の検証状態を表す。読み取り専用の確認でも、先に行った検証の結果が残ることがある。個々の操作の成否は `tool_end` の `data.code` を見る。子タスクの処理でエラーが発生した場合も `child_end` を通知する。
+
+履歴は 190,000 トークン以上、または 64,000 トークン以上かつ直近8ターンの入力処理時間の割合が25%を超えたときに再構成する。その前に引き継ぎ要約（結論・変更ファイル・棄却した仮説・記録番号）を作り、作れなければ要約なしで再構成して前回のメモを残す。`--mode json` の `memory_rebuild` イベントで `reason` と `handoff` の結果を確認できる。
 
 [旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `high` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
 

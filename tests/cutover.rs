@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use axum::{Json, Router, routing::post};
 use base64::Engine;
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, client::conn::http1};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -10,9 +14,10 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     time::{sleep, timeout},
 };
+use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_soryu");
@@ -154,6 +159,50 @@ impl Fixture {
             let usage=json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5}});
             format!("data: {chunk}\n\ndata: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
         }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Ok(())
+    }
+    fn upstream_reasoning(&self) -> Result<()> {
+        let listener = UnixListener::bind(&self.splash)?;
+        let gate = self._tmp.path().to_path_buf();
+        let app = Router::new()
+            // Why: Replying before reading the body closes the socket mid-write and fails the client with EPIPE.
+            .route(
+                "/v1/chat/completions/count_tokens",
+                post(|_: axum::body::Bytes| async { Json(json!({"input_tokens":100})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(_body): Json<Value>| async move {
+                    let gate = gate.clone();
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    tokio::spawn(async move {
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\"}}]}\n\n".to_owned(),
+                        );
+                        while !gate.join("release-reasoning").exists() {
+                            sleep(Duration::from_millis(10)).await;
+                        }
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"second\"}}]}\n\n".to_owned(),
+                        );
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n".to_owned(),
+                        );
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"prompt_ms\":1,\"predicted_ms\":5}}\n\n".to_owned(),
+                        );
+                        let _ = tx.send(
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n".to_owned(),
+                        );
+                        let _ = tx.send("data: [DONE]\n\n".to_owned());
+                    });
+                    axum::body::Body::from_stream(
+                        UnboundedReceiverStream::new(rx)
+                            .map(|line| Ok::<_, std::io::Error>(Bytes::from(line))),
+                    )
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Ok(())
     }
@@ -1117,6 +1166,84 @@ async fn print_priority_is_forwarded_to_upstream() -> Result<()> {
         );
         assert_eq!(String::from_utf8(out.stdout)?.trim(), want);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_stream_delivers_reasoning_sequentially() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream_reasoning()?;
+    f.start().await?;
+    let stream = UnixStream::connect(&f.socket).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let body = json!({"messages":[{"role":"user","content":"reasoning gate"}],"stream":true,"stream_options":{"include_usage":false}});
+    let payload = serde_json::to_vec(&body)?;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Host", "localhost")
+        .header("Authorization", format!("Bearer {}", "s".repeat(40)))
+        .header("Content-Type", "application/json")
+        .header("Connection", "close")
+        .body(Full::new(Bytes::from(payload)))?;
+    let response = sender.send_request(request).await?;
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body_stream = response.into_body();
+    let mut buf = BytesMut::new();
+    let mut chunks: Vec<Value> = Vec::new();
+    let mut released = false;
+    while let Some(frame) = timeout(Duration::from_secs(10), body_stream.frame()).await? {
+        let frame = frame?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        buf.extend_from_slice(data);
+        while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+            let line = buf.split_to(i + 1);
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            if data.trim_ascii() == b"[DONE]" {
+                chunks.push(json!({"done":true}));
+                break;
+            }
+            let chunk: Value = serde_json::from_slice(data)?;
+            chunks.push(chunk);
+            if !released
+                && chunks
+                    .last()
+                    .is_some_and(|c| c["choices"][0]["delta"]["reasoning_content"] == "first")
+            {
+                // Why: The first reasoning chunk must arrive while the upstream is still gated, so release only after it is observed.
+                fs::File::create(f._tmp.path().join("release-reasoning"))?;
+                released = true;
+            }
+        }
+        if chunks.iter().any(|c| c["done"] == true) {
+            break;
+        }
+    }
+    assert!(
+        released,
+        "first reasoning chunk did not arrive before release"
+    );
+    let relevant: Vec<Value> = chunks
+        .iter()
+        .filter_map(|c| {
+            let delta = &c["choices"][0]["delta"];
+            if delta["reasoning_content"].is_string() {
+                Some(json!(delta["reasoning_content"]))
+            } else if delta["content"].is_string() {
+                Some(json!(delta["content"]))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(relevant, [json!("first"), json!("second"), json!("answer")]);
     Ok(())
 }
 

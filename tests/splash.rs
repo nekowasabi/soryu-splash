@@ -136,3 +136,45 @@ async fn incomplete_and_error_events_never_commit() {
         assert_eq!(kinds, ["text", "incomplete"]);
     }
 }
+
+#[tokio::test]
+async fn reasoning_deltas_arrive_in_order_before_text() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let responder = tokio::spawn(async move {
+        let (mut c, _) = receive(&sock).await;
+        let data = concat!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"second\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"third\",\"content\":\"answer\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"prompt_ms\":2,\"predicted_ms\":5}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        c.write_all(data.as_bytes()).await.unwrap();
+    });
+    let mut events = Vec::new();
+    let mut observe = |e: soryu::splash::Event| events.push((e.kind, e.data));
+    let reply = client
+        .infer(body, &mut turn, &CancellationToken::new(), &mut observe)
+        .await
+        .unwrap();
+    responder.await.unwrap();
+    // Why: The purpose is the order of reasoning and text, so only those events are compared; a successful infer also emits a usage event.
+    let relevant: Vec<(&str, Value)> = events
+        .iter()
+        .filter(|(kind, _)| matches!(*kind, "reasoning" | "text"))
+        .map(|(kind, data)| (*kind, data.clone()))
+        .collect();
+    assert_eq!(
+        relevant,
+        [
+            ("reasoning", json!("first")),
+            ("reasoning", json!("second")),
+            ("reasoning", json!("third")),
+            ("text", json!("answer")),
+        ]
+    );
+    assert_eq!(reply.message["reasoning_content"], "firstsecondthird");
+    assert_eq!(reply.message["content"], "answer");
+}

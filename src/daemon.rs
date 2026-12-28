@@ -740,11 +740,15 @@ async fn completion(
         let _ = sender.send(chunk(json!({"role":"assistant"}), Value::Null));
     }
     let mut send = |e: crate::splash::Event| {
-        if let Some(sender) = tx
-            && e.kind == "text"
-        {
-            let _ = sender.send(chunk(json!({"content":e.data}), Value::Null));
-        }
+        let Some(sender) = tx else { return };
+        let key = match e.kind {
+            "text" => "content",
+            "reasoning" => "reasoning_content",
+            _ => return,
+        };
+        let mut delta = serde_json::Map::new();
+        delta.insert(key.into(), e.data);
+        let _ = sender.send(chunk(Value::Object(delta), Value::Null));
     };
     let include = body["stream_options"]["include_usage"] == true;
     let reply = s

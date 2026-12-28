@@ -22,6 +22,13 @@ use tokio_util::sync::CancellationToken;
 
 mod inspections;
 use inspections::{REPEAT_INSTRUCTION, compact_repeat};
+// Why: Reserve headroom so a summary request can be appended to the counted body without overflowing the window.
+const HANDOFF_HEADROOM: u32 = 4096;
+const SUMMARY_MAX_TOKENS: u32 = 2048;
+const SUMMARY_THINKING_BUDGET: u32 = 1024;
+// Why: Prompt-heavy turns predict little, so rebuild early before the window fills.
+const PROMPT_RATIO_TOKENS: u32 = 64_000;
+const PROMPT_RATIO_SAMPLES: usize = 8;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +51,9 @@ pub struct History {
     guard: ActionLoopGuard,
     todos: Value,
     turn: u64,
+    // Why: Saved sessions predate this field, so restore them with an empty sample window.
+    #[serde(default)]
+    recent_timings: Vec<(u64, u64)>,
 }
 impl History {
     pub fn new(id: SessionId, salt: String, messages: Vec<Value>) -> Self {
@@ -59,6 +69,7 @@ impl History {
             guard: ActionLoopGuard::default(),
             todos: Value::Null,
             turn: 0,
+            recent_timings: Vec::new(),
         }
     }
     fn request(&self, defs: &[Value], penalty: bool) -> Value {
@@ -68,6 +79,7 @@ impl History {
             if let Some(obj) = m.as_object_mut() {
                 obj.remove("internal");
                 obj.remove("tool_notes");
+                obj.remove("handoff_note");
             }
         }
         let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
@@ -91,6 +103,41 @@ impl History {
             self.instruct(REPEAT_INSTRUCTION);
         }
         self.messages.push(json!({"role":role,"content":text}));
+    }
+    fn record_timings(&mut self, timings: &Value) {
+        // Why: Only numeric timings are comparable; a missing or non-numeric pair must not count as a sample.
+        let (Some(prompt), Some(predicted)) = (
+            timings["prompt_ms"].as_f64(),
+            timings["predicted_ms"].as_f64(),
+        ) else {
+            return;
+        };
+        if prompt < 0.0 || predicted < 0.0 {
+            return;
+        }
+        self.recent_timings.push((prompt as u64, predicted as u64));
+        if self.recent_timings.len() > PROMPT_RATIO_SAMPLES {
+            self.recent_timings
+                .drain(0..self.recent_timings.len() - PROMPT_RATIO_SAMPLES);
+        }
+    }
+    fn clear_timings(&mut self) {
+        // Why: A rebuild resets the sample window so the next prefill does not fire again immediately.
+        self.recent_timings.clear();
+    }
+    fn prompt_ratio_trigger(&self, tokens: u32) -> bool {
+        if self.recent_timings.len() < PROMPT_RATIO_SAMPLES || tokens < PROMPT_RATIO_TOKENS {
+            return false;
+        }
+        let (prompt, predicted) = self
+            .recent_timings
+            .iter()
+            .fold((0u128, 0u128), |(p, d), (a, b)| {
+                (p + u128::from(*a), d + u128::from(*b))
+            });
+        let total = prompt + predicted;
+        // Why: Exactly 25% is not a trigger, and an empty total has no ratio.
+        total != 0 && prompt * 4 > total
     }
     fn repeats_inspection(&self, text: &str) -> bool {
         let mut inspected = false;
@@ -129,6 +176,8 @@ impl Snapshot {
         let mut history = self.history.clone();
         history.id = id.clone();
         history.guard = ActionLoopGuard::default();
+        // Why: A fork starts a fresh sample window so it does not inherit a pending early rebuild.
+        history.clear_timings();
         Ok(Self {
             history,
             memory: self.memory.fork(id, version)?,
@@ -213,23 +262,129 @@ impl<B: InferenceBackend> Agent<B> {
         }
     }
 
+    async fn count_with_cancel(&self, body: &Value, cancel: &CancellationToken) -> Result<u32> {
+        Ok(tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("cancelled"),
+            result = self.backend.count(body) => result?,
+        })
+    }
+
+    async fn try_handoff(
+        &self,
+        h: &History,
+        body: &Value,
+        tokens: u32,
+        cancel: &CancellationToken,
+        turn: &TurnEnvelope,
+    ) -> Result<(Option<String>, Value, Value, String, Value)> {
+        let mut summary_body = body.clone();
+        summary_body["messages"].as_array_mut().context("invalid summary body")?.push(json!({
+            "role": "user",
+            "content": "Summarize the current work as a handoff note for the next turn. Do not call any tools and do not answer the unfinished request. Write only these four items concisely: (1) confirmed facts and current work state; (2) changed files and their intent; (3) hypotheses tried and discarded and the reason for failure, so they are not retried; (4) tool result numbers (#N) to consult and the next step. If a previous handoff note exists, include any of its content that is still valid."
+        }));
+        summary_body["max_tokens"] = json!(SUMMARY_MAX_TOKENS);
+        summary_body["thinking_token_budget"] = json!(SUMMARY_THINKING_BUDGET);
+        let mut summary_turn =
+            TurnEnvelope::new(h.id.clone(), h.version, turn.turn_id, h.salt.clone());
+        let summary_result = self
+            .infer_turn(
+                cancel,
+                h.priority,
+                SUMMARY_MAX_TOKENS,
+                &mut summary_turn,
+                &mut |_| {},
+                async move { Ok::<_, anyhow::Error>((summary_body, tokens)) },
+            )
+            .await;
+        match summary_result {
+            Ok(reply)
+                if reply.finish_reason == "stop"
+                    && reply.calls.is_empty()
+                    && reply.message["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()) =>
+            {
+                Ok((
+                    Some(
+                        reply.message["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                    reply.usage,
+                    reply.timings,
+                    "ok".to_owned(),
+                    Value::Null,
+                ))
+            }
+            Ok(reply) => Ok((
+                None,
+                reply.usage,
+                reply.timings,
+                reply.finish_reason.clone(),
+                Value::Null,
+            )),
+            Err(e) if cancel.is_cancelled() => Err(e),
+            Err(e) => Ok((
+                None,
+                Value::Null,
+                Value::Null,
+                "error".to_owned(),
+                json!(e.to_string()),
+            )),
+        }
+    }
+
     pub(crate) async fn prepare(
         &self,
         h: &mut History,
         defs: &[Value],
         penalty: bool,
+        cancel: &CancellationToken,
+        turn: &mut TurnEnvelope,
+        observer: &mut Observer<'_>,
     ) -> Result<(Value, u32)> {
         let mut body = h.request(defs, penalty);
-        let mut tokens = self.backend.count(&body).await?;
-        if tokens >= HIGH_WATER {
-            WorkingMemory::rebuild(&mut h.messages, &h.todos);
+        let mut tokens = self.count_with_cancel(&body, cancel).await?;
+        // Why: High water takes priority over the early prompt-ratio trigger.
+        let reason = if tokens >= HIGH_WATER {
+            Some("high_water")
+        } else if h.prompt_ratio_trigger(tokens) {
+            Some("prompt_ratio")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if h.messages.len() > 2 {
+                let (handoff, usage, timings, handoff_reason, error) =
+                    if u64::from(tokens) + u64::from(HANDOFF_HEADROOM) <= u64::from(WINDOW) {
+                        self.try_handoff(h, &body, tokens, cancel, turn).await?
+                    } else {
+                        (
+                            None,
+                            Value::Null,
+                            Value::Null,
+                            "window".to_owned(),
+                            Value::Null,
+                        )
+                    };
+                h.clear_timings();
+                WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, handoff.as_deref());
+                emit(
+                    turn,
+                    observer,
+                    "memory_rebuild",
+                    json!({"reason": reason, "handoff": handoff_reason, "usage": usage, "timings": timings, "error": error}),
+                );
+            }
             body = h.request(defs, penalty);
-            tokens = self.backend.count(&body).await?;
+            tokens = self.count_with_cancel(&body, cancel).await?;
             if tokens > WINDOW - OUTPUT && h.messages.len() > 4 {
                 // Why: Only intervening requests are optional between the system/goal and latest request/summary.
                 h.messages.drain(2..h.messages.len() - 2);
                 body = h.request(defs, penalty);
-                tokens = self.backend.count(&body).await?;
+                tokens = self.count_with_cancel(&body, cancel).await?;
             }
         }
         ensure!(
@@ -312,6 +467,9 @@ impl<B: InferenceBackend> Agent<B> {
                     h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
                 }
             }
+            let prepared = self
+                .prepare(h, &defs, progress.penalty, cancel, &mut turn, observer)
+                .await?;
             let reply = self
                 .infer_turn(
                     cancel,
@@ -319,7 +477,7 @@ impl<B: InferenceBackend> Agent<B> {
                     OUTPUT,
                     &mut turn,
                     observer,
-                    self.prepare(h, &defs, progress.penalty),
+                    async move { Ok::<_, anyhow::Error>(prepared) },
                 )
                 .await;
             let reply = match reply {
@@ -331,6 +489,7 @@ impl<B: InferenceBackend> Agent<B> {
                     progress.rebuilt = true;
                     progress.penalty = true;
                     WorkingMemory::rebuild(&mut h.messages, &h.todos);
+                    h.clear_timings();
                     h.instruct("Do not reproduce long sequences. Inspect the workspace and use a program to derive the answer. No interrupted tool call was executed.");
                     emit(
                         &mut turn,
@@ -343,6 +502,8 @@ impl<B: InferenceBackend> Agent<B> {
                 }
                 r => r?,
             };
+            // Why: Only the main inference counts toward the early trigger; summary inferences are handled inside prepare.
+            h.record_timings(&reply.timings);
             h.retain_interventions(&turn);
             if matches!(reply.finish_reason.as_str(), "empty" | "invalid_tool") {
                 progress.invalid += 1;
@@ -517,7 +678,7 @@ impl Progress {
             && h.guard.share_read(h.turn, name, args, tree, id)
         {
             digest = Some(tree.to_owned());
-        } else if read || name == "bash" {
+        } else if read || name == "bash" || matches!(name, "edit" | "write") {
             let tree = workspace_digest(executor).await?;
             if read {
                 *read_tree = Some(tree.clone());
