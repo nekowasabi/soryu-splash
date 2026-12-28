@@ -64,6 +64,7 @@ impl InferenceBackend for Probe {
                 usage: json!({"summary": true}),
                 timings: json!({"summary": true}),
                 metrics: Value::Null,
+                continuation: None,
             });
         }
         if action == "empty" {
@@ -74,6 +75,7 @@ impl InferenceBackend for Probe {
                 usage: Value::Null,
                 timings,
                 metrics: Value::Null,
+                continuation: None,
             });
         }
         if action == "length" {
@@ -84,6 +86,7 @@ impl InferenceBackend for Probe {
                 usage: Value::Null,
                 timings,
                 metrics: Value::Null,
+                continuation: None,
             });
         }
         if action == "error" {
@@ -104,6 +107,18 @@ impl InferenceBackend for Probe {
                 usage: Value::Null,
                 timings,
                 metrics: Value::Null,
+                continuation: None,
+            });
+        }
+        if action == "length" {
+            return Ok(Reply {
+                message: json!({"role":"assistant","content":"truncated"}),
+                calls: vec![],
+                finish_reason: "length".into(),
+                usage: Value::Null,
+                timings: Value::Null,
+                metrics: Value::Null,
+                continuation: None,
             });
         }
         let mut wire = Vec::new();
@@ -210,6 +225,7 @@ impl InferenceBackend for Probe {
             usage: Value::Null,
             timings,
             metrics: Value::Null,
+            continuation: None,
         })
     }
 }
@@ -1395,5 +1411,31 @@ async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() 
             }
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_twice_returns_partial_with_split_instruction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "length"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    let sent = agent.backend.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["repetition_penalty"], 1.08);
+    assert!(
+        sent[1]["messages"]
+            .to_string()
+            .contains("Output was truncated. Break the next action into smaller steps.")
+    );
     Ok(())
 }
