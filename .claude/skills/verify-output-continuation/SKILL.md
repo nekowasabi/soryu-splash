@@ -22,7 +22,7 @@ cargo test --test splash
 
 ## モデルと実装の対応
 
-`src/splash.rs` の `Splash::infer` のループを写す。`continuations` は継続回数、`attempt_id` は介入回数、`attached` は直前の要求に continuation が付いていたか、`phase` は実行中・返却・失敗である。`Complete` は完了、`LengthWithContinuation`・`LengthNoContinuation`・`LengthWindowOverflow` は列あり・列なし・窓に収まらない、`GuardRetry`・`GuardFail` は介入の再試行と3回目で失敗である。終端の確認は、実行中が継続回数と介入回数の上限で有界で、返却・失敗から出る動作がないこととしてモデルに書く。
+`src/splash.rs` の `Splash::infer` のループを写す。`continuations` は継続回数、`attempt_id` は介入回数、`attached` は直前の要求に continuation が付いていたか、`phase` は実行中・返却・失敗である。`Complete` は完了、`LengthWithContinuation`・`LengthNoContinuation`・`LengthWindowOverflow` は列あり・列なし・窓に収まらない、`GuardRetry`・`GuardFail` は介入の再試行と3回目で失敗である。`ContinuationRejected` は継続要求中（`attached = TRUE`）に拒否されて直前の `length` 応答で返却（`phase' = "returned"`）される遷移で、実装では HTTP 4xx（408 を除く）・出力開始前の `invalid_request_error` のみが対象で、`incomplete` イベントを出さない。終端の確認は、実行中が継続回数と介入回数の上限で有界で、返却・失敗から出る動作がないこととしてモデルに書く。
 
 ## 範囲外
 

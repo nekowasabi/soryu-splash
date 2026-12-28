@@ -1,5 +1,5 @@
 use crate::{
-    stream_guard::{Reply, StreamGuard, Trip},
+    stream_guard::{InvalidRequestError, Reply, StreamGuard, Trip},
     types::TurnEnvelope,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +17,22 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const CHAT: &str = "/v1/chat/completions";
+// Why: Instead of matching the HTTP error message text, carry the status code
+// as a typed error so a continuation rejection can be distinguished from
+// timeouts, 5xx failures and disconnects. Reason: string matching would
+// conflate 408/504 and server errors with client rejections.
+#[derive(Debug)]
+pub struct HttpClientError {
+    pub code: StatusCode,
+    pub message: String,
+}
+impl std::fmt::Display for HttpClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Splash HTTP {}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for HttpClientError {}
+
 #[derive(Debug)]
 pub struct RepeatedGeneration;
 impl std::fmt::Display for RepeatedGeneration {
@@ -127,7 +143,7 @@ impl Splash {
                 {
                     msg = String::from_utf8_lossy(&bytes[..bytes.len().min(500)]).into_owned();
                 }
-                bail!("Splash HTTP {code}: {msg}")
+                return Err(anyhow::Error::new(HttpClientError { code, message: msg }));
             }
             return Ok(exchange);
         }
@@ -295,6 +311,18 @@ pub fn intervene(body: &mut Value, note: &str) -> Result<()> {
     Ok(())
 }
 
+// Why: Instead of matching error text, use typed errors to recognise a
+// continuation rejection. Reason: only HTTP 4xx except 408 and an
+// invalid_request_error before output are rejections; timeouts, 5xx,
+// disconnects and later SSE errors must not fall back.
+fn is_continuation_rejection(e: &anyhow::Error) -> bool {
+    if let Some(http) = e.downcast_ref::<HttpClientError>() {
+        return (400..=499).contains(&http.code.as_u16())
+            && http.code != StatusCode::REQUEST_TIMEOUT;
+    }
+    e.downcast_ref::<InvalidRequestError>().is_some()
+}
+
 impl InferenceBackend for Splash {
     async fn count(&self, body: &Value) -> Result<u32> {
         let v = self
@@ -315,6 +343,11 @@ impl InferenceBackend for Splash {
         let mut continuations = 0usize;
         let mut skip = Skip::default();
         let mut deadline = Instant::now() + LIMIT;
+        // Why: Instead of discarding a completed length reply when its
+        // continuation is rejected, keep it so the client can fall back to
+        // the already-sent output. Reason: the continuation request may be
+        // refused after the first reply was already delivered.
+        let mut last_length: Option<Reply> = None;
         loop {
             let result = tokio::select! {
                 biased;
@@ -363,6 +396,7 @@ impl InferenceBackend for Splash {
                                     reasoning: sent("reasoning_content"),
                                     text: sent("content"),
                                 };
+                                last_length = Some(reply.clone());
                                 continuations += 1;
                                 deadline = Instant::now() + LIMIT;
                                 continue;
@@ -374,9 +408,15 @@ impl InferenceBackend for Splash {
                     return Ok(reply);
                 }
                 Ok(Err(t)) => {
+                    // Why: Instead of keeping a previous length reply after a
+                    // guard trip, clear it when intervention removes
+                    // continuation. Reason: GuardRetry sets attached = FALSE,
+                    // so a later non-continuation request must not fall back
+                    // to the stale length reply.
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("continuation");
                     }
+                    last_length = None;
                     if turn.attempt_id as usize >= RETRIES.len() {
                         if t == Trip::Repetition {
                             return Err(RepeatedGeneration.into());
@@ -396,6 +436,18 @@ impl InferenceBackend for Splash {
                     skip = Skip::default();
                 }
                 Err(e) => {
+                    // Why: Instead of reporting a rejected continuation as an
+                    // incomplete turn, return the previous length reply so
+                    // Agent::run can switch to the truncated-output
+                    // instruction. Reason: only a client rejection before new
+                    // output is safe to fall back on; cancellation, timeouts,
+                    // 5xx and disconnects must still fail.
+                    if !cancel.is_cancelled()
+                        && let Some(previous) = &last_length
+                        && is_continuation_rejection(&e)
+                    {
+                        return Ok(previous.clone());
+                    }
                     emit(
                         turn,
                         observer,
