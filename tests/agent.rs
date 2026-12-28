@@ -22,6 +22,7 @@ struct Probe {
     counted: Mutex<Vec<Value>>,
     counts: Mutex<Vec<u32>>,
     script: Mutex<Vec<&'static str>>,
+    timings_queue: Mutex<Vec<Value>>,
 }
 impl InferenceBackend for Probe {
     async fn count(&self, body: &Value) -> Result<u32> {
@@ -31,16 +32,31 @@ impl InferenceBackend for Probe {
     async fn infer(
         &self,
         body: Value,
-        _: &mut TurnEnvelope,
+        turn: &mut TurnEnvelope,
         cancel: &CancellationToken,
-        _: &mut Observer<'_>,
+        observer: &mut Observer<'_>,
     ) -> Result<Reply> {
         self.sent.lock().unwrap().push(body);
         let action = self.script.lock().unwrap().pop().unwrap_or("done");
+        // Why: The default queue is empty, so existing probes keep returning Null timings.
+        let timings = if action == "handoff" {
+            Value::Null
+        } else {
+            self.timings_queue
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or(Value::Null)
+        };
         let mut calls = vec![];
         let mut message =
             json!({"role":"assistant","content":"answer","reasoning_content":"reason"});
         if action == "handoff" {
+            observer(Event {
+                turn: turn.clone(),
+                kind: "text",
+                data: json!({"content": "結論: 原因特定の結論。棄却した仮説: 棄却した仮説。#1 を参照。"}),
+            });
             return Ok(Reply {
                 message: json!({"role":"assistant","content":"結論: 原因特定の結論。棄却した仮説: 棄却した仮説。#1 を参照。","reasoning_content":"reason"}),
                 calls: vec![],
@@ -56,7 +72,7 @@ impl InferenceBackend for Probe {
                 calls: vec![],
                 finish_reason: "empty".into(),
                 usage: Value::Null,
-                timings: Value::Null,
+                timings,
                 metrics: Value::Null,
             });
         }
@@ -66,7 +82,7 @@ impl InferenceBackend for Probe {
                 calls: vec![],
                 finish_reason: "length".into(),
                 usage: Value::Null,
-                timings: Value::Null,
+                timings,
                 metrics: Value::Null,
             });
         }
@@ -86,7 +102,7 @@ impl InferenceBackend for Probe {
                 calls: vec![],
                 finish_reason: "invalid_tool".into(),
                 usage: Value::Null,
-                timings: Value::Null,
+                timings,
                 metrics: Value::Null,
             });
         }
@@ -180,7 +196,7 @@ impl InferenceBackend for Probe {
             .into(),
             calls,
             usage: Value::Null,
-            timings: Value::Null,
+            timings,
             metrics: Value::Null,
         })
     }
@@ -232,6 +248,16 @@ fn setup(script: &[&'static str]) -> (Agent<Probe>, Tools, History) {
         ],
     );
     (a, t, h)
+}
+
+fn set_counts(agent: &Agent<Probe>, desired: Vec<u32>) {
+    *agent.backend.counts.lock().unwrap() = desired.into_iter().rev().collect();
+}
+fn set_timings(agent: &Agent<Probe>, desired: Vec<Value>) {
+    *agent.backend.timings_queue.lock().unwrap() = desired.into_iter().rev().collect();
+}
+fn high_timings(count: usize) -> Vec<Value> {
+    vec![json!({"prompt_ms": 30, "predicted_ms": 10}); count]
 }
 
 #[tokio::test]
@@ -703,6 +729,15 @@ async fn handoff_summary_prefix_matches_the_counted_body_after_a_normal_turn() -
         summary["reasoning_effort"],
         counted_body["reasoning_effort"]
     );
+    let first = &sent[0];
+    let first_messages = first["messages"].as_array().unwrap();
+    assert_eq!(
+        serde_json::to_string(&summary_messages[..first_messages.len()]).unwrap(),
+        serde_json::to_string(&first_messages).unwrap()
+    );
+    assert_eq!(summary["tools"], first["tools"]);
+    assert_eq!(summary["cache_salt"], first["cache_salt"]);
+    assert_eq!(summary["reasoning_effort"], first["reasoning_effort"]);
     assert_eq!(summary_messages.len(), counted_messages.len() + 1);
     assert!(
         summary_messages.last().unwrap()["content"]
@@ -879,6 +914,7 @@ async fn summary_text_does_not_leak_to_the_observer() -> Result<()> {
             .iter()
             .any(|e| e.data.to_string().contains("原因特定の結論"))
     );
+    assert!(!events.iter().any(|e| e.kind == "text"));
     let rebuilds: Vec<_> = events
         .iter()
         .filter(|e| e.kind == "memory_rebuild")
@@ -889,6 +925,207 @@ async fn summary_text_does_not_leak_to_the_observer() -> Result<()> {
     assert_eq!(rebuilds[0].data["timings"], json!({"summary": true}));
     Ok(())
 }
+
+#[tokio::test]
+async fn prompt_ratio_fires_after_eight_high_ratio_turns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[
+        "read", "read", "read", "read", "read", "read", "read", "read", "handoff", "done",
+    ]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    let mut counts = vec![64_000; 9];
+    counts.push(1000);
+    set_counts(&agent, counts);
+    set_timings(&agent, high_timings(9));
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    let sent = agent.backend.sent.lock().unwrap();
+    assert_eq!(sent.len(), 10);
+    let rebuilds: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "memory_rebuild")
+        .collect();
+    assert_eq!(rebuilds.len(), 1);
+    assert_eq!(rebuilds[0].data["reason"], json!("prompt_ratio"));
+    assert_eq!(rebuilds[0].data["handoff"], json!("ok"));
+    let main = sent[9].to_string();
+    assert!(main.contains("原因特定の結論"));
+    assert!(main.contains("棄却した仮説"));
+    assert!(main.contains("#1"));
+    Ok(())
+}
+#[tokio::test]
+async fn prompt_ratio_does_not_fire_below_64000_tokens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[
+        "read", "read", "read", "read", "read", "read", "read", "read", "done",
+    ]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    set_counts(&agent, vec![63_999; 9]);
+    set_timings(&agent, high_timings(9));
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 9);
+    assert!(!events.iter().any(|e| e.kind == "memory_rebuild"));
+    Ok(())
+}
+#[tokio::test]
+async fn prompt_ratio_does_not_fire_at_exactly_25_percent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[
+        "read", "read", "read", "read", "read", "read", "read", "read", "done",
+    ]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    set_counts(&agent, vec![64_000; 9]);
+    set_timings(
+        &agent,
+        vec![json!({"prompt_ms": 25, "predicted_ms": 75}); 9],
+    );
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 9);
+    assert!(!events.iter().any(|e| e.kind == "memory_rebuild"));
+    Ok(())
+}
+#[tokio::test]
+async fn prompt_ratio_does_not_fire_with_seven_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[
+        "read", "read", "read", "read", "read", "read", "read", "done",
+    ]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    set_counts(&agent, vec![64_000; 8]);
+    set_timings(&agent, high_timings(8));
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 8);
+    assert!(!events.iter().any(|e| e.kind == "memory_rebuild"));
+    Ok(())
+}
+#[tokio::test]
+async fn prompt_ratio_does_not_refire_on_the_next_turn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[
+        "read", "read", "read", "read", "read", "read", "read", "read", "handoff", "read", "read",
+        "done",
+    ]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    set_counts(&agent, vec![64_000; 12]);
+    set_timings(&agent, high_timings(11));
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 12);
+    let rebuilds: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "memory_rebuild")
+        .collect();
+    assert_eq!(rebuilds.len(), 1);
+    assert_eq!(rebuilds[0].data["reason"], json!("prompt_ratio"));
+    Ok(())
+}
+#[tokio::test]
+async fn null_timings_do_not_count_toward_prompt_ratio() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, mut h) = setup(&[
+        "read", "read", "read", "read", "read", "read", "read", "read", "done",
+    ]);
+    h.require_verification = false;
+    h.messages
+        .push(json!({"role":"user","content":"earlier request"}));
+    set_counts(&agent, vec![64_000; 9]);
+    let mut timings = high_timings(7);
+    timings.push(Value::Null);
+    timings.push(Value::Null);
+    set_timings(&agent, timings);
+    let mut events: Vec<Event> = Vec::new();
+    let mut observer = |e: Event| events.push(e);
+    agent
+        .run(
+            &Session::new(h, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut observer,
+        )
+        .await?;
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 9);
+    assert!(!events.iter().any(|e| e.kind == "memory_rebuild"));
+    Ok(())
+}
+#[tokio::test]
+async fn history_restores_without_recent_timings_field() -> Result<()> {
+    let h = History::new(
+        SessionId("test".into()),
+        "scope".into(),
+        vec![
+            json!({"role":"system","content":"sys"}),
+            json!({"role":"user","content":"goal"}),
+        ],
+    );
+    let mut value = serde_json::to_value(&h)?;
+    value.as_object_mut().unwrap().remove("recent_timings");
+    let restored: History = serde_json::from_value(value)?;
+    assert_eq!(restored.id, h.id);
+    assert_eq!(restored.salt, h.salt);
+    assert_eq!(restored.messages, h.messages);
+    Ok(())
+}
+
 #[tokio::test]
 async fn same_session_serialized_and_fork_version_checked() -> Result<()> {
     let d = tempfile::tempdir()?;
