@@ -34,95 +34,6 @@ fn directory(root: &Path, id: &SessionId) -> Result<PathBuf> {
     Ok(root.join(&id.0))
 }
 
-// Why: Skipping continuation bytes only makes sense inside a valid multi-byte character; a leading continuation byte is invalid data and must become a replacement character.
-fn skip_mid_char(data: &[u8], offset: usize) -> usize {
-    if offset == 0 || offset >= data.len() {
-        return offset;
-    }
-    for back in 1..=3 {
-        if back > offset {
-            break;
-        }
-        let j = offset - back;
-        if (0xc2..=0xf4).contains(&data[j]) {
-            let (_, next) = decode_char(data, j);
-            if next > offset {
-                return next;
-            }
-        }
-    }
-    offset
-}
-
-// Why: Lossy decoding loses the original byte position, so decode one character at a time to keep the next offset on the source bytes.
-fn decode_char(data: &[u8], i: usize) -> (char, usize) {
-    let b = data[i];
-    if b == 0 {
-        return ('\u{FFFD}', i + 1);
-    }
-    if b < 0x80 {
-        return (b as char, i + 1);
-    }
-    let cont = |j: usize| -> Option<u8> {
-        match data.get(j) {
-            Some(&b) if (0x80..=0xbf).contains(&b) => Some(b),
-            _ => None,
-        }
-    };
-    match b {
-        0xc2..=0xdf => {
-            let Some(b2) = cont(i + 1) else {
-                return ('\u{FFFD}', i + 1);
-            };
-            let cp = ((b as u32 & 0x1f) << 6) | (b2 as u32 & 0x3f);
-            (char::from_u32(cp).unwrap_or('\u{FFFD}'), i + 2)
-        }
-        0xe0..=0xef => {
-            let Some(b2) = cont(i + 1) else {
-                return ('\u{FFFD}', i + 1);
-            };
-            let valid_second = match b {
-                0xe0 => (0xa0..=0xbf).contains(&b2),
-                0xed => (0x80..=0x9f).contains(&b2),
-                _ => true,
-            };
-            let Some(b3) = cont(i + 2) else {
-                return ('\u{FFFD}', i + 1);
-            };
-            if !valid_second {
-                return ('\u{FFFD}', i + 1);
-            }
-            let cp = ((b as u32 & 0x0f) << 12) | ((b2 as u32 & 0x3f) << 6) | (b3 as u32 & 0x3f);
-            (char::from_u32(cp).unwrap_or('\u{FFFD}'), i + 3)
-        }
-        0xf0..=0xf4 => {
-            let Some(b2) = cont(i + 1) else {
-                return ('\u{FFFD}', i + 1);
-            };
-            let valid_second = match b {
-                0xf0 => (0x90..=0xbf).contains(&b2),
-                0xf4 => (0x80..=0x8f).contains(&b2),
-                _ => true,
-            };
-            let Some(b3) = cont(i + 2) else {
-                return ('\u{FFFD}', i + 1);
-            };
-            let Some(b4) = cont(i + 3) else {
-                return ('\u{FFFD}', i + 1);
-            };
-            if !valid_second {
-                return ('\u{FFFD}', i + 1);
-            }
-            let cp = ((b as u32 & 0x07) << 18)
-                | ((b2 as u32 & 0x3f) << 12)
-                | ((b3 as u32 & 0x3f) << 6)
-                | (b4 as u32 & 0x3f);
-            (char::from_u32(cp).unwrap_or('\u{FFFD}'), i + 4)
-        }
-        _ => ('\u{FFFD}', i + 1),
-    }
-}
-
 #[derive(Clone)]
 pub struct VcmStore {
     root: PathBuf,
@@ -212,15 +123,31 @@ impl VcmStore {
     fn read_range(&self, id: SegmentId, offset: usize) -> Result<(String, usize, usize, usize)> {
         let data = self.get(id)?;
         ensure!(offset <= data.len(), "offset out of range");
-        let start = skip_mid_char(data, offset);
-        let mut text = String::new();
-        let mut end = start;
-        let mut count = 0;
-        while end < data.len() && count < CHARS {
-            let (ch, next) = decode_char(data, end);
-            text.push(ch);
-            end = next;
-            count += 1;
+        let start = (1..=3)
+            .find_map(|back| {
+                // Why: An offset inside a valid character starts at the next one, without a replacement character.
+                let from = offset.checked_sub(back)?;
+                let near = &data[from..data.len().min(from + 4)];
+                let ch = near.utf8_chunks().next()?.valid().chars().next()?;
+                (back < ch.len_utf8()).then(|| from + ch.len_utf8())
+            })
+            .unwrap_or(offset);
+        // Why: Count source bytes, because lossy text no longer maps back to them.
+        let (mut text, mut end, mut left) = (String::new(), start, CHARS);
+        for chunk in data[start..data.len().min(start + 4 * CHARS)].utf8_chunks() {
+            for ch in chunk.valid().chars().take(left) {
+                text.push(if ch == '\0' { '\u{FFFD}' } else { ch });
+                end += ch.len_utf8();
+                left -= 1;
+            }
+            if left > 0 && !chunk.invalid().is_empty() {
+                text.push('\u{FFFD}');
+                end += chunk.invalid().len();
+                left -= 1;
+            }
+            if left == 0 {
+                break;
+            }
         }
         Ok((text, start, end, data.len()))
     }
