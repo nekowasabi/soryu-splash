@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 pub const CAP: u64 = 64 * 1024 * 1024;
@@ -183,19 +184,33 @@ pub(crate) fn captured(mut file: fs::File, limit: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn command(mut command: Command) -> Result<ToolOutput> {
+fn command(mut command: Command, limit: u64) -> Result<ToolOutput> {
     // Why: Instead of waiting for pipe EOF, use files so a background grandchild cannot block completion.
     let out = tempfile::tempfile()?;
     let err = tempfile::tempfile()?;
-    let status = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
-        .status()?;
+        .spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait()));
+    // Why: Leave a timed-out child running so the launcher can still find and kill its whole tree.
+    let status = rx
+        .recv_timeout(Duration::from_secs(limit))
+        .ok()
+        .transpose()?;
+    let mut stderr = String::from_utf8_lossy(&captured(err, CAP)?).into_owned();
+    if status.is_none() {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("command timed out after {limit} s"));
+    }
     Ok(ToolOutput {
-        code: status.code().unwrap_or(1),
+        code: status.map_or(124, |s| s.code().unwrap_or(1)),
         stdout: String::from_utf8_lossy(&captured(out, CAP)?).into_owned(),
-        stderr: String::from_utf8_lossy(&captured(err, CAP)?).into_owned(),
+        stderr,
         read_only: false,
     })
 }
@@ -245,7 +260,7 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
                 cmd.args(["--files", "--glob", arg(a, "pattern")?]);
             }
             cmd.arg("--").arg(path);
-            return command(cmd);
+            return command(cmd, seconds(a));
         }
         "bash" => {
             let mut cmd = Command::new("/bin/bash");
@@ -260,7 +275,7 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
                 script
             };
             cmd.arg(script);
-            return command(cmd);
+            return command(cmd, seconds(a));
         }
         "todolist" => serde_json::to_string(&a["todos"])?,
         "_digest" => crate::action_guard::digest()?,
@@ -283,12 +298,16 @@ pub fn worker() -> Result<()> {
         let mut cmd = Command::new("git");
         cmd.args(["-c", "core.fsmonitor=false"])
             .args(serde_json::from_value::<Vec<String>>(argv.clone())?);
-        command(cmd)
+        command(cmd, 120)
     } else {
         local(arg(&req, "name")?, &req["arguments"])
     }
     .unwrap_or_else(ToolOutput::failure);
-    serde_json::to_writer(std::io::stdout().lock(), &output)?;
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &output)?;
+    stdout.flush()?;
+    // Why: A timed-out child is still ours; exiting first would orphan its tree before the launcher kills it.
+    unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
     Ok(())
 }
 
@@ -371,6 +390,74 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn command_timeout_keeps_partial_output_and_normal_exit_is_immediate() -> Result<()> {
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "printf 'before\\n'; sleep 10",
+        ]);
+        let timed = command(cmd, 1)?;
+        assert_eq!(timed.code, 124, "{timed:?}");
+        assert!(timed.stdout.contains("before"), "{timed:?}");
+        assert!(
+            timed.stderr.ends_with("command timed out after 1 s"),
+            "{timed:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(4));
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "printf 'hello\\n'"]);
+        let ok = command(cmd, 1)?;
+        assert_eq!(ok.code, 0, "{ok:?}");
+        assert!(ok.stdout.contains("hello"), "{ok:?}");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn command_timeout_inserts_newline_before_timeout_message_and_handles_empty_output()
+    -> Result<()> {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "printf 'x' >&2; sleep 10"]);
+        let timed = command(cmd, 1)?;
+        assert_eq!(timed.code, 124, "{timed:?}");
+        assert_eq!(timed.stderr, "x\ncommand timed out after 1 s", "{timed:?}");
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "sleep 10"]);
+        let empty = command(cmd, 1)?;
+        assert_eq!(empty.code, 124, "{empty:?}");
+        assert!(empty.stdout.is_empty(), "{empty:?}");
+        assert_eq!(empty.stderr, "command timed out after 1 s", "{empty:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn grep_and_glob_use_seconds_for_their_timeout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("a.txt"), "needle\n")?;
+        let start = std::time::Instant::now();
+        let found = local(
+            "grep",
+            &json!({"pattern": "needle", "path": dir.path().display().to_string(), "timeout": 1}),
+        )?;
+        assert_eq!(found.code, 0, "{found:?}");
+        assert!(found.stdout.contains("needle"), "{found:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        let start = std::time::Instant::now();
+        let listed = local(
+            "glob",
+            &json!({"pattern": "a*", "path": dir.path().display().to_string()}),
+        )?;
+        assert_eq!(listed.code, 0, "{listed:?}");
+        assert!(listed.stdout.contains("a.txt"), "{listed:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
         Ok(())
     }
 }

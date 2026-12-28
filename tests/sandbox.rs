@@ -246,6 +246,24 @@ async fn timeout_with_grandchild_and_held_output() -> Result<()> {
 }
 
 #[tokio::test]
+async fn timeout_preserves_partial_output() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ex = executor(tmp.path(), false)?;
+    let start = Instant::now();
+    let r = ex
+        .execute(
+            "bash",
+            &json!({"command": "printf 'before\\n'; sleep 10", "timeout": 1}),
+        )
+        .await?;
+    assert_eq!(r.code, 124, "{r:?}");
+    assert!(r.stdout.contains("before"), "{r:?}");
+    assert!(r.stderr.ends_with("command timed out after 1 s"), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    Ok(())
+}
+
+#[tokio::test]
 async fn realpath_queue_serializes_mutations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let work = dir.path().join("repo");

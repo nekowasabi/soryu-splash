@@ -343,6 +343,7 @@ impl LocalSandboxExecutor {
             r#"(version 1)
         (deny default)
         (allow process-exec process-fork sysctl-read file-read-metadata)
+        (allow signal (target same-sandbox))
         (allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/System/Library")
           (subpath "/Applications/Xcode.app/Contents/Developer")
           (subpath "/Library/Developer/CommandLineTools") (literal "/private/var/db/xcode_select_link")
@@ -530,16 +531,22 @@ impl LocalSandboxExecutor {
                 "read" | "edit" | "write" | "ls" | "todolist" | "_digest" | "_project_skills"
             ),
         };
-        let result = timeout(Duration::from_secs(seconds(args)), child.wait()).await;
+        // Why: The boxed tool stops at the limit itself; the extra seconds let it write its partial output.
+        let result = timeout(Duration::from_secs(seconds(args) + 2), child.wait()).await;
         drop(group);
         let Ok(status) = result else {
             let _ = child.kill().await;
-            return Ok(ToolOutput {
+            let partial = captured(out, CAP * 6)
+                .ok()
+                .and_then(|out| serde_json::from_slice(&out).ok());
+            let mut output: ToolOutput = partial.unwrap_or_else(|| ToolOutput {
                 code: 124,
                 stdout: String::new(),
                 stderr: "command timed out".into(),
-                read_only: access.read_only,
+                read_only: false,
             });
+            output.read_only = access.read_only;
+            return Ok(output);
         };
         ensure!(
             status?.success(),
