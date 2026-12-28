@@ -338,6 +338,56 @@ async fn dirty_linked_checkout_includes_deletions_and_prevents_git_writes() -> R
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn git_in_subdirectory_finds_repo_but_not_sibling_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let git = |args: &[&str]| -> Result<()> {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    fs::write(root.join("tracked"), "v1")?;
+    git(&["add", "tracked"])?;
+    git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ])?;
+    fs::write(root.join("sibling-secret"), "sibling-secret")?;
+    let sub = root.join("sub");
+    fs::create_dir(&sub)?;
+    fs::write(sub.join("untracked"), "staged")?;
+    let ex = executor(&sub, true)?;
+    let status = ex
+        .execute("bash", &json!({"command": "git status --short"}))
+        .await?;
+    assert_eq!(status.code, 0, "{status:?}");
+    assert!(status.stdout.contains("?? ./"), "{status:?}");
+    let log = ex
+        .execute("bash", &json!({"command": "git log --oneline -1"}))
+        .await?;
+    assert_eq!(log.code, 0, "{log:?}");
+    assert!(log.stdout.contains("fixture"), "{log:?}");
+    let leaked = ex
+        .execute("bash", &json!({"command": "cat ../sibling-secret"}))
+        .await?;
+    assert_ne!(leaked.code, 0, "{leaked:?}");
+    assert!(!leaked.stdout.contains("sibling-secret"), "{leaked:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn shared_cargo_home_across_sessions() -> Result<()> {
     let host_cargo = std::env::var_os("CARGO_HOME")
