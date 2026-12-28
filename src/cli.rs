@@ -4,13 +4,13 @@ use crate::{
     daemon::{self, Endpoint},
     types::{Effort, Priority},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use rustyline::{Behavior, Config, DefaultEditor, error::ReadlineError};
+use rustyline::error::ReadlineError;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -30,7 +30,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod input;
 mod progress;
+use input::{Input, Source};
 use progress::Progress;
 
 pub async fn signal_exit() -> u8 {
@@ -370,6 +372,14 @@ fn parse_enum<T: serde::de::DeserializeOwned>(raw: String, flag: &str) -> Result
         .with_context(|| format!("{flag} の値が不正です"))
 }
 
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 pub async fn run(args: Vec<String>) -> Result<u8> {
     if args == ["stop"] {
         stop_server().await?;
@@ -500,30 +510,27 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     if !json_mode && !contract {
         eprintln!("soryu --resume {id}")
     }
-    // Why: rustyline writes the prompt to stdout on unsupported terminals, even in stderr mode.
-    let unsupported = env::var("TERM").is_ok_and(|term| {
-        ["dumb", "cons25", "emacs"]
-            .iter()
-            .any(|name| term.eq_ignore_ascii_case(name))
-    });
-    // Why: PreferTerm falls back to stdio when /dev/tty cannot be opened, so check it first.
-    let tty = interactive
-        && fs::File::options()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .is_ok();
-    let mut editor = (interactive && io::stderr().is_terminal() && !unsupported && tty)
-        .then(|| {
-            let config = Config::builder()
-                .behavior(Behavior::PreferTerm)
-                .auto_add_history(true)
-                .history_ignore_space(true)
-                .build();
-            DefaultEditor::with_config(config)
-        })
-        .and_then(|result| result.ok());
-    let live = editor.is_some() && !json_mode;
+    let source = if interactive {
+        match endpoint
+            .api(&format!("/v1/sessions/{id}/input"), None)
+            .await
+            .and_then(|value| serde_json::from_value::<Source>(value).map_err(|e| anyhow!(e)))
+        {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("入力履歴の取得に失敗しました: {}", one_line(&e.to_string()));
+                Source::default()
+            }
+        }
+    } else {
+        Source::default()
+    };
+    let mut input = if interactive {
+        Input::open(&root, source)?
+    } else {
+        None
+    };
+    let live = input.is_some() && !json_mode;
     if live {
         eprintln!("{}", progress::hints());
     }
@@ -533,9 +540,9 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             text
         } else {
             const PROMPT: &str = "soryu> ";
-            let text = if let Some(editor) = &mut editor {
-                match editor.readline(PROMPT) {
-                    Ok(text) => text + "\n",
+            let text = if let Some(input) = &mut input {
+                match input.read() {
+                    Ok(text) => text,
                     Err(ReadlineError::Eof) => return Ok(last),
                     Err(ReadlineError::Interrupted) => return Ok(130),
                     Err(err) => return Err(err.into()),
