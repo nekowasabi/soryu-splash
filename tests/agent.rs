@@ -1523,6 +1523,86 @@ async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() 
 }
 
 #[tokio::test]
+async fn length_tool_length_then_done_completes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "verify", "length", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_blocked_length_returns_partial() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["grep", "length", "grep", "length"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_blocked_and_executed_length_then_done_completes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "grep", "grep verify", "length", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash", "bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_memory_length_returns_partial() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "memory", "length"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(*tools.calls.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn length_twice_returns_partial_with_split_instruction() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (agent, tools, history) = setup(&["length", "length"]);

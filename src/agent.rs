@@ -601,6 +601,7 @@ impl<B: InferenceBackend> Agent<B> {
             }
             let mut error = None;
             let mut read_tree = None;
+            progress.executed = false;
             for call in &reply.calls {
                 let result = if error.is_some() {
                     Ok("Skipped after tool failure.".to_owned())
@@ -618,6 +619,10 @@ impl<B: InferenceBackend> Agent<B> {
                 s.history.messages.push(
                     json!({"role":"tool","name":call.name,"tool_call_id":call.id,"content":text}),
                 );
+            }
+            // Why: Only a turn that actually ran a tool resets the cut count; blocked or memory-only turns do not.
+            if progress.executed {
+                progress.cuts = 0;
             }
             if progress.penalty {
                 s.history.effort = match s.history.effort {
@@ -645,6 +650,7 @@ struct Progress {
     invalid: u32,
     warning: u8,
     rebuilt: bool,
+    executed: bool,
 }
 
 async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
@@ -722,6 +728,7 @@ impl Progress {
                 h.guard.unexecuted(id);
             }
         })?;
+        self.executed = true;
         self.observe(name, args, &output, digest, executor).await?;
         if name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
