@@ -521,6 +521,6 @@ mod tests {
             msg.contains("応答ボディを 1 秒待った"),
             "expected waited-for wording in: {msg}"
         );
-        server.await.unwrap();
+        server.abort();
     }
 }

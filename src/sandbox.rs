@@ -546,6 +546,10 @@ impl LocalSandboxExecutor {
             "sandbox failed: {}",
             String::from_utf8_lossy(&captured(err, 65536)?)
         );
+        if name == "_project_skills" {
+            // Why: Skipped project skills are reported on the boxed stderr, which is otherwise dropped.
+            eprint!("{}", String::from_utf8_lossy(&captured(err, 65536)?));
+        }
         let mut output: ToolOutput = serde_json::from_slice(&captured(out, CAP * 6)?)?;
         output.read_only = access.read_only;
         Ok(output)
