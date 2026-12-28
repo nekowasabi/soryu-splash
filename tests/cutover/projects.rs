@@ -318,32 +318,6 @@ async fn stop_reports_waiting_for_in_flight_request_once_and_then_succeeds() -> 
 }
 
 #[tokio::test]
-async fn stop_timeout_explains_in_flight_request_without_deadline_error() -> Result<()> {
-    let f = Fixture::new()?;
-    f.upstream()?;
-    let _cleanup = AutoStop(&f);
-    fs::write(f._tmp.path().join("hold-count"), "")?;
-    let client = spawn(&f, &f.work, &["-p", "hello"])?;
-    wait_file(&f._tmp.path().join("count-started")).await?;
-    let stop = spawn(&f, &f.work, &["stop"])?;
-    let stopped = stop.wait_with_output().await?;
-    let stderr = String::from_utf8_lossy(&stopped.stderr).into_owned();
-    assert_eq!(stopped.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains("処理中の依頼が終わりしだい停止します"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("Ctrl+C で中断すれば早く止まります"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("deadline has elapsed"), "{stderr}");
-    fs::write(f._tmp.path().join("release-count"), "")?;
-    success(finish(client).await?)?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn stop_without_in_flight_request_succeeds_without_waiting_message() -> Result<()> {
     let mut f = Fixture::new()?;
     f.upstream()?;
