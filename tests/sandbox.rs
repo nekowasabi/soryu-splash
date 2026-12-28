@@ -439,3 +439,103 @@ async fn shared_cargo_home_across_sessions() -> Result<()> {
     assert!(Path::new(&a_lines[1]).is_absolute());
     Ok(())
 }
+
+#[tokio::test]
+async fn child_can_be_killed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let start = Instant::now();
+    let out = ex
+        .execute(
+            "bash",
+            &json!({"command": "sleep 5 & pid=$!; kill $pid; wait $pid; echo killed", "timeout": 5}),
+        )
+        .await?;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.stdout.trim(), "killed");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn dev_stderr_is_writable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let out = ex
+        .execute("bash", &json!({"command": "echo hi | tee /dev/stderr"}))
+        .await?;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.stdout.trim(), "hi");
+    assert_eq!(out.stderr.trim(), "hi");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn dev_stdout_and_fd_are_writable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    for command in ["echo hi > /dev/stdout", "echo hi > /dev/fd/1"] {
+        let out = ex.execute("bash", &json!({"command": command})).await?;
+        assert_eq!(out.code, 0, "{command}: {out:?}");
+        assert_eq!(out.stdout.trim(), "hi");
+        assert!(out.stderr.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn killing_parent_is_tool_failure_not_error() -> Result<()> {
+    for read_only in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let ex = executor(dir.path(), read_only)?;
+        let out = ex
+            .execute(
+                "bash",
+                &json!({"command": "kill -9 $PPID; echo unreachable"}),
+            )
+            .await?;
+        assert_eq!(out.code, 137, "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            "the command terminated its own execution environment before producing output"
+        );
+        assert_eq!(out.read_only, read_only);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn killing_process_group_is_tool_failure_not_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let out = ex
+        .execute("bash", &json!({"command": "kill 0; echo unreachable"}))
+        .await?;
+    assert_eq!(out.code, 143, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        "the command terminated its own execution environment before producing output"
+    );
+    assert!(!out.read_only);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn outside_process_cannot_be_killed() -> Result<()> {
+    let mut host = std::process::Command::new("sleep").arg("30").spawn()?;
+    let pid = host.id() as i32;
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let out = ex
+        .execute("bash", &json!({"command": format!("kill -9 {pid}")}))
+        .await?;
+    assert_ne!(out.code, 0, "{out:?}");
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    let _ = host.kill();
+    Ok(())
+}

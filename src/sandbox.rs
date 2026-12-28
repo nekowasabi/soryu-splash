@@ -352,7 +352,8 @@ impl LocalSandboxExecutor {
           (subpath "/opt/homebrew/bin") (literal "/opt/homebrew/etc/gitconfig")
           (literal "/private/etc/ssl/openssl.cnf")
           (literal "/dev/urandom") (literal "/dev/random") (literal "/") (literal "/private/tmp"))
-        (allow file-read* file-write* (literal "/dev/null"))"#,
+        (allow file-read* file-write* (literal "/dev/null"))
+        (allow file-write* (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))"#,
         );
         rules += &format!(
             "(allow file-read* (literal {}) (subpath {}))",
@@ -557,8 +558,20 @@ impl LocalSandboxExecutor {
             output.read_only = access.read_only;
             return Ok(output);
         };
+        let status = status?;
+        // Why: A signal death means the worker died before writing its JSON, so it is a tool failure, not a launcher failure.
+        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+            return Ok(ToolOutput {
+                code: 128 + signal,
+                stdout: String::new(),
+                stderr:
+                    "the command terminated its own execution environment before producing output"
+                        .into(),
+                read_only: access.read_only,
+            });
+        }
         ensure!(
-            status?.success(),
+            status.success(),
             "sandbox failed: {}",
             String::from_utf8_lossy(&captured(err, 65536)?)
         );
