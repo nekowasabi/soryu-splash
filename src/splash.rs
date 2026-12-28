@@ -216,11 +216,12 @@ impl Splash {
         drop(stream);
         let disconnect_ms = detected.elapsed().as_secs_f64() * 1000.;
         let settle_ms = self.settle().await;
+        // Why: Keep any usage and timings already received before the trip, so an interrupted turn is not recorded as zero tokens.
         emit(
             turn,
             observer,
             "guard",
-            json!({"trip":trip,"usage_incomplete":true,"disconnect_ms":disconnect_ms,"settle_ms":settle_ms}),
+            json!({"trip":trip,"usage_incomplete":true,"disconnect_ms":disconnect_ms,"settle_ms":settle_ms,"usage":guard.usage,"timings":guard.timings}),
         );
         Ok(Err(trip))
     }

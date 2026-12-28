@@ -48,6 +48,16 @@ impl InferenceBackend for Probe {
                 metrics: Value::Null,
             });
         }
+        if action == "length" {
+            return Ok(Reply {
+                message: json!({"role":"assistant","content":"partial answer"}),
+                calls: vec![],
+                finish_reason: "length".into(),
+                usage: Value::Null,
+                timings: Value::Null,
+                metrics: Value::Null,
+            });
+        }
         let mut wire = Vec::new();
         for (i, action) in action.split_whitespace().enumerate() {
             let (name, args) = match action {
