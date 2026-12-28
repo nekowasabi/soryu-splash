@@ -547,3 +547,39 @@ async fn reasoning_deltas_arrive_in_order_before_text() {
     assert_eq!(reply.message["reasoning_content"], "firstsecondthird");
     assert_eq!(reply.message["content"], "answer");
 }
+
+#[tokio::test]
+async fn continuation_does_not_repeat_reasoning() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = sse_line(json!({"choices":[{"delta":{"reasoning_content":"思考"}}]}))
+        + &length_script("Hello ", Some(json!([1, 2, 3])));
+    let second = sse_line(json!({"choices":[{"delta":{"reasoning_content":"思"}}]}))
+        + &sse_line(json!({"choices":[{"delta":{"reasoning_content":"考の続き"}}]}))
+        + &stop_script("Hello world");
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{second}").as_bytes())
+            .await
+            .unwrap();
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (_, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    assert_eq!(reply.unwrap().message["reasoning_content"], "思考の続き");
+    let joined = |kind: &str| -> String {
+        events
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.data.as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(joined("reasoning"), "思考の続き");
+    assert_eq!(joined("text"), "Hello world");
+}

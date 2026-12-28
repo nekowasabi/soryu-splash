@@ -68,6 +68,12 @@ pub struct Splash {
     path: PathBuf,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Skip {
+    reasoning: usize,
+    text: usize,
+}
+
 struct Exchange {
     socket: Socket,
     body: Incoming,
@@ -166,14 +172,13 @@ impl Splash {
         body: &Value,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
-        skip: usize,
+        mut skip: Skip,
     ) -> Result<std::result::Result<Reply, Trip>> {
         let mut stream = self.send(CHAT, Some(body)).await?;
         if turn.attempt_id > 0 {
             emit(turn, observer, "retry_accepted", Value::Null);
         }
         let mut buf = BytesMut::new();
-        let mut skip_remaining = skip;
         let mut guard = StreamGuard::default();
         let trip = 'frames: loop {
             let next = stream.body.frame();
@@ -212,23 +217,17 @@ impl Splash {
                 // Why: Reasoning must reach the client before the answer it precedes, so it is emitted first when a delta carries both.
                 if let Some(reasoning) = delta["reasoning_content"]
                     .as_str()
+                    .map(|s| unsent(s, &mut skip.reasoning))
                     .filter(|s| !s.is_empty())
                 {
                     emit(turn, observer, "reasoning", Value::String(reasoning.into()));
                 }
-                if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-                    if skip_remaining == 0 {
-                        emit(turn, observer, "text", Value::String(text.into()));
-                    } else if text.len() <= skip_remaining {
-                        skip_remaining -= text.len();
-                    } else {
-                        let mut idx = skip_remaining;
-                        while idx < text.len() && !text.is_char_boundary(idx) {
-                            idx += 1;
-                        }
-                        emit(turn, observer, "text", Value::String(text[idx..].into()));
-                        skip_remaining = 0;
-                    }
+                if let Some(text) = delta["content"]
+                    .as_str()
+                    .map(|s| unsent(s, &mut skip.text))
+                    .filter(|s| !s.is_empty())
+                {
+                    emit(turn, observer, "text", Value::String(text.into()));
                 }
             }
             ensure!(buf.len() <= MAX_FRAME, "unterminated SSE frame");
@@ -245,6 +244,16 @@ impl Splash {
         );
         Ok(Err(trip))
     }
+}
+
+// Why: A continued reply replays the whole output, so the part already sent must not reach the client twice.
+fn unsent<'a>(text: &'a str, skip: &mut usize) -> &'a str {
+    let mut idx = text.len().min(*skip);
+    while !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    *skip = skip.saturating_sub(text.len());
+    &text[idx..]
 }
 
 fn prepare(body: &mut Value, turn: &TurnEnvelope) -> Result<()> {
@@ -304,7 +313,7 @@ impl InferenceBackend for Splash {
     ) -> Result<Reply> {
         prepare(&mut body, turn)?;
         let mut continuations = 0usize;
-        let mut skip = 0usize;
+        let mut skip = Skip::default();
         let mut deadline = Instant::now() + LIMIT;
         loop {
             let result = tokio::select! {
@@ -348,7 +357,12 @@ impl InferenceBackend for Splash {
                                     json!({"count":continuations + 1,"tokens":tokens.len()}),
                                 );
                                 body["continuation"] = json!(tokens.clone());
-                                skip = reply.message["content"].as_str().map_or(0, |s| s.len());
+                                let sent =
+                                    |key: &str| reply.message[key].as_str().map_or(0, str::len);
+                                skip = Skip {
+                                    reasoning: sent("reasoning_content"),
+                                    text: sent("content"),
+                                };
                                 continuations += 1;
                                 deadline = Instant::now() + LIMIT;
                                 continue;
@@ -379,7 +393,7 @@ impl InferenceBackend for Splash {
                         u64::from(tokens) + body["max_tokens"].as_u64().unwrap() <= 262144,
                         "retry would overflow context"
                     );
-                    skip = 0;
+                    skip = Skip::default();
                 }
                 Err(e) => {
                     emit(
