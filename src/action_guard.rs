@@ -20,6 +20,8 @@ struct Seen {
     shared_scan: bool,
 }
 
+const MAX_DISTINCT_TREES: usize = 8;
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct ActionLoopGuard {
     history: VecDeque<Seen>,
@@ -51,7 +53,7 @@ impl ActionLoopGuard {
         if self
             .history
             .iter()
-            .any(|hit| hit.key.tool == tool && hit.key.args == args)
+            .any(|hit| hit.key.tool == tool && hit.key.args == args && hit.key.tree == tree)
         {
             return false;
         }
@@ -97,9 +99,18 @@ impl ActionLoopGuard {
             tree,
         };
         let recent = |item: &Seen| turn.saturating_sub(item.turn) < 12;
-        // Why: Instead of forgetting executed calls after 12 turns, retain them for sparse cycles until the request or tree changes.
-        self.history
-            .retain(|item| item.key.tree == key.tree && (recent(item) || !item.refused));
+        // Why: Keep executed calls for sparse cycles across tree changes, retaining only the most recently used trees including the current one.
+        self.history.retain(|item| recent(item) || !item.refused);
+        let mut kept: Vec<String> = vec![key.tree.clone()];
+        for item in self.history.iter().rev() {
+            if kept.len() >= MAX_DISTINCT_TREES {
+                break;
+            }
+            if !kept.contains(&item.key.tree) {
+                kept.push(item.key.tree.clone());
+            }
+        }
+        self.history.retain(|item| kept.contains(&item.key.tree));
         let mut prior = self
             .history
             .iter()
@@ -319,6 +330,102 @@ mod tests {
                 SegmentId(i as u32),
             );
             assert_eq!(got == Action::Run, i != 5);
+        }
+    }
+    #[test]
+    fn alternating_trees_block_both_operations_by_third_round() {
+        let mut guard = ActionLoopGuard::default();
+        let mut executed = 0;
+        let mut actions = Vec::new();
+        for turn in 1..=7 {
+            let (tree, args) = if turn % 2 == 1 {
+                ("treeA", json!({"command":"inspect-a"}))
+            } else {
+                ("treeB", json!({"command":"inspect-b"}))
+            };
+            let action = guard.check(turn, "bash", &args, tree.into(), SegmentId(turn as u32));
+            if action == Action::Run {
+                executed += 1;
+            }
+            actions.push(action);
+        }
+        assert_eq!(executed, 4);
+        assert!(matches!(actions[4], Action::Block { .. }));
+        assert!(matches!(actions[5], Action::Block { .. }));
+        assert!(matches!(actions[6], Action::Block { escalate: true, .. }));
+    }
+    #[test]
+    fn lru_evicts_only_least_recently_used_tree_on_ninth_generation() {
+        let mut guard = ActionLoopGuard::default();
+        for i in 1..=8 {
+            guard.check(
+                i,
+                "bash",
+                &json!({"command": format!("inspect-{i}")}),
+                format!("tree{i}"),
+                SegmentId(i as u32),
+            );
+        }
+        for i in 1..=8 {
+            assert!(
+                guard
+                    .history
+                    .iter()
+                    .any(|item| item.key.tree == format!("tree{i}"))
+            );
+        }
+        guard.check(
+            9,
+            "bash",
+            &json!({"command": "inspect-9"}),
+            "tree9".into(),
+            SegmentId(9),
+        );
+        assert!(!guard.history.iter().any(|item| item.key.tree == "tree1"));
+        for i in 2..=9 {
+            assert!(
+                guard
+                    .history
+                    .iter()
+                    .any(|item| item.key.tree == format!("tree{i}"))
+            );
+        }
+    }
+    #[test]
+    fn revisiting_a_tree_makes_it_recently_used() {
+        let mut guard = ActionLoopGuard::default();
+        for i in 1..=8 {
+            guard.check(
+                i,
+                "bash",
+                &json!({"command": format!("inspect-{i}")}),
+                format!("tree{i}"),
+                SegmentId(i as u32),
+            );
+        }
+        guard.check(
+            9,
+            "bash",
+            &json!({"command": "inspect-1-again"}),
+            "tree1".into(),
+            SegmentId(9),
+        );
+        guard.check(
+            10,
+            "bash",
+            &json!({"command": "inspect-9"}),
+            "tree9".into(),
+            SegmentId(10),
+        );
+        assert!(guard.history.iter().any(|item| item.key.tree == "tree1"));
+        assert!(!guard.history.iter().any(|item| item.key.tree == "tree2"));
+        for i in 3..=9 {
+            assert!(
+                guard
+                    .history
+                    .iter()
+                    .any(|item| item.key.tree == format!("tree{i}"))
+            );
         }
     }
 }

@@ -8,7 +8,38 @@ use std::{
 use tokio::time::Instant;
 
 pub const SILENCE: Duration = Duration::from_secs(90);
+// Why: A buffered tool header alone should not stall for the full silence window.
+pub const BUFFERED_CALL_SILENCE: Duration = Duration::from_secs(40);
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const QUASI_FIRST_BYTES: usize = 4096;
+const QUASI_STEP_BYTES: usize = 512;
+const LINE_TAIL_BYTES: usize = 16384;
+const PAIR_WINDOW: usize = 48;
+const PAIR_REPEAT_THRESHOLD: usize = 32;
+const RUN_LENGTH: usize = 8;
+const RUN_MIN_BYTES: usize = 64;
+const SHINGLE_TAIL_BYTES: usize = 4096;
+const SHINGLE_SIZE: usize = 16;
+const SHINGLE_UNIQUE_PERCENT: usize = 12;
+
+// Why: Instead of treating every SSE error as a stream failure, distinguish an
+// invalid_request_error before any output so a rejected continuation can fall
+// back to the previous length reply. Reason: only a rejection before token
+// output is safe to discard; later errors may already have sent output.
+#[derive(Debug)]
+pub struct InvalidRequestError {
+    pub message: String,
+}
+impl std::fmt::Display for InvalidRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Splash SSE error: invalid_request_error: {}",
+            self.message
+        )
+    }
+}
+impl std::error::Error for InvalidRequestError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,18 +62,22 @@ pub struct Reply {
     pub usage: Value,
     pub timings: Value,
     pub metrics: Value,
+    pub continuation: Option<Vec<u32>>,
 }
 #[derive(Default)]
 struct PartialCall {
     id: String,
     name: String,
     args: String,
+    checked: usize,
 }
 
 #[derive(Default)]
 pub struct StreamGuard {
     content: String,
+    content_checked: usize,
     reasoning: String,
+    reasoning_checked: usize,
     calls: BTreeMap<u64, PartialCall>,
     finish: Option<String>,
     pub(crate) usage: Value,
@@ -58,13 +93,126 @@ fn repeated(text: &str) -> bool {
         return false;
     }
     let n = s.len();
-    for period in 1..=256.min(n / 8) {
-        let len = 512.max(period * 8);
+    for period in 1..=4096 {
+        // Why: Long periods need fewer repetitions than short ones to prove a loop.
+        let len = if period <= 256 {
+            512.max(period * 8)
+        } else {
+            1024.max(period * 4)
+        };
+        if len > n {
+            continue;
+        }
         if s[n - 1] == s[n - 1 - period] && s[n - len + period..] == s[n - len..n - period] {
             return true;
         }
     }
     false
+}
+
+fn quasi_triggered(len: usize, checked: usize) -> bool {
+    len > QUASI_FIRST_BYTES && len >= checked + QUASI_STEP_BYTES
+}
+
+fn normalize_line(bytes: &[u8]) -> Vec<u8> {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\r') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\r') {
+        end -= 1;
+    }
+    let mut out = Vec::with_capacity(end - start);
+    let mut i = start;
+    while i < end {
+        if bytes[i].is_ascii_digit() {
+            out.push(b'#');
+            while i < end && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn line_repetition(text: &str) -> bool {
+    // Why: Tool arguments are compact JSON, so embedded newlines are \n escapes and line checks do not apply there.
+    let s = text.as_bytes();
+    let start = if s.len() > LINE_TAIL_BYTES {
+        s.len() - LINE_TAIL_BYTES
+    } else {
+        0
+    };
+    let tail = &s[start..];
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut seg_start = 0;
+    let mut first = true;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            if !(first && start > 0 && s[start - 1] != b'\n') {
+                let normalized = normalize_line(&tail[seg_start..idx]);
+                if !normalized.is_empty() {
+                    lines.push(normalized);
+                }
+            }
+            first = false;
+            seg_start = idx + 1;
+        }
+    }
+    if lines.len() >= RUN_LENGTH
+        && lines[lines.len() - RUN_LENGTH..]
+            .iter()
+            .all(|line| *line == lines[lines.len() - 1])
+        && lines[lines.len() - 1].len() >= RUN_MIN_BYTES
+    {
+        return true;
+    }
+    if lines.len() < PAIR_WINDOW + 1 {
+        return false;
+    }
+    let window_start = lines.len() - PAIR_WINDOW - 1;
+    let mut seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
+    let mut repeats = 0;
+    for i in window_start..window_start + PAIR_WINDOW {
+        let pair = (lines[i].clone(), lines[i + 1].clone());
+        if pair.0 != pair.1 {
+            if seen.contains(&pair) {
+                repeats += 1;
+                if repeats >= PAIR_REPEAT_THRESHOLD {
+                    return true;
+                }
+            }
+            seen.insert(pair);
+        }
+    }
+    false
+}
+
+fn shingle_repetition(text: &str) -> bool {
+    let s = text.as_bytes();
+    let start = if s.len() > SHINGLE_TAIL_BYTES {
+        s.len() - SHINGLE_TAIL_BYTES
+    } else {
+        0
+    };
+    let tail = &s[start..];
+    if tail.len() < SHINGLE_SIZE {
+        return false;
+    }
+    let total = tail.len() - SHINGLE_SIZE + 1;
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    for i in 0..total {
+        seen.insert(&tail[i..i + SHINGLE_SIZE]);
+    }
+    seen.len() * 100 < total * SHINGLE_UNIQUE_PERCENT
+}
+
+fn quasi_repetition(text: &str) -> bool {
+    line_repetition(text) || shingle_repetition(text)
 }
 
 fn validate_calls(
@@ -112,12 +260,47 @@ fn validate_calls(
     Ok((calls, wire))
 }
 
+fn extract_continuation(metrics: &mut Value) -> Option<Vec<u32>> {
+    let obj = metrics.as_object_mut()?;
+    let value = obj.remove("continuation")?;
+    let arr = value.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item.as_u64()?;
+        tokens.push(u32::try_from(n).ok()?);
+    }
+    Some(tokens)
+}
+
 impl StreamGuard {
     pub fn deadline(&self) -> Option<Instant> {
-        self.last.map(|t| t + SILENCE)
+        self.last.map(|t| {
+            // Why: A header without arguments or finish should trip sooner than plain text.
+            if self.finish.is_none()
+                && self
+                    .calls
+                    .values()
+                    .any(|c| !c.id.is_empty() || !c.name.is_empty())
+            {
+                t + BUFFERED_CALL_SILENCE
+            } else {
+                t + SILENCE
+            }
+        })
     }
     pub fn push(&mut self, event: &Value, now: Instant) -> Result<Option<Trip>> {
         if let Some(error) = event.get("error") {
+            if error["type"].as_str() == Some("invalid_request_error")
+                && self.bytes == 0
+                && self.finish.is_none()
+            {
+                return Err(anyhow::Error::new(InvalidRequestError {
+                    message: error["message"].as_str().unwrap_or_default().to_owned(),
+                }));
+            }
             bail!("Splash SSE error: {error}")
         }
         if self.deadline().is_some_and(|t| now >= t) {
@@ -145,15 +328,25 @@ impl StreamGuard {
             )
         }
         let mut progress = 0;
-        for (key, text) in [
-            ("content", &mut self.content),
-            ("reasoning_content", &mut self.reasoning),
+        for (key, text, checked) in [
+            ("content", &mut self.content, &mut self.content_checked),
+            (
+                "reasoning_content",
+                &mut self.reasoning,
+                &mut self.reasoning_checked,
+            ),
         ] {
             if let Some(s) = delta[key].as_str().filter(|s| !s.is_empty()) {
                 progress += s.len();
                 text.push_str(s);
                 if repeated(text) {
                     return Ok(Some(Trip::Repetition));
+                }
+                if quasi_triggered(text.len(), *checked) {
+                    *checked = text.len();
+                    if quasi_repetition(text) {
+                        return Ok(Some(Trip::Repetition));
+                    }
                 }
             }
         }
@@ -174,6 +367,12 @@ impl StreamGuard {
                 }
                 if repeated(&b.args) {
                     return Ok(Some(Trip::Repetition));
+                }
+                if quasi_triggered(b.args.len(), b.checked) {
+                    b.checked = b.args.len();
+                    if quasi_repetition(&b.args) {
+                        return Ok(Some(Trip::Repetition));
+                    }
                 }
             }
         }
@@ -220,6 +419,7 @@ impl StreamGuard {
                         usage: self.usage,
                         timings: self.timings,
                         metrics: self.metrics,
+                        continuation: None,
                     });
                 }
             }
@@ -229,13 +429,20 @@ impl StreamGuard {
                 reason = "empty".into();
             }
         }
+        let mut metrics = self.metrics;
+        let continuation = if reason == "length" {
+            extract_continuation(&mut metrics)
+        } else {
+            None
+        };
         Ok(Reply {
             message,
             calls,
             finish_reason: reason,
             usage: self.usage,
             timings: self.timings,
-            metrics: self.metrics,
+            metrics,
+            continuation,
         })
     }
 }
@@ -320,7 +527,7 @@ mod tests {
         let mut g = StreamGuard::default();
         let start = Instant::now();
         g.push(&tool(""), start).unwrap();
-        for sec in 1..90 {
+        for sec in 1..40 {
             assert_eq!(
                 g.push(
                     &event(json!({"content":""})),
@@ -331,7 +538,8 @@ mod tests {
             )
         }
         assert_eq!(
-            g.push(&event(json!({})), start + SILENCE).unwrap(),
+            g.push(&event(json!({})), start + BUFFERED_CALL_SILENCE)
+                .unwrap(),
             Some(Trip::Silence)
         );
     }
@@ -367,7 +575,7 @@ mod tests {
             assert_eq!(
                 g.push(
                     &event(json!({"tool_calls":[{"index":0,"function":{"arguments":s}}]})),
-                    t + Duration::from_secs(75)
+                    t + Duration::from_secs(35)
                 )
                 .unwrap(),
                 None
@@ -389,5 +597,347 @@ mod tests {
         g.push(&tool(&args), Instant::now()).unwrap();
         finish(&mut g, "length");
         assert!(g.complete(&tools()).unwrap().calls.is_empty());
+    }
+    fn split_chunks(text: &str, size: usize) -> Vec<String> {
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        let mut current = 0;
+        for (idx, ch) in text.char_indices() {
+            if current + ch.len_utf8() > size && start < idx {
+                chunks.push(text[start..idx].to_string());
+                start = idx;
+                current = 0;
+            }
+            current += ch.len_utf8();
+        }
+        if start < text.len() {
+            chunks.push(text[start..].to_string());
+        }
+        chunks
+    }
+    fn long_period_unit(period: usize) -> String {
+        let mut unit = String::new();
+        let mut i = 0;
+        while unit.len() < period {
+            unit.push_str(&format!("{:04}~", i));
+            i += 1;
+        }
+        unit
+    }
+    #[test]
+    fn long_periods_fire_within_one_chunk_and_three_repetitions_do_not() {
+        for period in [600, 1000, 2000] {
+            let unit = long_period_unit(period);
+            assert_eq!(unit.len(), period);
+            for channel in ["content", "reasoning_content", "args"] {
+                let mut guard = StreamGuard::default();
+                for chunk in split_chunks(&unit.repeat(3), 16) {
+                    let d = if channel == "args" {
+                        json!({"tool_calls":[{"index":0,"function":{"arguments":chunk}}]})
+                    } else {
+                        json!({(channel):chunk})
+                    };
+                    assert_eq!(guard.push(&event(d), Instant::now()).unwrap(), None);
+                }
+                let mut guard = StreamGuard::default();
+                let mut detected_at = None;
+                let mut accumulated = 0;
+                let text = format!("{}{}", unit.repeat(4), &unit[..16]);
+                for chunk in split_chunks(&text, 16) {
+                    accumulated += chunk.len();
+                    let d = if channel == "args" {
+                        json!({"tool_calls":[{"index":0,"function":{"arguments":chunk}}]})
+                    } else {
+                        json!({(channel):chunk})
+                    };
+                    if guard.push(&event(d), Instant::now()).unwrap() == Some(Trip::Repetition) {
+                        detected_at = Some(accumulated);
+                        break;
+                    }
+                }
+                assert!(
+                    detected_at.is_some_and(|at| at >= period * 4 && at <= period * 4 + 16),
+                    "period {period} channel {channel} detected_at {detected_at:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn japanese_long_period_fires_within_one_chunk() {
+        let mut unit = String::new();
+        for i in 0..20 {
+            unit.push_str(&format!("第{i}行の日本語です。"));
+        }
+        assert_eq!(unit.len(), 570);
+        let mut guard = StreamGuard::default();
+        for chunk in split_chunks(&unit.repeat(3), 16) {
+            assert_eq!(
+                guard
+                    .push(&event(json!({"content":chunk})), Instant::now())
+                    .unwrap(),
+                None
+            );
+        }
+        let mut guard = StreamGuard::default();
+        let mut detected_at = None;
+        let mut accumulated = 0;
+        let text = format!("{}{}", unit.repeat(4), &unit[..16]);
+        for chunk in split_chunks(&text, 16) {
+            accumulated += chunk.len();
+            if guard
+                .push(&event(json!({"content":chunk})), Instant::now())
+                .unwrap()
+                == Some(Trip::Repetition)
+            {
+                detected_at = Some(accumulated);
+                break;
+            }
+        }
+        assert!(
+            detected_at.is_some_and(|at| (570 * 4..=570 * 4 + 16).contains(&at)),
+            "detected_at {detected_at:?}"
+        );
+    }
+    #[test]
+    fn buffered_call_silence_boundary() {
+        let mut g = StreamGuard::default();
+        let start = Instant::now();
+        assert_eq!(g.deadline(), None);
+        g.push(&tool(""), start).unwrap();
+        assert_eq!(g.deadline(), Some(start + BUFFERED_CALL_SILENCE));
+        assert_eq!(
+            g.push(&event(json!({})), start + Duration::from_secs(39))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            g.push(&event(json!({})), start + BUFFERED_CALL_SILENCE)
+                .unwrap(),
+            Some(Trip::Silence)
+        );
+    }
+    #[test]
+    fn buffered_call_deadline_extends_on_argument_data() {
+        let mut g = StreamGuard::default();
+        let t = Instant::now();
+        g.push(&tool(""), t).unwrap();
+        assert_eq!(
+            g.push(
+                &event(json!({"tool_calls":[{"index":0,"function":{"arguments":"{"}}]})),
+                t + Duration::from_secs(30)
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(g.deadline(), Some(t + Duration::from_secs(70)));
+        assert_eq!(
+            g.push(&event(json!({})), t + Duration::from_secs(40))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            g.push(&event(json!({})), t + Duration::from_secs(69))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            g.push(&event(json!({})), t + Duration::from_secs(70))
+                .unwrap(),
+            Some(Trip::Silence)
+        );
+    }
+    #[test]
+    fn content_only_silence_uses_ninety_seconds() {
+        let mut g = StreamGuard::default();
+        let t = Instant::now();
+        g.push(&event(json!({"content":"started"})), t).unwrap();
+        assert_eq!(g.deadline(), Some(t + SILENCE));
+        assert_eq!(
+            g.push(&event(json!({})), t + Duration::from_secs(89))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            g.push(&event(json!({})), t + SILENCE).unwrap(),
+            Some(Trip::Silence)
+        );
+    }
+    #[test]
+    fn finish_reason_restores_ninety_second_deadline() {
+        let mut g = StreamGuard::default();
+        let t = Instant::now();
+        g.push(&tool(""), t).unwrap();
+        g.push(
+            &json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            t + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(g.deadline(), Some(t + SILENCE));
+        assert_eq!(
+            g.push(&event(json!({})), t + Duration::from_secs(40))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            g.push(&event(json!({})), t + Duration::from_secs(89))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            g.push(&event(json!({})), t + SILENCE).unwrap(),
+            Some(Trip::Silence)
+        );
+    }
+    #[test]
+    fn quasi_numbered_multiline_thinking_fires_in_reasoning_and_content() {
+        for channel in ["reasoning_content", "content"] {
+            let mut text = String::new();
+            for i in 0..60 {
+                text.push_str(&format!("Attempt {i}: checking the work again\n"));
+                text.push_str("The previous attempt did not finish the task\n");
+                text.push_str("Retry with the same approach and the same words\n");
+            }
+            let mut guard = StreamGuard::default();
+            let mut detected_at = None;
+            let mut accumulated = 0;
+            for chunk in split_chunks(&text, 16) {
+                accumulated += chunk.len();
+                if guard
+                    .push(&event(json!({(channel): chunk})), Instant::now())
+                    .unwrap()
+                    == Some(Trip::Repetition)
+                {
+                    detected_at = Some(accumulated);
+                    break;
+                }
+            }
+            assert!(
+                detected_at.is_some_and(|at| at > QUASI_FIRST_BYTES && at <= 8192),
+                "channel {channel} detected_at {detected_at:?}"
+            );
+        }
+    }
+    #[test]
+    fn quasi_numbered_single_line_fires() {
+        for text in [
+            (0..60)
+                .map(|i| format!("Attempt {i}: this is a long numbered line with enough bytes to pass the run threshold\n"))
+                .collect::<String>(),
+            (0..60)
+                .map(|i| format!("第{i}回の日本語の長い行です。ここは反復する行のテストです。\n"))
+                .collect::<String>(),
+        ] {
+            let mut guard = StreamGuard::default();
+            let mut detected_at = None;
+            let mut accumulated = 0;
+            for chunk in split_chunks(&text, 16) {
+                accumulated += chunk.len();
+                if guard
+                    .push(&event(json!({"content": chunk})), Instant::now())
+                    .unwrap()
+                    == Some(Trip::Repetition)
+                {
+                    detected_at = Some(accumulated);
+                    break;
+                }
+            }
+            assert!(
+                detected_at.is_some_and(|at| at > QUASI_FIRST_BYTES && at <= 8192),
+                "detected_at {detected_at:?}"
+            );
+        }
+    }
+    #[test]
+    fn quasi_shingle_fires_without_newlines_or_period() {
+        let sentences = [
+            "red blue green yellow ",
+            "one two three four ",
+            "apple banana cherry date ",
+            "north south east west ",
+        ];
+        let mut state: u64 = 123456789;
+        let mut text = String::new();
+        for _ in 0..200 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442692011266949393);
+            text.push_str(sentences[(state >> 32) as usize % 4]);
+        }
+        let mut guard = StreamGuard::default();
+        let mut detected_at = None;
+        let mut accumulated = 0;
+        for chunk in split_chunks(&text, 16) {
+            accumulated += chunk.len();
+            if guard
+                .push(&event(json!({"content": chunk})), Instant::now())
+                .unwrap()
+                == Some(Trip::Repetition)
+            {
+                detected_at = Some(accumulated);
+                break;
+            }
+        }
+        assert!(
+            detected_at.is_some_and(|at| at > QUASI_FIRST_BYTES && at <= 8192),
+            "detected_at {detected_at:?}"
+        );
+    }
+    #[test]
+    fn real_files_do_not_fire_in_content_or_tool_arguments() {
+        for text in [
+            include_str!("agent.rs"),
+            include_str!("splash.rs"),
+            include_str!("action_guard.rs"),
+            include_str!("../README.md"),
+        ] {
+            let mut guard = StreamGuard::default();
+            for chunk in split_chunks(text, 16) {
+                assert_eq!(
+                    guard
+                        .push(&event(json!({"content": chunk})), Instant::now())
+                        .unwrap(),
+                    None
+                );
+            }
+            let args = json!({"data": text}).to_string();
+            let mut guard = StreamGuard::default();
+            for chunk in split_chunks(&args, 16) {
+                assert_eq!(
+                    guard
+                        .push(
+                            &event(json!({"tool_calls": [{"index": 0, "function": {"arguments": chunk}}]})),
+                            Instant::now()
+                        )
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+    }
+    #[test]
+    fn numbered_records_json_does_not_fire_in_tool_arguments() {
+        let records: Vec<Value> = (0..500)
+            .map(|i| json!({"id": i, "name": format!("record-{i}"), "value": format!("data-{i}")}))
+            .collect();
+        let pretty = serde_json::to_string_pretty(&json!({"records": records})).unwrap();
+        let args = json!(pretty).to_string();
+        let mut guard = StreamGuard::default();
+        for chunk in split_chunks(&args, 16) {
+            assert_eq!(
+                guard
+                    .push(
+                        &event(json!({
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call",
+                                "function": {"name": "write", "arguments": chunk}
+                            }]
+                        })),
+                        Instant::now()
+                    )
+                    .unwrap(),
+                None
+            );
+        }
     }
 }

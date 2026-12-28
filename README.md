@@ -67,12 +67,12 @@ soryu code-1
 
 | 操作 | 動作 |
 |---|---|
-| ↑ / ↓ | この対話で入力した行を呼び出す。先頭が空白の行は候補に加えない |
+| ↑ / ↓ | プロジェクトの履歴ファイル（最大1000件）から前回の依頼を呼び出す。先頭が空白の行と `/exit` は履歴に残さない |
 | 実行中の Ctrl+C | 同じセッションの実行中・待機中の依頼を中断し、受け付けられたら入力に戻る。実行済みの変更は残る |
 | 入力中の Ctrl+C | 対話を終了する（終了コード130） |
 | `/exit`、空行で Ctrl+D | 最後の依頼の終了コードで対話を終了する |
 
-矢印キー用の入力履歴はメモリ内だけに保持する。送信した依頼は、先頭が空白のものも含めてセッションに保存する。`--resume` で会話を再開できる。
+矢印キー用の入力履歴は、プロジェクトの状態領域の `input_history` に平文で保存する。最大1000件で、権限は 0600。先頭が空白の行と `/exit` は残さない。デーモンと対話を再起動しても前回の依頼が出る。別プロジェクトの依頼は出ない。トークンを変えると以前の履歴が出なくなる。送信した依頼は、先頭が空白のものも含めてセッションに保存する。`--resume` で会話を再開できる。
 
 直前の依頼でファイルの閲覧や検索だけを行い、同じ依頼を再送すると、現在の内容を読み直すようモデルに伝える。以前のシェルコマンドを履歴から自動実行することはない。同一質問・同一 `read` で結果をそのまま答えた連続区間では、直近32回以上を残し、古い32回ずつを送信時にまとめ、記録番号と各回答を保ち、保存履歴を書き換えない。
 
@@ -133,9 +133,12 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 | `GET /v1/sessions/{id}` | 作業場所と確定した `history_version` |
 | `POST /v1/sessions/{id}/fork` | `{"history_version":2}` のように現在の確定版を指定する。不一致は409。履歴と VCM の確定分を共有し、以降は子固有の履歴になる |
 | `POST /v1/sessions/{id}/messages` | `{"content":"依頼内容"}`。任意で `base_version` を指定する。同じセッションへの要求は直列化。SSE で結果またはエラーを送り、`[DONE]` で終了 |
+| `GET /v1/sessions/{id}/input` | グローバルにプロジェクトのスキルを重ねた一覧（同名はプロジェクトが優先）と履歴ファイルのパスを返す。`disable-model-invocation` のスキルも含む |
 | `POST /v1/sessions/{id}/cancel` | その時点の実行中および待機中の要求を中断 |
 | `POST /v1/shutdown` | 新規接続の受け付けを止め、処理中の要求が終わったらデーモンを停止 |
 | `POST /v1/chat/completions` | OpenAI 形式の単発要求。ストリーミング時の使用量は `stream_options.include_usage=true` で取得。ツール呼び出しの実行は呼び出し元が担当 |
+
+`POST /v1/chat/completions` のストリームは `delta.reasoning_content` も逐次返す。セッション API と `--mode json` には流さない。
 
 `require_verification=true` を明示すると、読み取り専用の依頼にも検証を要求する。検証成功後に回答を確定する直前にも作業ツリーの変化を調べる追加照合を行う。通常の CLI では、他の依頼の独立した変更を妨げないため、この追加照合は行わない。
 
@@ -144,6 +147,8 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 `--priority` は `foreground`、`normal`、`background` から選ぶ。新しい通常の対話では `foreground` が既定で、実行中の `background` の推論に一度だけ割り込める。先行処理を待たせたくないときは `soryu --priority normal` を使う。`-p`、`--mode json`、標準入力からの一括実行と API の既定は `normal`。`--resume` では作成時の優先度を維持する。
 
 `--mode json` とセッションのイベントでは、`tool_start` の `data.verify` が検証指定の有無、`tool_end` の `data.verified` がその時点の検証状態を表す。読み取り専用の確認でも、先に行った検証の結果が残ることがある。個々の操作の成否は `tool_end` の `data.code` を見る。子タスクの処理でエラーが発生した場合も `child_end` を通知する。
+
+履歴は 190,000 トークン以上、または 64,000 トークン以上かつ直近8ターンの入力処理時間の割合が25%を超えたときに再構成する。その前に引き継ぎ要約（結論・変更ファイル・棄却した仮説・記録番号）を作り、作れなければ要約なしで再構成して前回のメモを残す。`--mode json` の `memory_rebuild` イベントで `reason` と `handoff` の結果を確認できる。
 
 [旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `high` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
 
@@ -174,6 +179,8 @@ scripts/start-splash-soryu.sh --context 262144 -- python3 -B bench/session_probe
 ```
 
 直接計測には `bench/practical.py --socket PATH --model glimmer_1_5 --effort high --stream` を使う。接続先は必須で、本番ポートは拒否する。`--cache-salt` を省略すると毎問異なる値を使う。出力枠の既定は16,384。強度が `high` 以上で出力枠が16,384以上なら、思考上限は12,288となる。
+
+出力が 16,384 トークンで切れたとき、Splash が `metrics.continuation` を返せば、同じ要求を最大2回（合計 49,152 トークン）自動で続ける。パッチの無い Splash や、反復の介入後、窓に収まらないときは、従来どおり分割の指示に落ちる。[Splash 1.9.2 continuation](patches/splash-1.9.2-continuation/README.md) のパッチを当てた Splash が前提である。
 
 Terminal-Bench は `scripts/start-splash-soryu.sh` を通して `bench/tbench41/run.sh` に新しいジョブ名と対象課題を渡す。Harbor は試行ごとに異なる認証トークンを持つ。ツールは課題コンテナに転送し、接続に失敗したときは実行を停止する。
 

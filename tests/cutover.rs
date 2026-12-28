@@ -1,16 +1,23 @@
 use anyhow::{Context, Result};
 use axum::{Json, Router, routing::post};
+use base64::Engine;
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, client::conn::http1};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::Duration,
 };
 use tokio::{
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     time::{sleep, timeout},
 };
+use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_soryu");
@@ -155,6 +162,50 @@ impl Fixture {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Ok(())
     }
+    fn upstream_reasoning(&self) -> Result<()> {
+        let listener = UnixListener::bind(&self.splash)?;
+        let gate = self._tmp.path().to_path_buf();
+        let app = Router::new()
+            // Why: Replying before reading the body closes the socket mid-write and fails the client with EPIPE.
+            .route(
+                "/v1/chat/completions/count_tokens",
+                post(|_: axum::body::Bytes| async { Json(json!({"input_tokens":100})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(_body): Json<Value>| async move {
+                    let gate = gate.clone();
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    tokio::spawn(async move {
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\"}}]}\n\n".to_owned(),
+                        );
+                        while !gate.join("release-reasoning").exists() {
+                            sleep(Duration::from_millis(10)).await;
+                        }
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"second\"}}]}\n\n".to_owned(),
+                        );
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n".to_owned(),
+                        );
+                        let _ = tx.send(
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"prompt_ms\":1,\"predicted_ms\":5}}\n\n".to_owned(),
+                        );
+                        let _ = tx.send(
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n".to_owned(),
+                        );
+                        let _ = tx.send("data: [DONE]\n\n".to_owned());
+                    });
+                    axum::body::Body::from_stream(
+                        UnboundedReceiverStream::new(rx)
+                            .map(|line| Ok::<_, std::io::Error>(Bytes::from(line))),
+                    )
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Ok(())
+    }
 }
 
 struct Terminal {
@@ -165,10 +216,21 @@ struct Terminal {
 
 impl Terminal {
     fn start(f: &Fixture, utf8: bool, args: &[&str]) -> Result<Self> {
+        Self::start_at(f, utf8, &f.work, args)
+    }
+
+    fn start_at(f: &Fixture, utf8: bool, work: &Path, args: &[&str]) -> Result<Self> {
+        let mut terminal = Self::start_raw(f, utf8, work, args)?;
+        terminal.send("", |text| text.ends_with("soryu>"))?;
+        Ok(terminal)
+    }
+
+    fn start_raw(f: &Fixture, utf8: bool, work: &Path, args: &[&str]) -> Result<Self> {
         use nix::{
             pty::{Winsize, openpty},
             sys::termios::{InputFlags, SetArg, tcgetattr, tcsetattr},
         };
+        use std::os::unix::io::AsRawFd;
         let size = Winsize {
             ws_row: 24,
             ws_col: 80,
@@ -179,21 +241,65 @@ impl Terminal {
         let mut mode = tcgetattr(&tty.slave)?;
         mode.input_flags.set(InputFlags::IUTF8, utf8);
         tcsetattr(&tty.slave, SetArg::TCSANOW, &mode)?;
-        let child = tokio::process::Command::from(f.command())
+        let slave_fd = tty.slave.as_raw_fd();
+        let mut child_cmd = tokio::process::Command::from(f.command());
+        child_cmd.current_dir(work);
+        child_cmd
             .args(args)
             .env("TERM", "xterm-256color")
             .stdin(tty.slave.try_clone()?)
             .stderr(tty.slave)
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut terminal = Self {
+            .kill_on_drop(true);
+        // Why: rustyline 19 draws on /dev/tty, so the child needs this pty as its controlling terminal.
+        unsafe {
+            child_cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = child_cmd.spawn()?;
+        Ok(Self {
             port: tty.master.into(),
             screen: vt100::Parser::default(),
             child,
-        };
-        terminal.send("", |text| text.ends_with("soryu>"))?;
-        Ok(terminal)
+        })
+    }
+
+    fn screen_text(&self) -> String {
+        self.screen.screen().contents()
+    }
+
+    async fn drain_screen(self) -> Result<(Output, String)> {
+        use std::io::Read;
+        let Terminal {
+            mut port,
+            mut screen,
+            child,
+            ..
+        } = self;
+        let drain = tokio::task::spawn_blocking(move || {
+            let mut collected = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                match port.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => collected.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            collected
+        });
+        let output = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+        let collected = drain.await?;
+        screen.process(&collected);
+        Ok((output, screen.screen().contents()))
     }
 
     fn send(&mut self, keys: &str, ready: impl Fn(&str) -> bool) -> Result<String> {
@@ -225,9 +331,27 @@ impl Terminal {
     }
 
     async fn finish(mut self) -> Result<Output> {
-        use std::io::Write;
+        use std::io::{Read, Write};
         self.port.write_all(b"\r")?;
-        Ok(timeout(Duration::from_secs(5), self.child.wait_with_output()).await??)
+        let Terminal {
+            mut port, child, ..
+        } = self;
+        // Why: A session leader on macOS waits for unread output to be read before exiting,
+        // so drain the master while waiting, and join the drain before returning.
+        let drain = tokio::task::spawn_blocking(move || {
+            let mut buf = [0; 1024];
+            loop {
+                match port.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        let output = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+        let _ = drain.await;
+        Ok(output)
     }
 }
 
@@ -380,6 +504,203 @@ async fn interactive_priority_honors_explicit_choice_and_survives_resume() -> Re
             .await?;
         assert_eq!(priority(out)?, want);
     }
+    Ok(())
+}
+
+fn find_history_file(state: &Path) -> Result<PathBuf> {
+    let mut stack = vec![state.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && path.file_name() == Some(std::ffi::OsStr::new("input_history")) {
+                return Ok(path);
+            }
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    anyhow::bail!("input_history not found under {}", state.display())
+}
+
+async fn input_api(f: &Fixture, id: &str) -> Result<Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let workdir = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(f.work.as_os_str().as_encoded_bytes());
+    let mut stream = tokio::net::UnixStream::connect(&f.socket).await?;
+    stream
+        .write_all(
+            format!(
+                "GET /v1/sessions/{id}/input HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nx-soryu-workdir: {workdir}\r\nConnection: close\r\n\r\n",
+                "s".repeat(40)
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    let text = String::from_utf8(buf)?;
+    let body = text
+        .split("\r\n\r\n")
+        .nth(1)
+        .context("missing response body")?;
+    Ok(serde_json::from_str(body)?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_history_survives_daemon_restart() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    terminal.send("最初の依頼\r", |s| {
+        s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
+    })?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    assert!(terminal.finish().await?.status.success());
+    f.stop();
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    terminal.send("\x1b[A", |s| s.ends_with("soryu> 最初の依頼"))?;
+    terminal.send("\x15", |s| s.ends_with("soryu>"))?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    assert!(terminal.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_history_is_scoped_to_the_project() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let second = f.work.with_file_name("second");
+    fs::create_dir(&second)?;
+    fs::create_dir_all(&f.state)?;
+    fs::set_permissions(&f.state, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        f.state.join("projects.json"),
+        serde_json::to_vec(&[&f.work, &second])?,
+    )?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    terminal.send("最初の依頼\r", |s| {
+        s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
+    })?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    assert!(terminal.finish().await?.status.success());
+    let mut terminal = Terminal::start_at(&f, true, &second, &[])?;
+    let screen = terminal.send("\x1b[Ax", |s| s.ends_with("soryu> x"))?;
+    assert!(!screen.contains("最初の依頼"), "{screen}");
+    terminal.send("\x15", |s| s.ends_with("soryu>"))?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    assert!(terminal.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_history_keeps_only_sent_lines_with_private_permissions() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    terminal.send("  空白の行\r", |s| {
+        s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
+    })?;
+    terminal.send("通常の行\r", |s| {
+        s.matches("soryu>").count() >= 3 && s.ends_with("soryu>")
+    })?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    assert!(terminal.finish().await?.status.success());
+    let path = find_history_file(&f.state)?;
+    let text = fs::read_to_string(&path)?;
+    assert!(text.contains("通常の行"), "{text}");
+    assert!(!text.contains("空白の行"), "{text}");
+    assert!(!text.contains("/exit"), "{text}");
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_skills_prefer_project_over_global_and_include_manual() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let global = f._tmp.path().join(".agents/skills/shared");
+    let project = f.work.join(".agents/skills/shared");
+    let manual = f.work.join(".agents/skills/hidden");
+    for (path, desc, manual_flag) in [
+        (global, "global version", false),
+        (project, "project version", false),
+        (manual, "manual version", true),
+    ] {
+        fs::create_dir_all(&path)?;
+        fs::write(
+            path.join("SKILL.md"),
+            format!(
+                "---\nname: {}\ndescription: {desc}\ndisable-model-invocation: {manual_flag}\n---\nbody",
+                path.file_name().unwrap().to_string_lossy()
+            ),
+        )?;
+    }
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    let screen = terminal.screen_text();
+    let id = screen
+        .lines()
+        .find_map(|line| line.strip_prefix("soryu --resume "))
+        .context("missing ID")?
+        .trim();
+    let input = input_api(&f, id).await?;
+    let skills = input["skills"].as_array().context("missing skills")?;
+    let shared = skills
+        .iter()
+        .find(|skill| skill["name"] == "shared")
+        .context("missing shared skill")?;
+    assert_eq!(shared["description"], "project version");
+    assert!(skills.iter().any(|skill| skill["name"] == "hidden"));
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    assert!(terminal.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_failure_is_reported_once_and_the_dialogue_continues() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let bad = f.work.join(".agents/skills/bad");
+    fs::create_dir_all(&bad)?;
+    fs::write(bad.join("SKILL.md"), "no frontmatter")?;
+    f.upstream()?;
+    f.start().await?;
+    let mut terminal = Terminal::start(&f, true, &[])?;
+    let screen = terminal.screen_text();
+    assert_eq!(
+        screen.matches("入力履歴の取得に失敗しました").count(),
+        1,
+        "{screen}"
+    );
+    fs::remove_dir_all(&bad)?;
+    terminal.send("通常の行\r", |s| {
+        s.matches("soryu>").count() >= 2 && s.ends_with("soryu>")
+    })?;
+    terminal.send("/exit", |s| s.ends_with("soryu> /exit"))?;
+    let out = terminal.finish().await?;
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("history"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_mode_does_not_show_progress_on_terminal() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let terminal = Terminal::start_raw(&f, true, &f.work, &["-p", "hello"])?;
+    let (output, screen) = terminal.drain_screen().await?;
+    assert!(output.status.success());
+    assert!(!screen.contains("送信中"), "{screen}");
     Ok(())
 }
 
@@ -845,6 +1166,84 @@ async fn print_priority_is_forwarded_to_upstream() -> Result<()> {
         );
         assert_eq!(String::from_utf8(out.stdout)?.trim(), want);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_stream_delivers_reasoning_sequentially() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream_reasoning()?;
+    f.start().await?;
+    let stream = UnixStream::connect(&f.socket).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let body = json!({"messages":[{"role":"user","content":"reasoning gate"}],"stream":true,"stream_options":{"include_usage":false}});
+    let payload = serde_json::to_vec(&body)?;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Host", "localhost")
+        .header("Authorization", format!("Bearer {}", "s".repeat(40)))
+        .header("Content-Type", "application/json")
+        .header("Connection", "close")
+        .body(Full::new(Bytes::from(payload)))?;
+    let response = sender.send_request(request).await?;
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body_stream = response.into_body();
+    let mut buf = BytesMut::new();
+    let mut chunks: Vec<Value> = Vec::new();
+    let mut released = false;
+    while let Some(frame) = timeout(Duration::from_secs(10), body_stream.frame()).await? {
+        let frame = frame?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        buf.extend_from_slice(data);
+        while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+            let line = buf.split_to(i + 1);
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            if data.trim_ascii() == b"[DONE]" {
+                chunks.push(json!({"done":true}));
+                break;
+            }
+            let chunk: Value = serde_json::from_slice(data)?;
+            chunks.push(chunk);
+            if !released
+                && chunks
+                    .last()
+                    .is_some_and(|c| c["choices"][0]["delta"]["reasoning_content"] == "first")
+            {
+                // Why: The first reasoning chunk must arrive while the upstream is still gated, so release only after it is observed.
+                fs::File::create(f._tmp.path().join("release-reasoning"))?;
+                released = true;
+            }
+        }
+        if chunks.iter().any(|c| c["done"] == true) {
+            break;
+        }
+    }
+    assert!(
+        released,
+        "first reasoning chunk did not arrive before release"
+    );
+    let relevant: Vec<Value> = chunks
+        .iter()
+        .filter_map(|c| {
+            let delta = &c["choices"][0]["delta"];
+            if delta["reasoning_content"].is_string() {
+                Some(json!(delta["reasoning_content"]))
+            } else if delta["content"].is_string() {
+                Some(json!(delta["content"]))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(relevant, [json!("first"), json!("second"), json!("answer")]);
     Ok(())
 }
 

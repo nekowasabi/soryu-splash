@@ -370,6 +370,25 @@ async fn fork(Selected(s): Selected, Param(id): Param<String>, Json(req): Json<F
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
+async fn input(Selected(s): Selected, Param(id): Param<String>) -> Response {
+    let Ok(entry) = s.find(&id) else {
+        return error(StatusCode::NOT_FOUND, "session not found");
+    };
+    let project = match entry.tools.local.catalog().await {
+        Ok(catalog) => catalog,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let mut merged = s.global.0.clone();
+    for (name, skill) in project.0 {
+        merged.insert(name, skill);
+    }
+    let skills: Vec<Value> = merged
+        .values()
+        .map(|skill| json!({"name": skill.name, "description": skill.description}))
+        .collect();
+    Json(json!({"skills": skills, "history": s.data.join("input_history").display().to_string()}))
+        .into_response()
+}
 async fn cancel(Selected(s): Selected, Param(id): Param<String>) -> Response {
     let Ok(e) = s.find(&id) else {
         return error(StatusCode::NOT_FOUND, "session not found");
@@ -651,6 +670,7 @@ pub async fn serve_projects(endpoint: Endpoint, roots: &[PathBuf], splash: &Path
         .route("/v1/sessions/{id}/fork", post(fork))
         .route("/v1/sessions/{id}/messages", post(messages))
         .route("/v1/sessions/{id}/cancel", post(cancel))
+        .route("/v1/sessions/{id}/input", get(input))
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(service.clone(), auth))
@@ -720,11 +740,15 @@ async fn completion(
         let _ = sender.send(chunk(json!({"role":"assistant"}), Value::Null));
     }
     let mut send = |e: crate::splash::Event| {
-        if let Some(sender) = tx
-            && e.kind == "text"
-        {
-            let _ = sender.send(chunk(json!({"content":e.data}), Value::Null));
-        }
+        let Some(sender) = tx else { return };
+        let key = match e.kind {
+            "text" => "content",
+            "reasoning" => "reasoning_content",
+            _ => return,
+        };
+        let mut delta = serde_json::Map::new();
+        delta.insert(key.into(), e.data);
+        let _ = sender.send(chunk(Value::Object(delta), Value::Null));
     };
     let include = body["stream_options"]["include_usage"] == true;
     let reply = s

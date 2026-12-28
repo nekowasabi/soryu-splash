@@ -1,0 +1,302 @@
+--- a/server/backend.py
++++ b/server/backend.py
+@@ -144,10 +144,15 @@
+     bounded: bool = False
+     # Where each token's text starts in the output's text.
+     text_starts: array | tuple = ()
++    # The cumulative continuation, set only where the reason is "length" and the job has a chat format.
++    continuation: tuple = ()
+ 
+     @functools.cached_property
+     def metrics(self):
+-        return metrics_dict(self)
++        metrics = metrics_dict(self)
++        if self.reason == "length" and self.continuation:
++            metrics["continuation"] = list(self.continuation)
++        return metrics
+ 
+ 
+ @dataclass
+@@ -202,6 +207,10 @@
+     generation_prompt_tokens: int = 0
+     # Where the system prompt and tools end; zero without them.
+     head_tokens: int = 0
++    # The previous output's tokens, re-emitted as the head of this output; empty without one.
++    continuation: tuple = ()
++    # How many of `continuation` were thinking tokens, for the reasoning count of this output only.
++    continuation_thinking_tokens: int = 0
+     # How a tool call opens, where the reply may hold one.
+     call_opening: tuple = wire.call_opening()
+     flags: wire.RequestFlag = wire.RequestFlag(0)
+@@ -459,6 +468,8 @@
+     # The engine sent it tokens, so it must not be re-run. Set by the reader thread before the grammar or the streamer
+     # can fail or wait.
+     output_began: bool = False
++    # The continuation was re-emitted once, so a re-run must not repeat it.
++    continuation_replayed: bool = False
+ 
+     def detach(self):
+         self.detached = True
+@@ -1050,8 +1061,9 @@
+         """The engine's limit on the job's thinking, read as the frame is written: a relaunch may lower the output's."""
+         budget, max_new = job.thinking_token_budget, job.max_new_tokens
+         requested = job.requested_max_new_tokens
+-        if budget is not None and requested is not None:
++        if budget is not None and requested is not None and not job.continuation:
+             # Scale the budget to the output the context leaves, so that the answer keeps its share.
++            # A continuation already subtracted its spent tokens, so scaling it again would double-count.
+             budget = budget * max_new // min(requested, budget + max_new)
+         # A model that opens its reasoning itself spends the opening's tokens first, less those the prompt wrote.
+         # A budget past the output limit closes nothing, but strict thinking still needs one.
+@@ -1301,6 +1313,18 @@
+             if not state.start_sent:
+                 state.start_sent = True
+                 job.events.put(("start", None))
++            # Re-emit the continuation once, after the start, so the client reads the whole output again.
++            # A re-run must not repeat it, and the grammar already committed it in preparation.
++            if not state.continuation_replayed and job.continuation:
++                state.continuation_replayed = True
++                stops, on_stop = state.streamer.stops, state.streamer.on_stop
++                state.streamer.stops = None
++                state.streamer.on_stop = None
++                try:
++                    state.streamer.put_tokens(job.continuation)
++                finally:
++                    state.streamer.stops = stops
++                    state.streamer.on_stop = on_stop
+         elif isinstance(event, wire.PromptProgressEvent):
+             # A re-run's prefill starts over, but its client's progress must not go back.
+             if state.retried and event.processed_tokens <= state.progress_forwarded:
+@@ -1373,18 +1397,25 @@
+                 job.constraint.finish()
+             state.streamer.end()
+             stop_sequence = state.streamer.stop_sequence
++            reason = "stop" if stop_sequence is not None else self._FINISH_NAMES[done.reason]
++            # The re-emitted head is not this generation, so the stop count drops it.
++            completion_tokens = (
++                len(state.streamer.token_ids)
++                - (len(job.continuation) if state.continuation_replayed else 0)
++                if stop_sequence is not None
++                else done.completion_tokens
++            )
++            # Only a length answer carries the cumulative continuation, for the next request.
++            continuation = ()
++            if reason == "length" and job.chat_format is not None:
++                replayed_len = len(job.continuation) if state.continuation_replayed else 0
++                continuation = tuple(job.continuation) + tuple(
++                    state.streamer.token_ids[replayed_len:]
++                )
+             result = NativeResult(
+-                reason=(
+-                    "stop"
+-                    if stop_sequence is not None
+-                    else self._FINISH_NAMES[done.reason]
+-                ),
++                reason=reason,
+                 prompt_tokens=done.prompt_tokens,
+-                completion_tokens=(
+-                    len(state.streamer.token_ids)
+-                    if stop_sequence is not None
+-                    else done.completion_tokens
+-                ),
++                completion_tokens=completion_tokens,
+                 option_logits=done.option_logits,
+                 start_to_first_token_ms=done.prefill_micros / 1000.0,
+                 first_token_to_done_ms=done.decode_micros / 1000.0,
+@@ -1398,6 +1429,7 @@
+                 draft_cycles=done.draft_cycles,
+                 bounded=done.bounded,
+                 text_starts=state.streamer.text_starts,
++                continuation=continuation,
+             )
+             if job.keep_reply is not None and stop_sequence is None:
+                 job.keep_reply(state.streamer.token_ids)
+@@ -1526,7 +1558,12 @@
+             record["request_id"] = request_id
+         if result:
+             record["completion_tokens"] = result.completion_tokens
+-            record["metrics"] = result.metrics
++            # The continuation belongs to the answer only; the record must not carry its many ids.
++            record["metrics"] = {
++                key: value
++                for key, value in result.metrics.items()
++                if key != "continuation"
++            }
+         if job.tools_signature:
+             record["tools"] = {
+                 "count": job.tools_signature[0],
+--- a/server/frontend.py
++++ b/server/frontend.py
+@@ -33,6 +33,7 @@
+ from .documents import render_files
+ from .errors import (
+     APIError,
++    ConstraintError,
+     ContextLengthError,
+     ImageCountError,
+     RequestValidationError,
+@@ -166,6 +167,67 @@
+                 end = index
+                 break
+     return end
++
++
++def _validate_continuation(body, vocabulary):
++    """The continuation token ids of a Chat body, or () where it sends none."""
++    if "continuation" not in body:
++        return ()
++    value = body["continuation"]
++    if not isinstance(value, list) or not value:
++        raise APIError(400, "continuation must be a non-empty array of token ids")
++    if any(type(item) is not int or not 0 <= item < vocabulary for item in value):
++        raise APIError(400, "continuation token ids must be in the vocabulary")
++    return tuple(value)
++
++
++def _prompt_begun(tokens, opening):
++    """The length of the longest proper prefix of `opening` that `tokens` ends with."""
++    return max(
++        (
++            length
++            for length in range(len(opening))
++            if tuple(tokens[len(tokens) - length :]) == tuple(opening[:length])
++        ),
++        default=0,
++    )
++
++
++def _scan_continuation(continuation, prompt_tokens, thinking, chat_format):
++    """How many of `continuation` were thinking tokens, and whether its tail is still thinking.
++    The prompt's own opening and a heading written only partway count as begun, as in backend._begun."""
++    start_ids = chat_format.budget_start_ids
++    think_end = chat_format.think_end_id
++    if thinking:
++        state, progress = "open", len(start_ids)
++    elif start_ids:
++        if len(prompt_tokens) >= len(start_ids) and tuple(
++            prompt_tokens[-len(start_ids) :]
++        ) == tuple(start_ids):
++            state, progress = "open", len(start_ids)
++        elif (begun := _prompt_begun(prompt_tokens, start_ids)):
++            state, progress = "partial", begun
++        else:
++            state, progress = "closed", 0
++    else:
++        state, progress = "closed", 0
++    spent = 0
++    for token in continuation:
++        if state == "partial":
++            if token == start_ids[progress]:
++                progress += 1
++                if progress >= len(start_ids):
++                    state = "open"
++            else:
++                state, progress = "closed", 0
++        elif state == "open":
++            if token == think_end:
++                state, progress = "closed", 0
++            else:
++                spent += 1
++        elif start_ids and token == start_ids[0]:
++            state, progress = ("open", 1) if len(start_ids) == 1 else ("partial", 1)
++    return spent, state == "open"
+ 
+ 
+ @dataclass(kw_only=True)
+@@ -1108,6 +1170,7 @@
+     ):
+         """The generation job of a Chat body, prepared under the caller's preparation slot."""
+         # Check cheap fields before the prompt, which may render documents.
++        continuation = _validate_continuation(body, len(self.tokenizer))
+         options = self._generation_options(body, stop_field)
+         n = body.get("n", 1)
+         logprobs = body.get("logprobs")
+@@ -1194,6 +1257,29 @@
+             begun = "" if thinking else self.chat_format.prompt_opens
+             if constraint is not None and begun:
+                 constraint.commit(self._tokenize(begun))
++        # The continuation is the output's head, so its grammar state follows the begun commit.
++        # `finish` consumes it now, so later masks still move; a refusal is a 400.
++        continuation_spent = 0
++        continuation_effective = continuation
++        continuation_budget = options.thinking_token_budget
++        continuation_in_thinking = False
++        if continuation:
++            continuation_spent, continuation_in_thinking = _scan_continuation(
++                continuation, prompt_tokens, thinking, self.chat_format
++            )
++            if continuation_budget is not None:
++                rem = max(0, continuation_budget - continuation_spent)
++                if continuation_in_thinking and rem == 0:
++                    continuation_effective = continuation + (
++                        self.chat_format.think_end_id,
++                    )
++                continuation_budget = rem
++            if constraint is not None:
++                try:
++                    constraint.commit(continuation_effective)
++                    constraint.finish()
++                except ConstraintError as error:
++                    raise APIError(400, str(error), "constraint_error") from error
+         remaining_request_time(deadline)
+         tools_signature = None
+         if tools:
+@@ -1211,6 +1297,9 @@
+                 rendered.video_positions,
+             )
+         remaining_request_time(deadline)
++        # The continuation joins the prompt only here, so every value above came from the prompt alone.
++        if continuation_effective:
++            prompt_tokens = array("I", [*prompt_tokens, *continuation_effective])
+         requested = body.get("max_completion_tokens", body.get("max_tokens"))
+         if output_field is None:
+             # Errors name the field the client sent.
+@@ -1220,6 +1309,14 @@
+                 else "max_tokens"
+             )
+         max_new = self._output_budget(requested, prompt_tokens, output_field)
++        # A tail still in thinking with budget left cannot be capped by the engine, whose
++        # startThinking sees only a prompt ending with the heading itself; cap the output instead.
++        if (
++            continuation_in_thinking
++            and continuation_budget is not None
++            and continuation_budget > 0
++        ):
++            max_new = min(max_new, continuation_budget)
+         # A grammar decides itself when thinking ends, and ignore_eos has no stop token to hold back.
+         if (
+             thinking
+@@ -1247,12 +1344,15 @@
+                 prompt.template_effort,
+             ),
+             chat_format=self.chat_format,
+-            # Dropped where the prompt has no reasoning to cap.
++            # Dropped where the prompt has no reasoning to cap; a continuation's remainder
++            # replaces the budget only here, so the decisions above used the original one.
+             thinking_token_budget=(
+-                options.thinking_token_budget
++                continuation_budget
+                 if thinking or self.chat_format.budget_start_ids
+                 else None
+             ),
++            continuation=continuation_effective,
++            continuation_thinking_tokens=continuation_spent,
+             tool_policy=tool_policy,
+             response_validator=response_validator,
+             response_format=body.get("response_format"),
+--- a/server/server.py
++++ b/server/server.py
+@@ -790,7 +790,12 @@
+         stopped = result.stop_sequence is not None
+         if reader:
+             publish(reader.finish(at_length, stopped))
+-            job.reasoning_tokens = reader.reasoning_tokens(result.text_starts)
++            # The re-emitted head is not this generation, so its thinking tokens drop from the count.
++            job.reasoning_tokens = max(
++                0,
++                reader.reasoning_tokens(result.text_starts)
++                - job.continuation_thinking_tokens,
++            )
+         content = "".join(read["content"])
+         calls = reader.calls if reader else []
+         if not (at_length or stopped or calls):

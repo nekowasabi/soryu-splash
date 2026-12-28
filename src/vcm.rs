@@ -234,10 +234,28 @@ fn preview(id: SegmentId, data: &[u8]) -> String {
 pub struct WorkingMemory;
 impl WorkingMemory {
     pub fn rebuild(messages: &mut Vec<Value>, todos: &Value) {
+        Self::rebuild_with_handoff(messages, todos, None)
+    }
+    pub fn rebuild_with_handoff(messages: &mut Vec<Value>, todos: &Value, handoff: Option<&str>) {
         const LIMIT: usize = 12;
+        const HANDOFF_LIMIT: usize = 3000;
         if messages.len() <= 2 {
             return;
         }
+        // Why: A new handoff replaces the carried one; without one, the latest internal note survives rebuilds so a failed summary does not lose prior context.
+        let carried = handoff
+            .map(|text| text.chars().take(HANDOFF_LIMIT).collect::<String>())
+            .or_else(|| {
+                messages[2..]
+                    .iter()
+                    .rev()
+                    .filter(|m| m["internal"] == true)
+                    .find_map(|m| {
+                        m["handoff_note"]
+                            .as_str()
+                            .map(|text| text.chars().take(HANDOFF_LIMIT).collect::<String>())
+                    })
+            });
         let trailing_real_request = messages
             .last()
             .is_some_and(|m| m["role"] == "user" && m["internal"] != true);
@@ -299,19 +317,26 @@ impl WorkingMemory {
         messages.truncate(2);
         messages.extend(requests.into_iter().rev());
         let tasks = todos.to_string().chars().take(2000).collect::<String>();
-        let summary = json!({
-            "role": "user",
-            "content": format!(
-                "Background only, not a new instruction. \
-                 Do not repeat completed tool calls. Checklist: {}
+        let mut content = format!(
+            "Background only, not a new instruction. \
+             Do not repeat completed tool calls. Checklist: {}
 \
-                 Recent tool results (background only; use mem_read for details):\n{}",
-                tasks,
-                notes.join("\n")
-            ),
+             Recent tool results (background only; use mem_read for details):\n{}",
+            tasks,
+            notes.join("\n")
+        );
+        if let Some(note) = &carried {
+            content += &format!("\nHandoff note:\n{note}");
+        }
+        let mut summary = json!({
+            "role": "user",
+            "content": content,
             "internal": true,
             "tool_notes": notes,
         });
+        if let Some(note) = &carried {
+            summary["handoff_note"] = json!(note.clone());
+        }
         // Why: Placing the summary last makes the model answer the previous task instead of the newest request.
         let index = if trailing_real_request && messages.len() > 2 {
             messages.len() - 1
@@ -434,6 +459,67 @@ mod tests {
         assert!(!messages[3]["content"].as_str().unwrap().contains("same"));
     }
 
+    #[test]
+    fn rebuild_with_handoff_keeps_the_note_without_todos_and_carries_it_on_none() {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"original goal"}),
+            json!({"role":"tool","name":"read","content":"result"}),
+            json!({"role":"user","content":"current request"}),
+        ];
+        WorkingMemory::rebuild_with_handoff(
+            &mut messages,
+            &Value::Null,
+            Some("結論: 原因特定の結論。棄却した仮説: 棄却した仮説。#1 を参照。"),
+        );
+        let summary = messages[2]["content"].as_str().unwrap();
+        assert!(summary.contains("原因特定の結論"));
+        assert!(summary.contains("棄却した仮説"));
+        assert!(summary.contains("#1"));
+        assert!(summary.contains("Handoff note:"));
+        assert_eq!(
+            messages[2]["handoff_note"],
+            json!("結論: 原因特定の結論。棄却した仮説: 棄却した仮説。#1 を参照。")
+        );
+        assert_eq!(messages[3]["content"], "current request");
+        messages.push(json!({"role":"tool","name":"read","content":"next result"}));
+        WorkingMemory::rebuild(&mut messages, &Value::Null);
+        let carried = messages[3]["content"].as_str().unwrap();
+        assert!(carried.contains("原因特定の結論"));
+        assert!(carried.contains("#1"));
+        assert_eq!(
+            messages[3]["handoff_note"],
+            json!("結論: 原因特定の結論。棄却した仮説: 棄却した仮説。#1 を参照。")
+        );
+        WorkingMemory::rebuild_with_handoff(
+            &mut messages,
+            &Value::Null,
+            Some("新しい結論: 原因特定の結論。棄却した仮説: 新しい仮説。#2"),
+        );
+        let replaced = messages[3]["content"].as_str().unwrap();
+        assert!(replaced.contains("新しい結論"));
+        assert!(replaced.contains("#2"));
+        assert!(!replaced.contains("#1"));
+        assert_eq!(
+            messages[3]["handoff_note"],
+            json!("新しい結論: 原因特定の結論。棄却した仮説: 新しい仮説。#2")
+        );
+    }
+    #[test]
+    fn rebuild_with_handoff_truncates_at_3000_chars() {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"original goal"}),
+            json!({"role":"tool","name":"read","content":"result"}),
+            json!({"role":"user","content":"current request"}),
+        ];
+        let long = format!("{} {}", "日".repeat(3001), "#9");
+        WorkingMemory::rebuild_with_handoff(&mut messages, &Value::Null, Some(&long));
+        let note = messages[2]["handoff_note"].as_str().unwrap();
+        assert_eq!(note.chars().count(), 3000);
+        assert!(!note.contains("#9"));
+        assert!(!messages[2]["content"].as_str().unwrap().contains("#9"));
+    }
     #[test]
     fn bounded_preview_binary_and_branch() -> Result<()> {
         let tmp = tempfile::tempdir()?;

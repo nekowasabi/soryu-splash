@@ -122,7 +122,8 @@ impl Cursor {
 pub fn forward(tx: Events) -> impl FnMut(Event) + Send {
     let mut cursor = Cursor::default();
     move |e| {
-        if cursor.accept(&e) {
+        // Why: Reasoning is only for the chat stream; session and JSON consumers must see the same output as before, while the cursor still advances so duplicate detection is unchanged.
+        if cursor.accept(&e) && e.kind != "reasoning" {
             let _ = tx.send(
                 json!({"type":e.kind,"id":e.turn.session_id,"turn":e.turn.turn_id,
               "attempt":e.turn.attempt_id,"seq":e.turn.event_seq,"data":e.data}),
@@ -265,6 +266,13 @@ impl Workers {
             self.parent.next_turn(),
             h.salt.clone(),
         );
+        let mut observer = forward(self.events.clone());
+        let (mut body, n) = self
+            .agent
+            .prepare(h, &defs, false, &self.cancel, &mut turn, &mut observer)
+            .await?;
+        body["max_tokens"] = json!(512);
+        body["thinking_token_budget"] = json!(256);
         let reply = self
             .agent
             .infer_turn(
@@ -272,13 +280,8 @@ impl Workers {
                 h.priority,
                 512,
                 &mut turn,
-                &mut forward(self.events.clone()),
-                async {
-                    let (mut body, n) = self.agent.prepare(h, &defs, false).await?;
-                    body["max_tokens"] = json!(512);
-                    body["thinking_token_budget"] = json!(256);
-                    Ok::<_, anyhow::Error>((body, n))
-                },
+                &mut observer,
+                async move { Ok::<_, anyhow::Error>((body, n)) },
             )
             .await?;
         if reply.finish_reason == "stop" {
@@ -543,6 +546,31 @@ mod tests {
             assert!(reply.contains(&format!("candidate-{n}")))
         }
         assert!(!group_result(false, &rows, "findings").contains(SKIP));
+    }
+    #[test]
+    fn forward_drops_reasoning_but_keeps_text_and_dedup() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let mut fwd = forward(tx);
+        let mut reasoning = Event {
+            turn: TurnEnvelope::new(SessionId("x".into()), Default::default(), 1, "s".into()),
+            kind: "reasoning",
+            data: json!("think"),
+        };
+        reasoning.turn.event_seq = 1;
+        fwd(reasoning);
+        let mut text = Event {
+            turn: TurnEnvelope::new(SessionId("x".into()), Default::default(), 1, "s".into()),
+            kind: "text",
+            data: json!("answer"),
+        };
+        text.turn.event_seq = 2;
+        fwd(text.clone());
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first["type"], "text");
+        assert_eq!(first["data"], json!("answer"));
+        assert!(rx.try_recv().is_err());
+        fwd(text);
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn drops_old_attempts_and_duplicate_events() {
