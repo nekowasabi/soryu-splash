@@ -256,6 +256,13 @@ impl ToolExecutor for Tools {
         if name == "task" && args["wait"] == true {
             return Ok(ToolOutput::failure("No tasks were pending"));
         }
+        if name == "edit"
+            && args["edits"]
+                .as_array()
+                .is_some_and(|edits| edits.iter().any(|e| e["oldText"] == "missing"))
+        {
+            return Ok(ToolOutput::failure("expected one literal match"));
+        }
         Ok(ToolOutput::text("ok"))
     }
 }
@@ -734,6 +741,46 @@ async fn failed_edit_is_refused_before_second_execution() -> Result<()> {
     assert_eq!(blocked, 1);
     assert_eq!(edit_ends, 1);
     assert_eq!(std::fs::read_to_string(&file)?, "A");
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_edit_preserves_verification_and_completes_without_recheck() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["checkfile", "editMissing", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash", "edit"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_edit_requires_reverification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["checkfile", "editA", "done", "checkfile", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash", "edit", "bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 5);
     Ok(())
 }
 

@@ -762,7 +762,8 @@ impl Progress {
                 self.verified_tree = None;
             }
         }
-        if matches!(name, "edit" | "write") {
+        // Why: A failed edit/write leaves the file unchanged, so only a success or a timeout (code 124, where a write may have completed) invalidates verification.
+        if matches!(name, "edit" | "write") && (output.code == 0 || output.code == 124) {
             self.changed = true;
             self.verified_tree = None;
         }
