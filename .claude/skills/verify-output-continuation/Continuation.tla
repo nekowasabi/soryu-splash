@@ -31,10 +31,14 @@ GuardFail == /\ phase = "running"
              /\ attempt_id >= MaxAttempts
              /\ phase' = "failed"
              /\ UNCHANGED <<continuations, attempt_id, attached>>
+ContinuationRejected == /\ phase = "running"
+                         /\ attached = TRUE
+                         /\ phase' = "returned"
+                         /\ UNCHANGED <<continuations, attempt_id, attached>>
 Stay == /\ phase \in {"returned", "failed"}
         /\ UNCHANGED vars
 Next == Complete \/ LengthWithContinuation \/ LengthNoContinuation
-        \/ LengthWindowOverflow \/ GuardRetry \/ GuardFail \/ Stay
+        \/ LengthWindowOverflow \/ GuardRetry \/ GuardFail \/ ContinuationRejected \/ Stay
 ContinuationRule == continuations <= MaxContinuations
                     /\ (attempt_id = 0 \/ attached = FALSE)
 TerminalCheck == phase \in {"running", "returned", "failed"}

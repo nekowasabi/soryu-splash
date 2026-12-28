@@ -1,6 +1,9 @@
+use anyhow::Result;
 use serde_json::{Value, json};
 use soryu::{
+    agent::{Agent, History, Session, Status},
     splash::{InferenceBackend, Splash, intervene},
+    tools::{ToolExecutor, ToolOutput},
     types::{HistoryVersion, SessionId, TurnEnvelope},
 };
 use tokio::{
@@ -166,6 +169,9 @@ async fn receive_req(listener: &UnixListener) -> (UnixStream, String, Value) {
 }
 fn sse_line(v: Value) -> String {
     format!("data: {}\n\n", v)
+}
+fn http_error_response(status: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
 }
 fn status_response() -> Vec<u8> {
     let body = json!({"state":{"active_lanes":0},"active_requests":[]}).to_string();
@@ -507,6 +513,69 @@ async fn repetition_during_continuation_removes_continuation_before_intervention
 }
 
 #[tokio::test]
+async fn intervention_after_continuation_trip_then_http_400_does_not_fallback() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let server = async {
+        let mut chats = Vec::new();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                length_script("Hello ", Some(json!([1, 2, 3])))
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        let _ = c
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    repeated_script()
+                )
+                .as_bytes(),
+            )
+            .await;
+        let (mut c, path, _) = receive_req(&sock).await;
+        assert!(path.contains("/status"));
+        c.write_all(&status_response()).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        c.write_all(&http_error_response("400 Bad Request"))
+            .await
+            .unwrap();
+        chats
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (chats, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    assert!(reply.is_err());
+    assert_eq!(chats.len(), 3);
+    assert_eq!(chats[1]["continuation"], json!([1, 2, 3]));
+    assert!(chats[2].get("continuation").is_none());
+    assert_eq!(chats[2]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        chats[2]["messages"][1]["content"],
+        soryu::splash::RETRIES[0]
+    );
+    assert_eq!(chats[2]["repetition_penalty"], 1.08);
+    assert_eq!(turn.attempt_id, 1);
+    assert_eq!(events.iter().filter(|e| e.kind == "incomplete").count(), 1);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn reasoning_deltas_arrive_in_order_before_text() {
     let (_dir, sock, client, mut turn, body) = setup();
     let responder = tokio::spawn(async move {
@@ -582,4 +651,317 @@ async fn continuation_does_not_repeat_reasoning() {
     };
     assert_eq!(joined("reasoning"), "思考の続き");
     assert_eq!(joined("text"), "Hello world");
+}
+
+#[tokio::test]
+async fn first_continuation_http_400_returns_initial_length() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, second) = receive_req(&sock).await;
+        c.write_all(&http_error_response("400 Bad Request"))
+            .await
+            .unwrap();
+        second
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (second, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "length");
+    assert_eq!(reply.continuation, Some(vec![1, 2, 3]));
+    assert_eq!(reply.message["content"], "Hello ");
+    assert_eq!(second["continuation"], json!([1, 2, 3]));
+    assert!(events.iter().filter(|e| e.kind == "incomplete").count() == 0);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn second_continuation_http_400_returns_first_continuation_length() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let second = length_script("Hello world", Some(json!([1, 2, 3, 4])));
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{second}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, third) = receive_req(&sock).await;
+        c.write_all(&http_error_response("400 Bad Request"))
+            .await
+            .unwrap();
+        third
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (third, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "length");
+    assert_eq!(reply.continuation, Some(vec![1, 2, 3, 4]));
+    assert_eq!(reply.message["content"], "Hello world");
+    assert_eq!(third["continuation"], json!([1, 2, 3, 4]));
+    assert!(events.iter().filter(|e| e.kind == "incomplete").count() == 0);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        2
+    );
+    let joined: String = events
+        .iter()
+        .filter(|e| e.kind == "text")
+        .map(|e| e.data.as_str().unwrap())
+        .collect();
+    assert_eq!(joined, "Hello world");
+}
+
+#[tokio::test]
+async fn continuation_sse_invalid_request_before_output_returns_previous_length() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let error =
+        sse_line(json!({"error":{"type":"invalid_request_error","message":"bad continuation"}}))
+            + "data: [DONE]\n\n";
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, second) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{error}").as_bytes())
+            .await
+            .unwrap();
+        second
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (second, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "length");
+    assert_eq!(reply.continuation, Some(vec![1, 2, 3]));
+    assert_eq!(second["continuation"], json!([1, 2, 3]));
+    assert!(events.iter().filter(|e| e.kind == "incomplete").count() == 0);
+}
+
+#[tokio::test]
+async fn continuation_http_500_does_not_fallback() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&http_error_response("500 Internal Error"))
+            .await
+            .unwrap();
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let ((), reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    assert!(reply.is_err());
+    assert_eq!(events.iter().filter(|e| e.kind == "incomplete").count(), 1);
+}
+
+#[tokio::test]
+async fn continuation_disconnect_does_not_fallback() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                sse_line(json!({"choices":[{"delta":{"content":"world"}}]}))
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(c);
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let ((), reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    assert!(reply.is_err());
+    assert_eq!(events.iter().filter(|e| e.kind == "incomplete").count(), 1);
+}
+
+#[tokio::test]
+async fn continuation_cancel_does_not_fallback() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                sse_line(json!({"choices":[{"delta":{"content":"Hello world"}}]}))
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(1), c.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| {
+        if e.kind == "text" && e.data.as_str() == Some("world") {
+            token.cancel();
+        }
+        events.push(e);
+    };
+    let ((), reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    assert!(reply.is_err());
+    assert_eq!(events.iter().filter(|e| e.kind == "incomplete").count(), 1);
+}
+
+#[tokio::test]
+async fn initial_http_400_does_not_fallback() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let server = async {
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&http_error_response("400 Bad Request"))
+            .await
+            .unwrap();
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let ((), reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    assert!(reply.is_err());
+    assert_eq!(events.iter().filter(|e| e.kind == "incomplete").count(), 1);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        0
+    );
+}
+
+struct NoopExecutor;
+impl ToolExecutor for NoopExecutor {
+    async fn execute(&self, _name: &str, _args: &Value) -> Result<ToolOutput> {
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+#[tokio::test]
+async fn agent_run_falls_back_to_truncated_instruction_after_continuation_http_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let sock = UnixListener::bind(&path).unwrap();
+    let agent = Agent::new(Splash::new(path));
+    let mut history = History::new(
+        SessionId("agent".into()),
+        "scope".into(),
+        vec![
+            json!({"role":"system","content":"sys"}),
+            json!({"role":"user","content":"goal"}),
+        ],
+    );
+    history.require_verification = false;
+    let session = Session::new(history, dir.path()).unwrap();
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let server = async {
+        let mut requests = Vec::new();
+        let (mut c, _, req) = receive_req(&sock).await;
+        requests.push(req);
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        requests.push(req);
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}").as_bytes())
+            .await
+            .unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        requests.push(req);
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        requests.push(req);
+        c.write_all(&http_error_response("400 Bad Request"))
+            .await
+            .unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        requests.push(req);
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        requests.push(req);
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                stop_script("done")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        requests
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (requests, outcome) = tokio::join!(
+        server,
+        agent.run(&session, &NoopExecutor, None, &token, &mut observe)
+    );
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.status, Status::Complete);
+    assert_eq!(outcome.text, "done");
+    assert_eq!(requests.len(), 6);
+    assert!(requests[1].get("continuation").is_none());
+    assert_eq!(requests[3]["continuation"], json!([1, 2, 3]));
+    assert!(requests[5].get("continuation").is_none());
+    assert_eq!(requests[5]["repetition_penalty"], 1.08);
+    assert_eq!(
+        requests[5]["messages"].as_array().unwrap().last().unwrap()["content"],
+        "Output was truncated. Break the next action into smaller steps. No partial tool was run."
+    );
+    assert!(events.iter().filter(|e| e.kind == "incomplete").count() == 0);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        1
+    );
 }
