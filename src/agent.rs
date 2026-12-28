@@ -14,7 +14,7 @@ use std::{
     path::Path,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::Mutex;
@@ -189,6 +189,7 @@ pub struct Session {
     serial: Mutex<()>,
     committed: RwLock<Snapshot>,
     next: AtomicU64,
+    dirty: AtomicBool,
 }
 impl Session {
     pub fn new(history: History, root: &Path) -> Result<Self> {
@@ -200,6 +201,7 @@ impl Session {
             serial: Mutex::new(()),
             next: AtomicU64::new(snapshot.history.turn),
             committed: RwLock::new(snapshot),
+            dirty: AtomicBool::new(false),
         }
     }
     pub(crate) fn next_turn(&self) -> u64 {
@@ -218,6 +220,13 @@ impl Session {
         s.history.turn = self.next.load(Ordering::Relaxed);
         s.history.version.0 += 1;
         *self.committed.write().unwrap() = s.clone();
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
+    }
+    pub(crate) fn mark_saved(&self) {
+        self.dirty.store(false, Ordering::Relaxed);
     }
 }
 
@@ -770,5 +779,24 @@ impl Progress {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_marks_dirty_and_mark_saved_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(SessionId("test".to_owned()), "salt".to_owned(), vec![]);
+        let memory = VcmStore::open(dir.path(), SessionId("test".to_owned()), vec![]).unwrap();
+        let session = Session::restore(Snapshot { history, memory });
+        assert!(!session.is_dirty());
+        let mut s = session.snapshot();
+        session.commit(&mut s);
+        assert!(session.is_dirty());
+        session.mark_saved();
+        assert!(!session.is_dirty());
     }
 }

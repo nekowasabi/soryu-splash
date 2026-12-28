@@ -252,6 +252,18 @@ impl LocalSandboxExecutor {
     pub fn work(&self) -> &Path {
         &self.work
     }
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        Self {
+            work: PathBuf::from("/"),
+            exe: PathBuf::from("/"),
+            frozen: Vec::new(),
+            skills: Vec::new(),
+            gate: Arc::new(AsyncMutex::new(())),
+            read_only: false,
+            cargo_home: None,
+        }
+    }
     pub async fn catalog(&self) -> Result<Catalog> {
         let output = self.execute("_project_skills", &Value::Null).await?;
         ensure!(output.code == 0, "{}", output.stderr);

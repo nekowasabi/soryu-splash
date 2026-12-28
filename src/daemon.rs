@@ -163,6 +163,9 @@ impl FromRequestParts<Shared> for Selected {
     }
 }
 
+// Why: Cap resident sessions so a long-lived daemon does not retain every history and mmap ever created.
+const SESSION_LIMIT: usize = 64;
+
 struct Project {
     agent: Arc<Agent<Splash>>,
     global: Arc<Catalog>,
@@ -197,6 +200,7 @@ impl Project {
     }
     fn save(&self, e: &Entry) -> Result<()> {
         let snap = e.session.snapshot();
+        let version = snap.history.version;
         let path = self.data.join(format!("{}.json", snap.history.id.0));
         let mut temp = tempfile::NamedTempFile::new_in(&self.data)?;
         let saved = Saved {
@@ -211,6 +215,9 @@ impl Project {
         }
         temp.as_file().sync_all()?;
         temp.persist(path)?;
+        if e.session.snapshot().history.version == version {
+            e.session.mark_saved();
+        }
         Ok(())
     }
     fn entry(&self, local: LocalSandboxExecutor, session: Session) -> Arc<Entry> {
@@ -233,14 +240,17 @@ impl Project {
         );
         let entry = self.entry(local, session);
         self.save(&entry)?;
-        sessions.insert(id, entry.clone());
+        sessions.insert(id.clone(), entry.clone());
+        evict(&mut sessions, &id);
         Ok(entry)
     }
     fn find(&self, id: &str) -> Result<Arc<Entry>> {
         Uuid::parse_str(id)?;
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(entry) = sessions.get(id) {
-            return Ok(entry.clone());
+            let entry = entry.clone();
+            evict(&mut sessions, id);
+            return Ok(entry);
         }
         let file = fs::File::open(self.data.join(format!("{id}.json")))?;
         let saved: Saved = serde_json::from_reader(BufReader::new(file))?;
@@ -258,7 +268,23 @@ impl Project {
             }),
         );
         sessions.insert(id.to_owned(), e.clone());
+        evict(&mut sessions, id);
         Ok(e)
+    }
+}
+
+fn evict(sessions: &mut HashMap<String, Arc<Entry>>, current: &str) {
+    while sessions.len() > SESSION_LIMIT {
+        let Some(id) = sessions
+            .iter()
+            .find(|(id, entry)| {
+                id.as_str() != current && Arc::strong_count(entry) == 1 && !entry.session.is_dirty()
+            })
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        sessions.remove(&id);
     }
 }
 
@@ -799,4 +825,179 @@ async fn chat(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
         }
     });
     stream(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_for(root: &Path, id: &str, dirty: bool) -> Arc<Entry> {
+        let history = History::new(SessionId(id.to_owned()), "salt".to_owned(), vec![]);
+        let memory = VcmStore::open(root, SessionId(id.to_owned()), vec![]).unwrap();
+        let session = Session::restore(Snapshot { history, memory });
+        if dirty {
+            let mut s = session.snapshot();
+            session.commit(&mut s);
+        }
+        Arc::new(Entry {
+            session: Arc::new(session),
+            tools: GatedTools {
+                local: LocalSandboxExecutor::dummy(),
+                hook: None,
+            },
+            serial: AsyncMutex::new(()),
+            cancel: Mutex::new(CancellationToken::new()),
+        })
+    }
+    fn push(map: &mut HashMap<String, Arc<Entry>>, root: &Path, id: &str, dirty: bool) {
+        map.insert(id.to_owned(), entry_for(root, id, dirty));
+    }
+    fn fill(root: &Path, count: usize, dirty_id: Option<&str>) -> HashMap<String, Arc<Entry>> {
+        let mut map = HashMap::new();
+        for i in 0..count {
+            let id = format!("id-{i}");
+            push(&mut map, root, &id, dirty_id == Some(&id));
+        }
+        map
+    }
+
+    #[test]
+    fn evicts_unused_over_limit_keeping_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 65, None);
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 64);
+        assert!(map.contains_key("id-64"));
+    }
+
+    #[test]
+    fn keeps_in_use_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 65, None);
+        let held = map.get("id-1").unwrap().clone();
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 64);
+        assert!(map.contains_key("id-1"));
+        assert!(map.contains_key("id-64"));
+        drop(held);
+    }
+
+    #[test]
+    fn keeps_dirty_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 65, Some("id-2"));
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 64);
+        assert!(map.contains_key("id-2"));
+        assert!(map.contains_key("id-64"));
+    }
+
+    #[test]
+    fn no_eviction_at_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 64, None);
+        evict(&mut map, "id-63");
+        assert_eq!(map.len(), 64);
+    }
+
+    fn fill_all_dirty_except(
+        root: &Path,
+        count: usize,
+        except_id: &str,
+    ) -> HashMap<String, Arc<Entry>> {
+        let mut map = HashMap::new();
+        for i in 0..count {
+            let id = format!("id-{i}");
+            push(&mut map, root, &id, id != except_id);
+        }
+        map
+    }
+    fn project_for(root: &Path) -> Project {
+        Project {
+            agent: Arc::new(Agent::new(Splash::new(PathBuf::from("/")))),
+            global: Arc::new(Catalog::default()),
+            root: root.to_path_buf(),
+            data: root.to_path_buf(),
+            secret: blake3::hash(b"test"),
+            hook: None,
+            sessions: Mutex::new(HashMap::new()),
+            contracts: AsyncMutex::new(()),
+        }
+    }
+
+    #[test]
+    fn keeps_all_in_use_except_one_evictable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 65, None);
+        let held: Vec<Arc<Entry>> = map
+            .iter()
+            .filter(|(id, _)| id.as_str() != "id-10")
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 64);
+        assert!(!map.contains_key("id-10"));
+        for i in 0..65 {
+            if i != 10 {
+                assert!(map.contains_key(&format!("id-{i}")), "id-{i} should remain");
+            }
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn keeps_all_dirty_except_one_evictable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill_all_dirty_except(dir.path(), 65, "id-10");
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 64);
+        assert!(!map.contains_key("id-10"));
+        for i in 0..65 {
+            if i != 10 {
+                assert!(map.contains_key(&format!("id-{i}")), "id-{i} should remain");
+            }
+        }
+    }
+
+    #[test]
+    fn evicts_many_over_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 100, None);
+        evict(&mut map, "id-99");
+        assert_eq!(map.len(), 64);
+        assert!(map.contains_key("id-99"));
+    }
+
+    #[test]
+    fn keeps_current_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill(dir.path(), 65, Some("id-64"));
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 64);
+        assert!(map.contains_key("id-64"));
+    }
+
+    #[test]
+    fn no_eviction_when_all_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = fill_all_dirty_except(dir.path(), 65, "none");
+        evict(&mut map, "id-64");
+        assert_eq!(map.len(), 65);
+    }
+
+    #[test]
+    fn save_clears_dirty_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_for(dir.path());
+        let entry = entry_for(dir.path(), "id-1", true);
+        assert!(entry.session.is_dirty());
+        project.save(&entry).unwrap();
+        assert!(!entry.session.is_dirty());
+        assert!(dir.path().join("id-1.json").try_exists().unwrap());
+        let mut s = entry.session.snapshot();
+        entry.session.commit(&mut s);
+        assert!(entry.session.is_dirty());
+        project.save(&entry).unwrap();
+        assert!(!entry.session.is_dirty());
+    }
 }
