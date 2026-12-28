@@ -209,6 +209,13 @@ impl Splash {
                     break 'frames t;
                 }
                 let delta = &event["choices"][0]["delta"];
+                // Why: Reasoning must reach the client before the answer it precedes, so it is emitted first when a delta carries both.
+                if let Some(reasoning) = delta["reasoning_content"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    emit(turn, observer, "reasoning", Value::String(reasoning.into()));
+                }
                 if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
                     if skip_remaining == 0 {
                         emit(turn, observer, "text", Value::String(text.into()));

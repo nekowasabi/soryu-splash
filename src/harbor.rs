@@ -36,7 +36,8 @@ pub async fn run() -> Result<u8> {
     )?;
     let cancel = CancellationToken::new();
     let mut observer = |event: Event| {
-        if event.kind != "text" {
+        // Why: Reasoning is only for the chat stream; the trial record must keep the same output as before.
+        if event.kind != "text" && event.kind != "reasoning" {
             println!(
                 "{}",
                 json!({"kind":event.kind,"turn":event.turn.turn_id,"attempt":event.turn.attempt_id,"data":event.data})
