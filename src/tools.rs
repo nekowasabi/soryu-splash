@@ -297,9 +297,9 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    struct UmaskGuard(u16);
+    struct UmaskGuard(libc::mode_t);
     impl UmaskGuard {
-        fn new(mask: u16) -> Self {
+        fn new(mask: libc::mode_t) -> Self {
             Self(unsafe { libc::umask(mask) })
         }
     }
