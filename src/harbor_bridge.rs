@@ -110,7 +110,7 @@ impl HarborBridgeExecutor {
                 }
                 return match edited(current.stdout,a) {
                     Ok(text)=>self.write(&path,&text,limit).await,
-                    Err(error)=>Ok(ToolOutput::failure(error)),
+                    Err(error)=>Ok(ToolOutput::failure(format!("{error:#}"))),
                 };
             }
             "write" => return self.write(&path, arg(a, "content")?, limit).await,

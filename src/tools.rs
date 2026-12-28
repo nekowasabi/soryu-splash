@@ -130,14 +130,22 @@ pub fn edited(mut text: String, args: &Value) -> Result<String> {
         .as_array()
         .filter(|a| !a.is_empty())
         .context("missing edits")?;
-    for e in edits {
+    for (index, e) in edits.iter().enumerate() {
         let old = arg(e, "oldText")?;
-        let Some(start) = text.find(old) else {
-            bail!("expected one literal match");
-        };
+        let n = index + 1;
+        ensure!(!old.is_empty(), "edit {n}: oldText is empty");
+        // Why: Count overlapping occurrences too, so "aa" in "aaa" is ambiguous.
+        let mut found = text
+            .char_indices()
+            .filter(|(at, _)| text[*at..].starts_with(old));
+        let (start, _) = found
+            .next()
+            .with_context(|| format!("edit {n}: oldText not found (expected one literal match)"))?;
+        let more = found.count();
         ensure!(
-            !old.is_empty() && text.rfind(old) == Some(start),
-            "expected one literal match"
+            more == 0,
+            "edit {n}: oldText matches {} times (expected one literal match)",
+            more + 1
         );
         text.replace_range(start..start + old.len(), arg(e, "newText")?);
     }
@@ -218,10 +226,13 @@ fn command(mut command: Command, limit: u64) -> Result<ToolOutput> {
 fn local(name: &str, a: &Value) -> Result<ToolOutput> {
     let path = Path::new(a["path"].as_str().unwrap_or("."));
     let result = match name {
-        "read" => read_file(path, a)?,
+        "read" => read_file(path, a).with_context(|| format!("read {}", path.display()))?,
         "edit" | "write" => {
             let text = if name == "edit" {
-                edited(fs::read_to_string(path)?, a)?
+                edited(
+                    fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+                    a,
+                )?
             } else {
                 arg(a, "content")?.to_owned()
             };
@@ -232,22 +243,32 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
             } else {
                 parent
             };
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create directory {}", parent.display()))?;
             ensure!(!path.is_symlink(), "refusing to replace a symlink");
             // Why: A new file should get the usual 0666 & ~umask permissions, not the temp file's 0600.
             let mut file = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o666))
-                .tempfile_in(parent)?;
-            file.write_all(text.as_bytes())?;
+                .tempfile_in(parent)
+                .with_context(|| format!("create temporary file in {}", parent.display()))?;
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("write {}", path.display()))?;
             if let Ok(meta) = path.metadata() {
-                file.as_file().set_permissions(meta.permissions())?;
+                file.as_file()
+                    .set_permissions(meta.permissions())
+                    .with_context(|| format!("set permissions {}", path.display()))?;
             }
-            file.persist(path)?;
+            file.persist(path)
+                .with_context(|| format!("write {}", path.display()))?;
             format!("Wrote {} bytes to {}", text.len(), path.display())
         }
         "ls" => {
-            let mut names = fs::read_dir(path)?
-                .map(|r| Ok(r?.file_name().to_string_lossy().into_owned()))
+            let mut names = fs::read_dir(path)
+                .with_context(|| format!("list {}", path.display()))?
+                .map(|r| {
+                    let entry = r.with_context(|| format!("list {}", path.display()))?;
+                    Ok(entry.file_name().to_string_lossy().into_owned())
+                })
                 .collect::<Result<Vec<_>>>()?;
             names.sort();
             names.join("\n")
@@ -302,7 +323,7 @@ pub fn worker() -> Result<()> {
     } else {
         local(arg(&req, "name")?, &req["arguments"])
     }
-    .unwrap_or_else(ToolOutput::failure);
+    .unwrap_or_else(|e| ToolOutput::failure(format!("{e:#}")));
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, &output)?;
     stdout.flush()?;
@@ -458,6 +479,117 @@ mod tests {
         assert_eq!(listed.code, 0, "{listed:?}");
         assert!(listed.stdout.contains("a.txt"), "{listed:?}");
         assert!(start.elapsed() < Duration::from_secs(4));
+        Ok(())
+    }
+
+    #[test]
+    fn second_edit_not_found_reports_number_and_reason() {
+        let args = json!({"edits":[{"oldText":"a","newText":"b"},{"oldText":"zzz","newText":"q"}]});
+        let err = edited("a".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("edit 2: oldText not found"), "{rendered}");
+        assert!(rendered.contains("one literal match"), "{rendered}");
+    }
+
+    #[test]
+    fn multiple_matches_report_number_and_count() {
+        let args = json!({"edits":[{"oldText":"match","newText":"value"}]});
+        let err = edited("match match match".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("edit 1: oldText matches 3 times"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("one literal match"), "{rendered}");
+    }
+
+    #[test]
+    fn overlapping_matches_are_counted() {
+        let args = json!({"edits":[{"oldText":"aa","newText":"b"}]});
+        let err = edited("aaaa".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("edit 1: oldText matches 3 times"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn empty_old_text_has_its_own_wording() {
+        let args = json!({"edits":[{"oldText":"","newText":"b"}]});
+        let err = edited("a".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("edit 1: oldText is empty"), "{rendered}");
+        assert!(!rendered.contains("one literal match"), "{rendered}");
+    }
+
+    #[test]
+    fn later_edits_count_against_the_current_text() {
+        let args = json!({"edits":[{"oldText":"a","newText":"b b"},{"oldText":"b","newText":"c"}]});
+        let err = edited("a b".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("edit 2: oldText matches 3 times"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn single_match_replaces() {
+        let args = json!({"edits":[{"oldText":"a","newText":"b"}]});
+        assert_eq!(edited("a".to_owned(), &args).unwrap(), "b");
+    }
+
+    #[test]
+    fn read_and_ls_errors_include_the_path_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let missing = tmp.path().join("missing");
+        let read_err = local("read", &json!({"path": missing.display().to_string()})).unwrap_err();
+        let rendered = format!("{read_err:#}");
+        assert!(
+            rendered.contains(&missing.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("No such file"), "{rendered}");
+        let ls_err = local("ls", &json!({"path": missing.display().to_string()})).unwrap_err();
+        let rendered = format!("{ls_err:#}");
+        assert!(
+            rendered.contains(&missing.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("No such file"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn edit_error_includes_the_path_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let missing = tmp.path().join("missing.txt");
+        let args =
+            json!({"path": missing.display().to_string(), "edits":[{"oldText":"a","newText":"b"}]});
+        let err = local("edit", &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(&missing.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("No such file"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn write_error_includes_the_parent_path_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "x")?;
+        let path = blocker.join("sub/file.txt");
+        let args = json!({"path": path.display().to_string(), "content": "x"});
+        let err = local("write", &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(&path.parent().unwrap().display().to_string()),
+            "{rendered}"
+        );
         Ok(())
     }
 }
