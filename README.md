@@ -159,6 +159,8 @@ scripts/start-splash-soryu.sh --context 262144 -- python3 -B bench/session_probe
 
 直接計測には `bench/practical.py --socket PATH --model glimmer_1_5 --effort high --stream` を使う。接続先は必須で、本番ポートは拒否する。`--cache-salt` を省略すると毎問異なる値を使う。出力枠の既定は16,384。強度が `high` 以上で出力枠が16,384以上なら、思考上限は12,288となる。
 
+出力が 16,384 トークンで切れたとき、Splash が `metrics.continuation` を返せば、同じ要求を最大2回（合計 49,152 トークン）自動で続ける。パッチの無い Splash や、反復の介入後、窓に収まらないときは、従来どおり分割の指示に落ちる。[Splash 1.9.2 continuation](patches/splash-1.9.2-continuation/README.md) のパッチを当てた Splash が前提である。
+
 Terminal-Bench は `scripts/start-splash-soryu.sh` を通して `bench/tbench41/run.sh` に新しいジョブ名と対象課題を渡す。Harbor は試行ごとに異なる認証トークンを持つ。ツールは課題コンテナに転送し、接続に失敗したときは実行を停止する。
 
 [計画](docs/requirements/monocoque-soryu-plan.md) ・ [旧中継の測定](docs/evidence/stage1.md) ・ [窓とメモリ](docs/evidence/pr1/README.md) ・ [ストリーム監視](docs/evidence/pr2/README.md) ・ [隔離とスキル](docs/evidence/pr3/README.md) ・ [VCM と反復](docs/evidence/pr4/README.md) ・ [最終評価](docs/evidence/pr5/README.md)

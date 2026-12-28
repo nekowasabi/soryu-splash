@@ -136,3 +136,372 @@ async fn incomplete_and_error_events_never_commit() {
         assert_eq!(kinds, ["text", "incomplete"]);
     }
 }
+
+async fn receive_req(listener: &UnixListener) -> (UnixStream, String, Value) {
+    let (c, _) = listener.accept().await.unwrap();
+    let mut f = BufReader::new(c);
+    let mut first = String::new();
+    assert!(f.read_line(&mut first).await.unwrap() > 0);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert!(f.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = len.trim().parse().unwrap()
+        }
+    }
+    if length == 0 {
+        return (f.into_inner(), first, Value::Null);
+    }
+    let mut data = vec![0; length];
+    f.read_exact(&mut data).await.unwrap();
+    (
+        f.into_inner(),
+        first,
+        serde_json::from_slice(&data).unwrap(),
+    )
+}
+fn sse_line(v: Value) -> String {
+    format!("data: {}\n\n", v)
+}
+fn status_response() -> Vec<u8> {
+    let body = json!({"state":{"active_lanes":0},"active_requests":[]}).to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+fn count_response(input: u64) -> Vec<u8> {
+    let body = json!({"input_tokens": input}).to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+fn length_script(content: &str, continuation: Option<Value>) -> String {
+    let mut s = sse_line(json!({"choices":[{"delta":{"content":content}}]}));
+    s += &sse_line(
+        json!({"choices":[{"delta":{},"finish_reason":"length"}],"timings":{"prompt_ms":2,"predicted_ms":5}}),
+    );
+    let usage = if let Some(c) = continuation {
+        json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":4},"metrics":{"continuation":c}})
+    } else {
+        json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":4}})
+    };
+    s += &sse_line(usage);
+    s += "data: [DONE]\n\n";
+    s
+}
+fn stop_script(content: &str) -> String {
+    let mut s = sse_line(json!({"choices":[{"delta":{"content":content}}]}));
+    s += &sse_line(
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_ms":2,"predicted_ms":5}}),
+    );
+    s += &sse_line(json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":4}}));
+    s += "data: [DONE]\n\n";
+    s
+}
+fn repeated_script() -> String {
+    let mut s = String::new();
+    for _ in 0..200 {
+        s += &sse_line(json!({"choices":[{"delta":{"content":"repeat\n"}}]}));
+    }
+    s
+}
+
+#[tokio::test]
+async fn continuation_twice_then_tool_calls() {
+    let (_dir, sock, client, mut turn, mut body) = setup();
+    body["tools"] = json!([{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"edits":{"type":"array"}},"required":["edits"]}}}]);
+    let first = length_script("Hello ", Some(json!([1, 2, 3])));
+    let second = length_script("Hello world", Some(json!([1, 2, 3, 4])));
+    let mut third = sse_line(
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"edit","arguments":"{\"edits\":[{\"from\":\"a\""}}]}}]}),
+    );
+    third += &sse_line(
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"to\":\"b\"}]}"}}]}}]}),
+    );
+    third += &sse_line(
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"timings":{"prompt_ms":2,"predicted_ms":5}}),
+    );
+    third += &sse_line(json!({"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":6}}));
+    third += "data: [DONE]\n\n";
+    let server = async {
+        let mut chats = Vec::new();
+        let mut counts = Vec::new();
+        for (script, count) in [(first, 100), (second, 100)] {
+            let (mut c, path, req) = receive_req(&sock).await;
+            assert!(path.contains("/v1/chat/completions"));
+            assert!(!path.contains("count_tokens"));
+            chats.push(req);
+            c.write_all(
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", script).as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (mut c, path, req) = receive_req(&sock).await;
+            assert!(path.contains("count_tokens"));
+            counts.push(req);
+            c.write_all(&count_response(count)).await.unwrap();
+        }
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        c.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", third).as_bytes())
+            .await
+            .unwrap();
+        (chats, counts)
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let ((chats, counts), reply) =
+        tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "tool_calls");
+    assert_eq!(reply.calls.len(), 1);
+    assert_eq!(reply.calls[0].name, "edit");
+    assert_eq!(
+        reply.calls[0].arguments,
+        json!({"edits":[{"from":"a","to":"b"}]})
+    );
+    assert_eq!(chats.len(), 3);
+    assert_eq!(counts.len(), 2);
+    assert!(chats[0].get("continuation").is_none());
+    assert_eq!(chats[1]["continuation"], json!([1, 2, 3]));
+    assert_eq!(chats[2]["continuation"], json!([1, 2, 3, 4]));
+    assert_eq!(chats[0]["messages"], chats[1]["messages"]);
+    assert_eq!(chats[0]["messages"], chats[2]["messages"]);
+    assert_eq!(chats[0]["cache_salt"], chats[1]["cache_salt"]);
+    assert_eq!(chats[0]["cache_salt"], chats[2]["cache_salt"]);
+    assert!(counts[0].get("continuation").is_none());
+    assert!(counts[1].get("continuation").is_none());
+    let text: String = events
+        .iter()
+        .filter(|e| e.kind == "text")
+        .map(|e| e.data.as_str().unwrap())
+        .collect();
+    assert_eq!(text, "Hello world");
+    let conts: Vec<_> = events.iter().filter(|e| e.kind == "continuation").collect();
+    assert_eq!(conts.len(), 2);
+    assert_eq!(conts[0].data, json!({"count":1,"tokens":3}));
+    assert_eq!(conts[1].data, json!({"count":2,"tokens":4}));
+    assert_eq!(events.iter().filter(|e| e.kind == "usage").count(), 3);
+}
+
+#[tokio::test]
+async fn third_length_returns_without_a_fourth_request() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let server = async {
+        let mut chats = Vec::new();
+        for (content, cont) in [
+            ("one", json!([1])),
+            ("one two", json!([1, 2])),
+            ("one two three", json!([1, 2, 3])),
+        ] {
+            let (mut c, _, req) = receive_req(&sock).await;
+            chats.push(req);
+            c.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    length_script(content, Some(cont))
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            if chats.len() < 3 {
+                let (mut c, _, req) = receive_req(&sock).await;
+                assert!(req.get("continuation").is_none());
+                c.write_all(&count_response(100)).await.unwrap();
+            }
+        }
+        chats
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (chats, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "length");
+    assert_eq!(reply.continuation, Some(vec![1, 2, 3]));
+    assert!(reply.metrics.get("continuation").is_none());
+    assert_eq!(chats.len(), 3);
+    assert_eq!(chats[1]["continuation"], json!([1]));
+    assert_eq!(chats[2]["continuation"], json!([1, 2]));
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        2
+    );
+    assert_eq!(events.iter().filter(|e| e.kind == "usage").count(), 3);
+}
+
+#[tokio::test]
+async fn window_exceeded_and_broken_continuation_do_not_continue() {
+    for (content, cont, count) in [
+        ("cut", Some(json!([1])), 262_000),
+        ("cut", None, 100),
+        ("cut", Some(json!([1, "x"])), 100),
+        ("cut", Some(json!([4294967296_i64])), 100),
+        ("cut", Some(json!([])), 100),
+    ] {
+        let (_dir, sock, client, mut turn, body) = setup();
+        let window = cont.is_some() && count == 262_000;
+        let server = async {
+            let (mut c, _, req) = receive_req(&sock).await;
+            c.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    length_script(content, cont)
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            if window {
+                let (mut c, _, _) = receive_req(&sock).await;
+                c.write_all(&count_response(count)).await.unwrap();
+            }
+            req
+        };
+        let token = CancellationToken::new();
+        let mut observe = |_: soryu::splash::Event| {};
+        let (req, reply) =
+            tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+        let reply = reply.unwrap();
+        assert_eq!(reply.finish_reason, "length");
+        assert_eq!(
+            reply.continuation,
+            if count == 262_000 {
+                Some(vec![1])
+            } else {
+                None
+            }
+        );
+        assert!(reply.metrics.get("continuation").is_none());
+        assert!(req.get("continuation").is_none());
+    }
+}
+
+#[tokio::test]
+async fn intervention_after_a_trip_does_not_continue() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let server = async {
+        let mut chats = Vec::new();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        let _ = c
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    repeated_script()
+                )
+                .as_bytes(),
+            )
+            .await;
+        let (mut c, path, _) = receive_req(&sock).await;
+        assert!(path.contains("/status"));
+        c.write_all(&status_response()).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                length_script("cut", Some(json!([1, 2])))
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        chats
+    };
+    let token = CancellationToken::new();
+    let mut observe = |_: soryu::splash::Event| {};
+    let (chats, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "length");
+    assert_eq!(chats.len(), 2);
+    assert!(chats[1].get("continuation").is_none());
+    assert_eq!(chats[1]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        chats[1]["messages"][1]["content"],
+        soryu::splash::RETRIES[0]
+    );
+    assert_eq!(chats[1]["repetition_penalty"], 1.08);
+    assert_eq!(turn.attempt_id, 1);
+}
+
+#[tokio::test]
+async fn repetition_during_continuation_removes_continuation_before_intervention() {
+    let (_dir, sock, client, mut turn, body) = setup();
+    let server = async {
+        let mut chats = Vec::new();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                length_script("Hello ", Some(json!([1, 2, 3])))
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        let _ = c
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    repeated_script()
+                )
+                .as_bytes(),
+            )
+            .await;
+        let (mut c, path, _) = receive_req(&sock).await;
+        assert!(path.contains("/status"));
+        c.write_all(&status_response()).await.unwrap();
+        let (mut c, _, _) = receive_req(&sock).await;
+        c.write_all(&count_response(100)).await.unwrap();
+        let (mut c, _, req) = receive_req(&sock).await;
+        chats.push(req);
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                stop_script("done")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        chats
+    };
+    let mut events = Vec::new();
+    let token = CancellationToken::new();
+    let mut observe = |e: soryu::splash::Event| events.push(e);
+    let (chats, reply) = tokio::join!(server, client.infer(body, &mut turn, &token, &mut observe));
+    let reply = reply.unwrap();
+    assert_eq!(reply.finish_reason, "stop");
+    assert_eq!(chats.len(), 3);
+    assert_eq!(chats[1]["continuation"], json!([1, 2, 3]));
+    assert!(chats[2].get("continuation").is_none());
+    assert_eq!(chats[2]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        chats[2]["messages"][1]["content"],
+        soryu::splash::RETRIES[0]
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "continuation").count(),
+        1
+    );
+}

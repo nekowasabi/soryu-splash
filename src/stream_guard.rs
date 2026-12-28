@@ -31,6 +31,7 @@ pub struct Reply {
     pub usage: Value,
     pub timings: Value,
     pub metrics: Value,
+    pub continuation: Option<Vec<u32>>,
 }
 #[derive(Default)]
 struct PartialCall {
@@ -110,6 +111,21 @@ fn validate_calls(
         });
     }
     Ok((calls, wire))
+}
+
+fn extract_continuation(metrics: &mut Value) -> Option<Vec<u32>> {
+    let obj = metrics.as_object_mut()?;
+    let value = obj.remove("continuation")?;
+    let arr = value.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item.as_u64()?;
+        tokens.push(u32::try_from(n).ok()?);
+    }
+    Some(tokens)
 }
 
 impl StreamGuard {
@@ -220,6 +236,7 @@ impl StreamGuard {
                         usage: self.usage,
                         timings: self.timings,
                         metrics: self.metrics,
+                        continuation: None,
                     });
                 }
             }
@@ -229,13 +246,20 @@ impl StreamGuard {
                 reason = "empty".into();
             }
         }
+        let mut metrics = self.metrics;
+        let continuation = if reason == "length" {
+            extract_continuation(&mut metrics)
+        } else {
+            None
+        };
         Ok(Reply {
             message,
             calls,
             finish_reason: reason,
             usage: self.usage,
             timings: self.timings,
-            metrics: self.metrics,
+            metrics,
+            continuation,
         })
     }
 }

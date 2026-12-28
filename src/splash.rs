@@ -28,6 +28,7 @@ impl std::error::Error for RepeatedGeneration {}
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const LIMIT: Duration = Duration::from_secs(1200);
+pub const MAX_CONTINUATIONS: usize = 2;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Event {
@@ -165,12 +166,14 @@ impl Splash {
         body: &Value,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
+        skip: usize,
     ) -> Result<std::result::Result<Reply, Trip>> {
         let mut stream = self.send(CHAT, Some(body)).await?;
         if turn.attempt_id > 0 {
             emit(turn, observer, "retry_accepted", Value::Null);
         }
         let mut buf = BytesMut::new();
+        let mut skip_remaining = skip;
         let mut guard = StreamGuard::default();
         let trip = 'frames: loop {
             let next = stream.body.frame();
@@ -207,7 +210,18 @@ impl Splash {
                 }
                 let delta = &event["choices"][0]["delta"];
                 if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-                    emit(turn, observer, "text", Value::String(text.into()));
+                    if skip_remaining == 0 {
+                        emit(turn, observer, "text", Value::String(text.into()));
+                    } else if text.len() <= skip_remaining {
+                        skip_remaining -= text.len();
+                    } else {
+                        let mut idx = skip_remaining;
+                        while idx < text.len() && !text.is_char_boundary(idx) {
+                            idx += 1;
+                        }
+                        emit(turn, observer, "text", Value::String(text[idx..].into()));
+                        skip_remaining = 0;
+                    }
                 }
             }
             ensure!(buf.len() <= MAX_FRAME, "unterminated SSE frame");
@@ -282,12 +296,14 @@ impl InferenceBackend for Splash {
         observer: &mut Observer<'_>,
     ) -> Result<Reply> {
         prepare(&mut body, turn)?;
-        let deadline = Instant::now() + LIMIT;
-        for note in RETRIES.into_iter().map(Some).chain([None]) {
+        let mut continuations = 0usize;
+        let mut skip = 0usize;
+        let mut deadline = Instant::now() + LIMIT;
+        loop {
             let result = tokio::select! {
                 biased;
                 _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
-                r=timeout_at(deadline,self.attempt(&body,turn,observer))=>r.context("turn timed out").and_then(|v|v)
+                r=timeout_at(deadline,self.attempt(&body,turn,observer,skip))=>r.context("turn timed out").and_then(|v|v)
             };
             match result {
                 Ok(Ok(reply)) => {
@@ -297,17 +313,57 @@ impl InferenceBackend for Splash {
                         "usage",
                         json!({"usage":reply.usage,"timings":reply.timings,"finish_reason":reply.finish_reason,"effort":body["reasoning_effort"],"max_tokens":body["max_tokens"],"thinking_token_budget":body["thinking_token_budget"]}),
                     );
+                    if reply.finish_reason == "length"
+                        && turn.attempt_id == 0
+                        && continuations < MAX_CONTINUATIONS
+                        && let Some(tokens) = &reply.continuation
+                    {
+                        let mut base = body.clone();
+                        if let Some(obj) = base.as_object_mut() {
+                            obj.remove("continuation");
+                        }
+                        let counted = tokio::select! {
+                            biased;
+                            _=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
+                            result=timeout_at(deadline,self.count(&base))=>result.context("turn timed out").and_then(|v| v)
+                        };
+                        match counted {
+                            Ok(count)
+                                if u64::from(count)
+                                    + tokens.len() as u64
+                                    + body["max_tokens"].as_u64().unwrap()
+                                    <= 262144 =>
+                            {
+                                emit(
+                                    turn,
+                                    observer,
+                                    "continuation",
+                                    json!({"count":continuations + 1,"tokens":tokens.len()}),
+                                );
+                                body["continuation"] = json!(tokens.clone());
+                                skip = reply.message["content"].as_str().map_or(0, |s| s.len());
+                                continuations += 1;
+                                deadline = Instant::now() + LIMIT;
+                                continue;
+                            }
+                            Err(e) if cancel.is_cancelled() => return Err(e),
+                            _ => {}
+                        }
+                    }
                     return Ok(reply);
                 }
                 Ok(Err(t)) => {
-                    let Some(note) = note else {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("continuation");
+                    }
+                    if turn.attempt_id as usize >= RETRIES.len() {
                         if t == Trip::Repetition {
                             return Err(RepeatedGeneration.into());
                         }
                         bail!("stream guard repeated: {t:?}")
-                    };
+                    }
+                    intervene(&mut body, RETRIES[turn.attempt_id as usize])?;
                     turn.attempt_id += 1;
-                    intervene(&mut body, note)?;
                     let tokens = tokio::select! {
                         _=cancel.cancelled()=>bail!("cancelled"),
                         result=timeout_at(deadline,self.count(&body))=>result.context("turn timed out")??
@@ -316,6 +372,7 @@ impl InferenceBackend for Splash {
                         u64::from(tokens) + body["max_tokens"].as_u64().unwrap() <= 262144,
                         "retry would overflow context"
                     );
+                    skip = 0;
                 }
                 Err(e) => {
                     emit(
@@ -328,6 +385,5 @@ impl InferenceBackend for Splash {
                 }
             }
         }
-        unreachable!()
     }
 }
