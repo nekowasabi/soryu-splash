@@ -359,20 +359,13 @@ impl LocalSandboxExecutor {
             quote(&self.exe)?,
             quote(&self.work)?
         );
-        // Why: git walks ancestors to find .git, so allow only each ancestor directory itself up to the repository root; literal keeps sibling file contents unreadable.
-        if !self.frozen.is_empty() {
-            let root = self.trust_root();
-            let mut dir = self.work.parent();
-            while let Some(d) = dir {
-                if d == root {
-                    rules += &format!("(allow file-read* (literal {}))", quote(d)?);
+        // Why: git needs getcwd to work below the repository root. Literals expose directory names, not sibling contents.
+        if let Some(root) = self.frozen.first().and_then(|git| git.parent()) {
+            for dir in self.work.ancestors().skip(1) {
+                if !dir.starts_with(root) {
                     break;
                 }
-                if Some(d) == root.parent() {
-                    break;
-                }
-                rules += &format!("(allow file-read* (literal {}))", quote(d)?);
-                dir = d.parent();
+                rules += &format!("(allow file-read* (literal {}))", quote(dir)?);
             }
         }
         rules += &format!("(allow file-read* file-write* (subpath {}))", quote(home)?);

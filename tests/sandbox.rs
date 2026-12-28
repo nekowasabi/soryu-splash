@@ -385,6 +385,24 @@ async fn git_in_subdirectory_finds_repo_but_not_sibling_files() -> Result<()> {
         .await?;
     assert_ne!(leaked.code, 0, "{leaked:?}");
     assert!(!leaked.stdout.contains("sibling-secret"), "{leaked:?}");
+
+    // A linked worktree outside the repository must not expose its own ancestors.
+    let outside = tempfile::tempdir()?;
+    let outside = outside.path().canonicalize()?;
+    let linked = outside.join("linked");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ])?;
+    let ex = executor(&linked, true)?;
+    let listed = ex
+        .execute("bash", &json!({"command": "git log --oneline -1 && ls .."}))
+        .await?;
+    assert!(listed.stdout.contains("fixture"), "{listed:?}");
+    assert_ne!(listed.code, 0, "{listed:?}");
     Ok(())
 }
 
