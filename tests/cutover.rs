@@ -127,6 +127,12 @@ impl Fixture {
             let last=body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             if last.contains("fail deliberately"){return "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n".to_owned()}
             if last.contains("cancellable"){sleep(Duration::from_secs(10)).await;}
+            if last.trim()=="length"{
+                let chunk=json!({"choices":[{"delta":{"content":"partial"}}]});
+                let finish=json!({"choices":[{"delta":{},"finish_reason":"length"}],"timings":{"prompt_ms":1,"predicted_ms":5}});
+                let usage=json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5}});
+                return format!("data: {chunk}\n\ndata: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+            }
             let attempts=body["messages"].as_array().unwrap();
             let repeat=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("force replay"));
             let reset=attempts.iter().any(|m|m["content"].as_str().unwrap().contains("force reset"))
@@ -1178,6 +1184,58 @@ async fn print_priority_is_forwarded_to_upstream() -> Result<()> {
         );
         assert_eq!(String::from_utf8(out.stdout)?.trim(), want);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn print_length_keeps_partial_output_and_reports_reason() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let input = f._tmp.path().join("print-length.txt");
+    fs::write(&input, "length\n")?;
+    let mut cmd = tokio::process::Command::from(f.command());
+    let out = timeout(
+        Duration::from_secs(20),
+        cmd.args(["--print"])
+            .stdin(fs::File::open(&input)?)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stdout)?.contains("partial"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("応答が途中で終わりました（finish_reason: length）")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn print_length_json_keeps_response_and_reports_reason() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let input = f._tmp.path().join("print-length-json.txt");
+    fs::write(&input, "length\n")?;
+    let mut cmd = tokio::process::Command::from(f.command());
+    let out = timeout(
+        Duration::from_secs(20),
+        cmd.args(["--mode", "json", "--print"])
+            .stdin(fs::File::open(&input)?)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert_eq!(out.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(response["choices"][0]["finish_reason"], "length");
+    assert_eq!(response["choices"][0]["message"]["content"], "partial");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("応答が途中で終わりました（finish_reason: length）")
+    );
     Ok(())
 }
 

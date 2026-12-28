@@ -494,16 +494,30 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         let body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort,"priority":priority.unwrap_or_default()});
         let v = endpoint.api("/v1/chat/completions", Some(body)).await?;
         let c = &v["choices"][0];
-        ensure!(c["finish_reason"] == "stop", "incomplete response");
+        if c["finish_reason"] == "stop" {
+            if json_mode {
+                println!("{v}")
+            } else {
+                println!(
+                    "{}",
+                    c["message"]["content"].as_str().context("empty response")?
+                )
+            }
+            return Ok(0);
+        }
+        // Why: A truncated reply still carries usable text, so keep it on stdout and report the reason on stderr instead of discarding it.
         if json_mode {
             println!("{v}")
-        } else {
-            println!(
-                "{}",
-                c["message"]["content"].as_str().context("empty response")?
-            )
+        } else if let Some(content) = c["message"]["content"].as_str()
+            && !content.trim().is_empty()
+        {
+            println!("{content}")
         }
-        return Ok(0);
+        eprintln!(
+            "応答が途中で終わりました（finish_reason: {}）",
+            c["finish_reason"].as_str().unwrap_or("unknown")
+        );
+        return Ok(1);
     }
     let interactive = prompt.is_none();
     let info = if let Some(id) = resume {
