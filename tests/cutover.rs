@@ -169,6 +169,7 @@ impl Terminal {
             pty::{Winsize, openpty},
             sys::termios::{InputFlags, SetArg, tcgetattr, tcsetattr},
         };
+        use std::os::unix::io::AsRawFd;
         let size = Winsize {
             ws_row: 24,
             ws_col: 80,
@@ -179,14 +180,28 @@ impl Terminal {
         let mut mode = tcgetattr(&tty.slave)?;
         mode.input_flags.set(InputFlags::IUTF8, utf8);
         tcsetattr(&tty.slave, SetArg::TCSANOW, &mode)?;
-        let child = tokio::process::Command::from(f.command())
+        let slave_fd = tty.slave.as_raw_fd();
+        let mut child_cmd = tokio::process::Command::from(f.command());
+        child_cmd
             .args(args)
             .env("TERM", "xterm-256color")
             .stdin(tty.slave.try_clone()?)
             .stderr(tty.slave)
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // Why: rustyline 19 draws on /dev/tty, so the child needs this pty as its controlling terminal.
+        unsafe {
+            child_cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = child_cmd.spawn()?;
         let mut terminal = Self {
             port: tty.master.into(),
             screen: vt100::Parser::default(),
@@ -225,9 +240,27 @@ impl Terminal {
     }
 
     async fn finish(mut self) -> Result<Output> {
-        use std::io::Write;
+        use std::io::{Read, Write};
         self.port.write_all(b"\r")?;
-        Ok(timeout(Duration::from_secs(5), self.child.wait_with_output()).await??)
+        let Terminal {
+            mut port, child, ..
+        } = self;
+        // Why: A session leader on macOS waits for unread output to be read before exiting,
+        // so drain the master while waiting, and join the drain before returning.
+        let drain = tokio::task::spawn_blocking(move || {
+            let mut buf = [0; 1024];
+            loop {
+                match port.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        let output = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+        let _ = drain.await;
+        Ok(output)
     }
 }
 

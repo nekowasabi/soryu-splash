@@ -1,5 +1,4 @@
 use crate::agent::Status;
-use rustyline::Editor;
 use serde_json::Value;
 use std::{
     io::{self, Write},
@@ -7,8 +6,7 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub(super) struct Progress<'a> {
-    editor: &'a mut Editor<()>,
+pub(super) struct Progress {
     start: Instant,
     phase: &'static str,
     preview: String,
@@ -18,12 +16,8 @@ pub(super) struct Progress<'a> {
     verified: bool,
 }
 
-pub(super) fn hints(editor: &mut Editor<()>) -> String {
-    row(
-        columns(editor),
-        &["↑↓ 履歴", "Ctrl+C 実行中断", "/exit 終了"],
-        "",
-    )
+pub(super) fn hints() -> String {
+    row(columns(), &["↑↓ 履歴", "Ctrl+C 実行中断", "/exit 終了"], "")
 }
 
 pub(super) fn answer(status: Status, text: &str) -> &str {
@@ -36,8 +30,20 @@ pub(super) fn answer(status: Status, text: &str) -> &str {
     }
 }
 
-fn columns(editor: &mut Editor<()>) -> usize {
-    editor.dimensions().map_or(80, |size| size.0)
+// Why: Ask the terminal directly so Progress does not borrow the editor.
+fn columns() -> usize {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size as *mut _) } == 0
+        && size.ws_col > 0
+    {
+        return size.ws_col as usize;
+    }
+    80
 }
 
 // Why: Leave the last column free so an update cannot wrap into the next prompt.
@@ -74,10 +80,9 @@ fn row(columns: usize, labels: &[&str], preview: &str) -> String {
     out
 }
 
-impl<'a> Progress<'a> {
-    pub fn new(editor: &'a mut Editor<()>) -> Self {
+impl Progress {
+    pub fn new() -> Self {
         let mut line = Self {
-            editor,
             start: Instant::now(),
             phase: "送信中",
             preview: String::new(),
@@ -172,7 +177,7 @@ impl<'a> Progress<'a> {
             format!("{mark} {}", self.phase)
         };
         let [time, tools, failures] = self.metrics();
-        let cols = columns(self.editor);
+        let cols = columns();
         let line = if self.preview.is_empty() {
             row(cols, &[&phase, &time, &tools, &failures], "")
         } else {
@@ -194,15 +199,11 @@ impl<'a> Progress<'a> {
             ""
         };
         let [time, tools, failures] = self.metrics();
-        row(
-            columns(self.editor),
-            &[label, &time, verified, &tools, &failures],
-            "",
-        )
+        row(columns(), &[label, &time, verified, &tools, &failures], "")
     }
 }
 
-impl Drop for Progress<'_> {
+impl Drop for Progress {
     fn drop(&mut self) {
         let _ = write!(io::stderr(), "\r\x1b[J");
     }

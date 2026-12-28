@@ -10,7 +10,7 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use rustyline::{Config, Editor, OutputStreamType, error::ReadlineError};
+use rustyline::{Behavior, Config, DefaultEditor, error::ReadlineError};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -264,9 +264,9 @@ impl Endpoint {
         text: String,
         json_mode: bool,
         contract: bool,
-        terminal: Option<&mut Editor<()>>,
+        live: bool,
     ) -> Result<u8> {
-        let mut progress = terminal.map(Progress::new);
+        let mut progress = live.then(Progress::new);
         let path = format!("/v1/sessions/{id}/messages");
         let mut body = self
             .request(&path, Some(json!({"content":text,"contract":contract})))
@@ -506,17 +506,26 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             .iter()
             .any(|name| term.eq_ignore_ascii_case(name))
     });
-    let mut editor = (interactive && io::stderr().is_terminal() && !unsupported).then(|| {
-        let config = Config::builder()
-            .output_stream(OutputStreamType::Stderr)
-            .auto_add_history(true)
-            .history_ignore_space(true)
-            .build();
-        Editor::<()>::with_config(config)
-    });
+    // Why: PreferTerm falls back to stdio when /dev/tty cannot be opened, so check it first.
+    let tty = interactive
+        && fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_ok();
+    let mut editor = (interactive && io::stderr().is_terminal() && !unsupported && tty)
+        .then(|| {
+            let config = Config::builder()
+                .behavior(Behavior::PreferTerm)
+                .auto_add_history(true)
+                .history_ignore_space(true)
+                .build();
+            DefaultEditor::with_config(config)
+        })
+        .and_then(|result| result.ok());
     let live = editor.is_some() && !json_mode;
-    if let Some(terminal) = editor.as_mut().filter(|_| live) {
-        eprintln!("{}", progress::hints(terminal));
+    if live {
+        eprintln!("{}", progress::hints());
     }
     let mut last = 0;
     loop {
@@ -547,7 +556,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             }
         };
         last = tokio::select! {
-            r=endpoint.message(id,line,json_mode,contract,editor.as_mut().filter(|_| live))=>r?,
+            r=endpoint.message(id,line,json_mode,contract,live)=>r?,
             exit=signal_exit()=>{
                 let cancelled=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
                 if !live || exit != 130 || !matches!(cancelled, Ok(Ok(ref response)) if response["cancelled"] == true) {
