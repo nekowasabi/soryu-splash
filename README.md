@@ -161,7 +161,7 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 - `/poteto-mode` は `worker.md` を先頭に置き、絶対パス付きで展開する。
 - `/interrogate` は未コミット変更を含む2つの検証用作業ツリーで読み取り専用の検証を行う。
 - `/arena` は独立した3つの作業ツリーで候補を作る。異ベンダー審査を省略したことを明示し、同じモデルで候補の結果を比較する。選択した内容を親へ自動適用しない。
-- `task` は子に `effort` を指定できる。`run_in_background=true` で開始し、別の呼び出しで `wait=true` を指定して回収する。`wait=true` は待機専用で、回収対象がなければエラーを返す。`copy_changes` は未追跡ファイルを含む変更の複製、`read_only` は書き込みの禁止を指定する。
+- `task` は子に `effort` を指定できる。`run_in_background=true` で開始し、別の呼び出しで `wait=true` を指定して回収する。`wait=true` は待機専用で、回収対象がなければエラーを返す。`copy_changes` は未追跡ファイルを含む変更の複製、`read_only` は書き込みの禁止を指定する。開始前の失敗（prompt の欠落・空、count の超過、変更の取得失敗など）はツール失敗として返し、依頼は続く。Approval と cancel は従来どおり中断する。
 
 子の作業ツリーは `git wt` で作り、レビューのため残す。子の検証は子の作業ツリーが対象で、親に変更があれば親でも検証する。API の通常の `fork` は作業ツリーを複製しない。
 
