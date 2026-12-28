@@ -281,7 +281,11 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
                 cmd.args(["--files", "--glob", arg(a, "pattern")?]);
             }
             cmd.arg("--").arg(path);
-            return command(cmd, seconds(a));
+            let mut output = command(cmd, seconds(a))?;
+            if output.code == 1 && output.stdout.is_empty() && output.stderr.is_empty() {
+                output.stdout = "No matches.".into();
+            }
+            return Ok(output);
         }
         "bash" => {
             let mut cmd = Command::new("/bin/bash");
@@ -590,6 +594,44 @@ mod tests {
             rendered.contains(&path.parent().unwrap().display().to_string()),
             "{rendered}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn grep_and_glob_report_no_matches_without_changing_the_exit_code() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("abc.txt"), "hello\n")?;
+        let path = dir.path().display().to_string();
+        let grep = local("grep", &json!({"pattern": "zzz", "path": path}))?;
+        assert_eq!(grep.code, 1);
+        assert_eq!(grep.stdout, "No matches.");
+        assert!(grep.stderr.is_empty());
+        assert!(grep.content().contains("No matches."));
+        let glob = local("glob", &json!({"pattern": "zzz*", "path": path}))?;
+        assert_eq!(glob.code, 1);
+        assert_eq!(glob.stdout, "No matches.");
+        assert!(glob.stderr.is_empty());
+        assert!(glob.content().contains("No matches."));
+        Ok(())
+    }
+
+    #[test]
+    fn grep_and_glob_keep_matches_and_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("abc.txt"), "hello\n")?;
+        let path = dir.path().display().to_string();
+        let grep = local("grep", &json!({"pattern": "hello", "path": path}))?;
+        assert_eq!(grep.code, 0);
+        assert!(grep.stdout.contains("hello"));
+        assert!(!grep.stdout.contains("No matches."));
+        let glob = local("glob", &json!({"pattern": "abc*", "path": path}))?;
+        assert_eq!(glob.code, 0);
+        assert!(glob.stdout.contains("abc.txt"));
+        assert!(!glob.stdout.contains("No matches."));
+        let invalid = local("grep", &json!({"pattern": "[", "path": path}))?;
+        assert_eq!(invalid.code, 2);
+        assert!(!invalid.stderr.is_empty());
+        assert!(!invalid.stdout.contains("No matches."));
         Ok(())
     }
 }

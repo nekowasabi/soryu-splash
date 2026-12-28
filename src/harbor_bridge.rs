@@ -117,7 +117,15 @@ impl HarborBridgeExecutor {
             "todolist" => format!("printf %s {}", quote(&a["todos"].to_string())),
             _ => bail!("unknown remote tool {name}"),
         };
-        self.remote(&cmd, limit).await
+        let mut output = self.remote(&cmd, limit).await?;
+        if name == "grep"
+            && output.code == 1
+            && output.stdout.is_empty()
+            && output.stderr.is_empty()
+        {
+            output.stdout = "No matches.".into();
+        }
+        Ok(output)
     }
 }
 
@@ -189,6 +197,83 @@ mod tests {
         drop(listener);
         assert!(bridge.execute("bash", &args).await.is_err());
         assert!(!path.exists());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn grep_reports_no_matches_without_changing_the_exit_code() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
+        let fake = async {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = c.read(&mut bytes).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes[..n]).contains("grep -rnE"));
+            let body = json!({"code": 1, "stdout": "", "stderr": ""}).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let args = json!({"pattern": "zzz", "path": "."});
+        let (r, ()) = tokio::join!(bridge.execute("grep", &args), fake);
+        let output = r?;
+        assert_eq!(output.code, 1);
+        assert_eq!(output.stdout, "No matches.");
+        assert!(output.stderr.is_empty());
+        assert!(output.content().contains("No matches."));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn grep_keeps_non_empty_outputs() -> Result<()> {
+        for (code, stdout, stderr) in [(1, "", "warning"), (0, "match", ""), (2, "", "error")] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
+            let fake = async {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let n = c.read(&mut bytes).await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes[..n]).contains("grep -rnE"));
+                let body = json!({"code": code, "stdout": stdout, "stderr": stderr}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let args = json!({"pattern": "zzz", "path": "."});
+            let (r, ()) = tokio::join!(bridge.execute("grep", &args), fake);
+            let output = r?;
+            assert_eq!(output.code, code);
+            assert_eq!(output.stdout, stdout);
+            assert_eq!(output.stderr, stderr);
+            assert!(!output.stdout.contains("No matches."));
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn glob_keeps_empty_success() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
+        let fake = async {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = c.read(&mut bytes).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes[..n]).contains("find"));
+            let body = json!({"code": 0, "stdout": "", "stderr": ""}).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let args = json!({"pattern": "zzz*", "path": "."});
+        let (r, ()) = tokio::join!(bridge.execute("glob", &args), fake);
+        let output = r?;
+        assert_eq!(output.code, 0);
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert!(!output.stdout.contains("No matches."));
         Ok(())
     }
 }
