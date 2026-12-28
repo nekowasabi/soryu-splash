@@ -517,7 +517,7 @@ impl Progress {
             && h.guard.share_read(h.turn, name, args, tree, id)
         {
             digest = Some(tree.to_owned());
-        } else if read || name == "bash" {
+        } else if read || name == "bash" || matches!(name, "edit" | "write") {
             let tree = workspace_digest(executor).await?;
             if read {
                 *read_tree = Some(tree.clone());

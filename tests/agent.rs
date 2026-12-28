@@ -113,6 +113,18 @@ impl InferenceBackend for Probe {
                 "emptywait" => ("task", json!({"wait":true})),
                 "memory" => ("mem_read", json!({"id":1})),
                 "write" => ("write", json!({"path":"file","content":"edited"})),
+                "editA" => (
+                    "edit",
+                    json!({"path":"file","edits":[{"oldText":"A","newText":"B"}]}),
+                ),
+                "editB" => (
+                    "edit",
+                    json!({"path":"file","edits":[{"oldText":"B","newText":"A"}]}),
+                ),
+                "editMissing" => (
+                    "edit",
+                    json!({"path":"file","edits":[{"oldText":"missing","newText":"replacement"}]}),
+                ),
                 "ls" => ("ls", json!({})),
                 "other" => ("read", json!({"path":"other"})),
                 _ => ("read", json!({"path":"file"})),
@@ -456,10 +468,10 @@ async fn one_workspace_scan_per_read_batch_with_fresh_checks_after_changes() -> 
     assert_eq!(
         trees,
         [
-            "tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1", "tree-1"
+            "tree-0", "tree-0", "tree-0", "tree-1", "tree-1", "tree-1", "tree-1", "tree-1"
         ]
     );
-    assert_eq!(*t.digests.lock().unwrap(), 8);
+    assert_eq!(*t.digests.lock().unwrap(), 9);
     assert_eq!(
         *t.calls.lock().unwrap(),
         ["read", "read", "write", "read", "ls", "ls", "bash", "read"]
@@ -539,6 +551,105 @@ async fn repeated_read_in_one_reply_observes_an_external_edit() -> Result<()> {
     assert_eq!(memory.read(SegmentId(2), 0)?, "temporary");
     assert_eq!(memory.read(SegmentId(3), 0)?, "first");
     assert_eq!(memory.read(SegmentId(4), 0)?, "later");
+    Ok(())
+}
+
+#[tokio::test]
+async fn alternating_edits_block_before_execution_and_escalate() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("file");
+    std::fs::write(&file, "A")?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    let (agent, _, mut history) = setup(&[
+        "editA", "editB", "editA", "editB", "editA", "editB", "editA", "done",
+    ]);
+    history.require_verification = false;
+    let state = tempfile::tempdir()?;
+    let session = Session::new(history, state.path())?;
+    let mut blocked = Vec::new();
+    let mut successful_edits = 0;
+    agent
+        .run(
+            &session,
+            &worker,
+            None,
+            &CancellationToken::new(),
+            &mut |event| {
+                if event.kind == "blocked_repeat" {
+                    blocked.push((
+                        event.data["name"].as_str().unwrap_or_default().to_owned(),
+                        event.data["escalate"].as_bool().unwrap_or(false),
+                    ));
+                }
+                if event.kind == "tool_end"
+                    && event.data["name"] == "edit"
+                    && event.data["code"] == 0
+                {
+                    successful_edits += 1;
+                }
+            },
+        )
+        .await?;
+    assert_eq!(blocked.len(), 2);
+    assert_eq!(blocked[0].0, "edit");
+    assert!(!blocked[0].1);
+    assert_eq!(blocked[1].0, "edit");
+    assert!(blocked[1].1);
+    assert_eq!(successful_edits, 4);
+    assert_eq!(std::fs::read_to_string(&file)?, "A");
+    let messages = session.snapshot().history.messages;
+    assert!(messages.iter().any(|m| {
+        m["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Switch strategy.")
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_edit_is_refused_before_second_execution() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("file");
+    std::fs::write(&file, "A")?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    let (agent, _, mut history) = setup(&["editMissing", "editMissing", "done"]);
+    history.require_verification = false;
+    let state = tempfile::tempdir()?;
+    let session = Session::new(history, state.path())?;
+    let mut blocked = 0;
+    let mut edit_ends = 0;
+    agent
+        .run(
+            &session,
+            &worker,
+            None,
+            &CancellationToken::new(),
+            &mut |event| {
+                if event.kind == "blocked_repeat" {
+                    blocked += 1;
+                }
+                if event.kind == "tool_end" && event.data["name"] == "edit" {
+                    edit_ends += 1;
+                }
+            },
+        )
+        .await?;
+    assert_eq!(blocked, 1);
+    assert_eq!(edit_ends, 1);
+    assert_eq!(std::fs::read_to_string(&file)?, "A");
     Ok(())
 }
 
