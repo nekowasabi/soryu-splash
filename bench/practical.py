@@ -163,7 +163,7 @@ def measure(args, body):
     output = usage["completion_tokens"]
     cache = usage["prompt_tokens_details"]
     if (t["prompt_n"], t["predicted_n"], t["cache_n"]) != (
-        prompt,
+        prompt - cache["cached_tokens"],
         output,
         cache["cached_tokens"],
     ) or not (
