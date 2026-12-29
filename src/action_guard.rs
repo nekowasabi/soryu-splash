@@ -2,7 +2,13 @@ use crate::types::SegmentId;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::VecDeque, fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::VecDeque,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Key {
@@ -144,91 +150,162 @@ impl ActionLoopGuard {
     }
 }
 
-pub(crate) fn digest() -> Result<String> {
-    fn file_digest(path: &Path) -> std::io::Result<(u32, blake3::Hash)> {
+// Why: Other processes may remove or lock entries while the tree is scanned. Vanished ones are skipped.
+fn scan<T>(result: io::Result<T>, denied: T) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(Some(denied)),
+        Err(e) => Err(e),
+    }
+}
+
+struct Node {
+    path: PathBuf,
+    mode: u32,
+    /// `None` for a regular file, whose bytes are hashed later.
+    content: Option<Vec<u8>>,
+}
+
+fn file_digest(path: &Path) -> io::Result<Option<(u32, blake3::Hash)>> {
+    let read = || {
         let mut file = fs::File::open(path)?;
         let mode = file.metadata()?.mode();
         let mut hash = blake3::Hasher::new();
-        std::io::copy(&mut file, &mut hash)?;
-        Ok((mode, hash.finalize()))
+        io::copy(&mut file, &mut hash)?;
+        Ok(Some((mode, hash.finalize())))
+    };
+    match scan(read(), None)? {
+        None => Ok(None),
+        Some(Some(digest)) => Ok(Some(digest)),
+        Some(None) => Ok(scan(fs::metadata(path).map(|m| m.mode()), 0)?
+            .map(|mode| (mode, blake3::hash(b"unreadable")))),
     }
-    fn visit(dir: &Path, h: &mut blake3::Hasher) -> Result<()> {
-        let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-        entries.retain(|e| {
-            !matches!(
-                e.file_name().to_str(),
-                Some(".git" | ".worktree" | ".audit")
-            )
-        });
-        entries.sort_by_cached_key(|e| e.file_name());
-        // Why: Large directories only; parallel file reads preserve the serial digest order.
-        let mut file_digests: Vec<Option<(u32, blake3::Hash)>> = Vec::new();
-        if entries.len() >= 1024 {
-            file_digests.resize(entries.len(), None);
-            let chunk_size = entries.len().div_ceil(4);
-            std::thread::scope(|s| -> Result<()> {
-                let mut handles = Vec::new();
-                for (entries_chunk, results_chunk) in entries
-                    .chunks(chunk_size)
-                    .zip(file_digests.chunks_mut(chunk_size))
-                {
-                    handles.push(std::thread::Builder::new().spawn_scoped(
-                        s,
-                        move || -> std::io::Result<()> {
-                            for (entry, slot) in entries_chunk.iter().zip(results_chunk.iter_mut())
-                            {
-                                if entry.file_type()?.is_file() {
-                                    *slot = Some(file_digest(&entry.path())?);
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?);
-                }
-                for handle in handles {
-                    handle
-                        .join()
-                        .map_err(|_| std::io::Error::other("worker thread panicked"))??;
-                }
-                Ok(())
-            })?;
+}
+
+fn is_linked_worktree(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(".git")).is_ok_and(|text| {
+        text.strip_prefix("gitdir: ")
+            .and_then(|target| Path::new(target.trim_end()).parent())
+            .is_some_and(|parent| parent.ends_with(".git/worktrees"))
+    })
+}
+
+fn collect(dir: &Path, nodes: &mut Vec<Node>) -> io::Result<()> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        entries.extend(scan(entry.map(Some), None)?.flatten());
+    }
+    entries.sort_by_cached_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if matches!(name, ".git" | ".worktree" | ".audit") {
+            continue;
         }
-        for (index, entry) in entries.into_iter().enumerate() {
-            let kind = entry.file_type()?;
-            if matches!(
-                entry.file_name().to_str(),
-                Some("target" | "__pycache__" | ".pytest_cache" | "node_modules")
-            ) && kind.is_dir()
-            {
-                continue;
+        let path = entry.path();
+        let Some(kind) = scan(entry.file_type().map(Some), None)? else {
+            continue;
+        };
+        let Some(kind) = kind else {
+            nodes.push(Node {
+                path,
+                mode: 0,
+                content: Some(b"unreadable".to_vec()),
+            });
+            continue;
+        };
+        if kind.is_file() {
+            nodes.push(Node {
+                path,
+                mode: 0,
+                content: None,
+            });
+            continue;
+        }
+        if kind.is_dir()
+            && (matches!(
+                name,
+                "target" | "__pycache__" | ".pytest_cache" | "node_modules"
+            ) || is_linked_worktree(&path))
+        {
+            continue;
+        }
+        let Some(mode) = scan(entry.metadata().map(|m| m.mode()), 0)? else {
+            continue;
+        };
+        let at = nodes.len();
+        nodes.push(Node {
+            path: path.clone(),
+            mode,
+            content: None,
+        });
+        let content = if kind.is_dir() {
+            collect(&path, nodes).map(|()| Vec::new())
+        } else if kind.is_symlink() {
+            fs::read_link(&path).map(|target| target.into_os_string().into_encoded_bytes())
+        } else {
+            Ok(Vec::new())
+        };
+        match scan(content, b"unreadable".to_vec())? {
+            Some(content) => nodes[at].content = Some(content),
+            None => nodes.truncate(at),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn digest() -> Result<String> {
+    digest_at(Path::new("."), 1024)
+}
+
+fn digest_at(root: &Path, parallel_from: usize) -> Result<String> {
+    let mut nodes = Vec::new();
+    scan(collect(root, &mut nodes), ())?;
+    let threads = if nodes.iter().filter(|n| n.content.is_none()).count() < parallel_from {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    };
+    let next = AtomicUsize::new(0);
+    let work = || -> io::Result<Vec<_>> {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(node) = nodes.get(index) else {
+                return Ok(done);
+            };
+            if node.content.is_none() {
+                done.push((index, file_digest(&node.path)?));
             }
-            let path = entry.path();
-            h.update(path.as_os_str().as_encoded_bytes());
-            h.update(&[0]);
-            if kind.is_file() {
-                let (mode, hash) = if file_digests.is_empty() {
-                    file_digest(&path)?
-                } else {
-                    match file_digests[index] {
-                        Some(v) => v,
-                        None => return Err(anyhow::anyhow!("missing file digest")),
-                    }
-                };
-                h.update(&mode.to_be_bytes());
-                h.update(hash.as_bytes());
-            } else {
-                h.update(&entry.metadata()?.mode().to_be_bytes());
-                if kind.is_dir() {
-                    visit(&path, h)?;
-                } else if kind.is_symlink() {
-                    h.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
-                }
-            }
+        }
+    };
+    let mut files = vec![None; nodes.len()];
+    std::thread::scope(|s| -> io::Result<()> {
+        let helpers = (1..threads)
+            .map(|_| std::thread::Builder::new().spawn_scoped(s, work))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut done = work()?;
+        for helper in helpers {
+            done.extend(helper.join().expect("digest worker panicked")?);
+        }
+        for (index, digest) in done {
+            files[index] = digest;
         }
         Ok(())
-    }
+    })?;
     let mut h = blake3::Hasher::new();
-    visit(Path::new("."), &mut h)?;
+    for (node, file) in nodes.iter().zip(files) {
+        let (mode, hash) = match (&node.content, file) {
+            (Some(content), _) => (node.mode, blake3::hash(content)),
+            (None, Some(file)) => file,
+            (None, None) => continue,
+        };
+        h.update(node.path.as_os_str().as_encoded_bytes());
+        h.update(&[0]);
+        h.update(&mode.to_be_bytes());
+        h.update(hash.as_bytes());
+    }
     Ok(h.finalize().to_hex().to_string())
 }
 
@@ -427,5 +504,230 @@ mod tests {
                     .any(|item| item.key.tree == format!("tree{i}"))
             );
         }
+    }
+    fn make_files(root: &Path, dirs: usize, per_dir: usize) -> Result<()> {
+        for d in 0..dirs {
+            let dir = root.join(format!("dir-{d:02}"));
+            std::fs::create_dir_all(&dir)?;
+            for i in 0..per_dir {
+                std::fs::write(dir.join(format!("file-{i:03}")), format!("content-{d}-{i}"))?;
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn parallel_and_serial_agree_across_threshold() -> Result<()> {
+        for (dirs, per_dir) in [(17, 60), (18, 60), (20, 60)] {
+            let dir = tempfile::tempdir()?;
+            make_files(dir.path(), dirs, per_dir)?;
+            assert_eq!(
+                digest_at(dir.path(), usize::MAX)?,
+                digest_at(dir.path(), 0)?
+            );
+            assert_eq!(
+                digest_at(dir.path(), 1024)?,
+                digest_at(dir.path(), usize::MAX)?
+            );
+        }
+        for count in [1023, 1024] {
+            let dir = tempfile::tempdir()?;
+            for i in 0..count {
+                std::fs::write(
+                    dir.path().join(format!("file-{i:04}")),
+                    format!("content-{i}"),
+                )?;
+            }
+            assert_eq!(
+                digest_at(dir.path(), usize::MAX)?,
+                digest_at(dir.path(), 0)?
+            );
+            assert_eq!(
+                digest_at(dir.path(), 1024)?,
+                digest_at(dir.path(), usize::MAX)?
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn content_mode_and_filename_changes_change_digest() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let content_dir = tempfile::tempdir()?;
+        std::fs::write(content_dir.path().join("data"), "abc")?;
+        let before = digest_at(content_dir.path(), 1024)?;
+        std::fs::write(content_dir.path().join("data"), "abd")?;
+        assert_ne!(before, digest_at(content_dir.path(), 1024)?);
+        let mode_dir = tempfile::tempdir()?;
+        std::fs::write(mode_dir.path().join("data"), "abc")?;
+        let before = digest_at(mode_dir.path(), 1024)?;
+        let mut permissions = std::fs::metadata(mode_dir.path().join("data"))?.permissions();
+        permissions.set_mode(permissions.mode() ^ 0o100);
+        std::fs::set_permissions(mode_dir.path().join("data"), permissions)?;
+        assert_ne!(before, digest_at(mode_dir.path(), 1024)?);
+        let name_dir = tempfile::tempdir()?;
+        std::fs::write(name_dir.path().join("data"), "abc")?;
+        let before = digest_at(name_dir.path(), 1024)?;
+        std::fs::rename(
+            name_dir.path().join("data"),
+            name_dir.path().join("renamed"),
+        )?;
+        assert_ne!(before, digest_at(name_dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn linked_worktree_changes_do_not_change_digest() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("main"), "main-content")?;
+        let wt = dir.path().join("wt1");
+        std::fs::create_dir_all(&wt)?;
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}/.git/worktrees/wt1", dir.path().display()),
+        )?;
+        std::fs::write(wt.join("inner"), "inner-content")?;
+        let first = digest_at(dir.path(), 1024)?;
+        std::fs::write(wt.join("inner"), "inner-changed")?;
+        assert_eq!(first, digest_at(dir.path(), 1024)?);
+        let mut permissions = std::fs::metadata(wt.join("inner"))?.permissions();
+        permissions.set_mode(permissions.mode() ^ 0o100);
+        std::fs::set_permissions(wt.join("inner"), permissions)?;
+        assert_eq!(first, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn submodule_changes_change_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("main"), "main-content")?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::write(
+            sub.join(".git"),
+            format!("gitdir: {}/.git/modules/sub", dir.path().display()),
+        )?;
+        std::fs::write(sub.join("inner"), "inner-content")?;
+        let first = digest_at(dir.path(), 1024)?;
+        std::fs::write(sub.join("inner"), "inner-changed")?;
+        assert_ne!(first, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn unreadable_file_digest_is_stable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("secret"), "secret-content")?;
+        std::fs::write(dir.path().join("other"), "other-content")?;
+        let readable = digest_at(dir.path(), 1024)?;
+        let original = std::fs::metadata(dir.path().join("secret"))?.permissions();
+        std::fs::set_permissions(
+            dir.path().join("secret"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
+        let unreadable = digest_at(dir.path(), 1024)?;
+        assert_ne!(readable, unreadable);
+        assert_eq!(unreadable, digest_at(dir.path(), 1024)?);
+        std::fs::set_permissions(dir.path().join("secret"), original)?;
+        assert_eq!(readable, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn unreadable_directory_digest_is_stable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("locked"))?;
+        std::fs::write(dir.path().join("locked/inner"), "inner-content")?;
+        let readable = digest_at(dir.path(), 1024)?;
+        let original = std::fs::metadata(dir.path().join("locked"))?.permissions();
+        std::fs::set_permissions(
+            dir.path().join("locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
+        let unreadable = digest_at(dir.path(), 1024)?;
+        assert_ne!(readable, unreadable);
+        assert_eq!(unreadable, digest_at(dir.path(), 1024)?);
+        std::fs::set_permissions(dir.path().join("locked"), original)?;
+        assert_eq!(readable, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn parallel_unreadable_file_digest_is_stable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        make_files(dir.path(), 18, 60)?;
+        let readable = digest_at(dir.path(), 1024)?;
+        let original = std::fs::metadata(dir.path().join("dir-00/file-000"))?.permissions();
+        std::fs::set_permissions(
+            dir.path().join("dir-00/file-000"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
+        let unreadable = digest_at(dir.path(), 1024)?;
+        assert_ne!(readable, unreadable);
+        assert_eq!(unreadable, digest_at(dir.path(), 1024)?);
+        std::fs::set_permissions(dir.path().join("dir-00/file-000"), original)?;
+        assert_eq!(readable, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn empty_directory_changes_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("main"), "main-content")?;
+        let before = digest_at(dir.path(), 1024)?;
+        std::fs::create_dir_all(dir.path().join("empty"))?;
+        assert_ne!(before, digest_at(dir.path(), 1024)?);
+        let with_empty = digest_at(dir.path(), 1024)?;
+        std::fs::remove_dir(dir.path().join("empty"))?;
+        assert_eq!(before, digest_at(dir.path(), 1024)?);
+        assert_ne!(with_empty, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn symlink_target_changes_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("first"), "first-content")?;
+        std::fs::write(dir.path().join("second"), "second-content")?;
+        std::os::unix::fs::symlink("first", dir.path().join("link"))?;
+        let before = digest_at(dir.path(), 1024)?;
+        std::fs::remove_file(dir.path().join("link"))?;
+        std::os::unix::fs::symlink("second", dir.path().join("link"))?;
+        assert_ne!(before, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn relative_linked_worktree_changes_do_not_change_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("main"), "main-content")?;
+        let wt = dir.path().join("wt1");
+        std::fs::create_dir_all(&wt)?;
+        std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt1")?;
+        std::fs::write(wt.join("inner"), "inner-content")?;
+        let first = digest_at(dir.path(), 1024)?;
+        std::fs::write(wt.join("inner"), "inner-changed")?;
+        assert_eq!(first, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn relative_submodule_changes_change_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("main"), "main-content")?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub")?;
+        std::fs::write(sub.join("inner"), "inner-content")?;
+        let first = digest_at(dir.path(), 1024)?;
+        std::fs::write(sub.join("inner"), "inner-changed")?;
+        assert_ne!(first, digest_at(dir.path(), 1024)?);
+        Ok(())
+    }
+    #[test]
+    fn root_linked_worktree_is_not_excluded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(".git"),
+            format!("gitdir: {}/.git/worktrees/root", dir.path().display()),
+        )?;
+        std::fs::write(dir.path().join("data"), "first")?;
+        let first = digest_at(dir.path(), 1024)?;
+        std::fs::write(dir.path().join("data"), "second")?;
+        assert_ne!(first, digest_at(dir.path(), 1024)?);
+        Ok(())
     }
 }

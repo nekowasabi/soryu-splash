@@ -252,6 +252,18 @@ impl LocalSandboxExecutor {
     pub fn work(&self) -> &Path {
         &self.work
     }
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        Self {
+            work: PathBuf::from("/"),
+            exe: PathBuf::from("/"),
+            frozen: Vec::new(),
+            skills: Vec::new(),
+            gate: Arc::new(AsyncMutex::new(())),
+            read_only: false,
+            cargo_home: None,
+        }
+    }
     pub async fn catalog(&self) -> Result<Catalog> {
         let output = self.execute("_project_skills", &Value::Null).await?;
         ensure!(output.code == 0, "{}", output.stderr);
@@ -331,6 +343,7 @@ impl LocalSandboxExecutor {
             r#"(version 1)
         (deny default)
         (allow process-exec process-fork sysctl-read file-read-metadata)
+        (allow signal (target same-sandbox))
         (allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/System/Library")
           (subpath "/Applications/Xcode.app/Contents/Developer")
           (subpath "/Library/Developer/CommandLineTools") (literal "/private/var/db/xcode_select_link")
@@ -339,13 +352,23 @@ impl LocalSandboxExecutor {
           (subpath "/opt/homebrew/bin") (literal "/opt/homebrew/etc/gitconfig")
           (literal "/private/etc/ssl/openssl.cnf")
           (literal "/dev/urandom") (literal "/dev/random") (literal "/") (literal "/private/tmp"))
-        (allow file-read* file-write* (literal "/dev/null"))"#,
+        (allow file-read* file-write* (literal "/dev/null"))
+        (allow file-write* (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))"#,
         );
         rules += &format!(
             "(allow file-read* (literal {}) (subpath {}))",
             quote(&self.exe)?,
             quote(&self.work)?
         );
+        // Why: git needs getcwd to work below the repository root. Literals expose directory names, not sibling contents.
+        if let Some(root) = self.frozen.first().and_then(|git| git.parent()) {
+            for dir in self.work.ancestors().skip(1) {
+                if !dir.starts_with(root) {
+                    break;
+                }
+                rules += &format!("(allow file-read* (literal {}))", quote(dir)?);
+            }
+        }
         rules += &format!("(allow file-read* file-write* (subpath {}))", quote(home)?);
         if access.git.is_some() {
             for path in [
@@ -518,22 +541,47 @@ impl LocalSandboxExecutor {
                 "read" | "edit" | "write" | "ls" | "todolist" | "_digest" | "_project_skills"
             ),
         };
-        let result = timeout(Duration::from_secs(seconds(args)), child.wait()).await;
+        // Why: The boxed tool stops at the limit itself; the extra seconds let it write its partial output.
+        let result = timeout(Duration::from_secs(seconds(args) + 2), child.wait()).await;
         drop(group);
         let Ok(status) = result else {
             let _ = child.kill().await;
-            return Ok(ToolOutput {
+            let partial = captured(out, CAP * 6)
+                .ok()
+                .and_then(|out| serde_json::from_slice(&out).ok());
+            let mut output: ToolOutput = partial.unwrap_or_else(|| ToolOutput {
                 code: 124,
                 stdout: String::new(),
                 stderr: "command timed out".into(),
+                read_only: false,
+            });
+            output.read_only = access.read_only;
+            return Ok(output);
+        };
+        let status = status?;
+        // Why: The worker itself exits with 0 or 1. A signal, which bwrap reports as 128+n, means the command killed it.
+        let killed = std::os::unix::process::ExitStatusExt::signal(&status)
+            .map(|signal| 128 + signal)
+            .or(status.code().filter(|code| *code > 128));
+        if let Some(code) = killed {
+            return Ok(ToolOutput {
+                code,
+                stdout: String::new(),
+                stderr:
+                    "the command terminated its own execution environment before producing output"
+                        .into(),
                 read_only: access.read_only,
             });
-        };
+        }
         ensure!(
-            status?.success(),
+            status.success(),
             "sandbox failed: {}",
             String::from_utf8_lossy(&captured(err, 65536)?)
         );
+        if name == "_project_skills" {
+            // Why: Skipped project skills are reported on the boxed stderr, which is otherwise dropped.
+            eprint!("{}", String::from_utf8_lossy(&captured(err, 65536)?));
+        }
         let mut output: ToolOutput = serde_json::from_slice(&captured(out, CAP * 6)?)?;
         output.read_only = access.read_only;
         Ok(output)

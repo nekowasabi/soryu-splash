@@ -256,6 +256,13 @@ impl ToolExecutor for Tools {
         if name == "task" && args["wait"] == true {
             return Ok(ToolOutput::failure("No tasks were pending"));
         }
+        if name == "edit"
+            && args["edits"]
+                .as_array()
+                .is_some_and(|edits| edits.iter().any(|e| e["oldText"] == "missing"))
+        {
+            return Ok(ToolOutput::failure("expected one literal match"));
+        }
         Ok(ToolOutput::text("ok"))
     }
 }
@@ -734,6 +741,46 @@ async fn failed_edit_is_refused_before_second_execution() -> Result<()> {
     assert_eq!(blocked, 1);
     assert_eq!(edit_ends, 1);
     assert_eq!(std::fs::read_to_string(&file)?, "A");
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_edit_preserves_verification_and_completes_without_recheck() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["checkfile", "editMissing", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash", "edit"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_edit_requires_reverification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["checkfile", "editA", "done", "checkfile", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash", "edit", "bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 5);
     Ok(())
 }
 
@@ -1387,6 +1434,114 @@ async fn digest_ignores_target_and_symlink_target_at_1024_entries() -> Result<()
 }
 
 #[tokio::test]
+async fn digest_tolerates_an_unreadable_file_in_the_serial_path() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    std::fs::write(dir.path().join("secret"), "secret-content")?;
+    std::fs::write(dir.path().join("other"), "other-content")?;
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("secret"))?.permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(dir.path().join("secret"), permissions.clone())?;
+    let unreadable = workspace_digest(&worker).await?;
+    assert_ne!(readable, unreadable);
+    assert_eq!(unreadable, workspace_digest(&worker).await?);
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(dir.path().join("secret"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_tolerates_an_unreadable_directory() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    std::fs::create_dir_all(dir.path().join("locked"))?;
+    std::fs::write(dir.path().join("locked/inner"), "inner-content")?;
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("locked"))?.permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(dir.path().join("locked"), permissions.clone())?;
+    let unreadable = workspace_digest(&worker).await?;
+    assert_ne!(readable, unreadable);
+    assert_eq!(unreadable, workspace_digest(&worker).await?);
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(dir.path().join("locked"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_tolerates_a_read_only_directory() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    std::fs::create_dir_all(dir.path().join("locked"))?;
+    std::fs::write(dir.path().join("locked/inner"), "inner-content")?;
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("locked"))?.permissions();
+    permissions.set_mode(0o400);
+    std::fs::set_permissions(dir.path().join("locked"), permissions.clone())?;
+    let read_only = workspace_digest(&worker).await?;
+    assert_ne!(readable, read_only);
+    assert_eq!(read_only, workspace_digest(&worker).await?);
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(dir.path().join("locked"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn digest_tolerates_an_unreadable_file_in_the_parallel_path() -> Result<()> {
+    use soryu::{sandbox::LocalSandboxExecutor, skills::Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let worker = LocalSandboxExecutor::new(
+        dir.path(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_soryu")),
+        &Catalog::default(),
+        false,
+    )?;
+    for i in 1..=1025 {
+        std::fs::write(
+            dir.path().join(format!("file-{i:04}")),
+            format!("content-{i}"),
+        )?;
+    }
+    let readable = workspace_digest(&worker).await?;
+    let mut permissions = std::fs::metadata(dir.path().join("file-0500"))?.permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(dir.path().join("file-0500"), permissions.clone())?;
+    let unreadable = workspace_digest(&worker).await?;
+    assert_ne!(readable, unreadable);
+    assert_eq!(unreadable, workspace_digest(&worker).await?);
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(dir.path().join("file-0500"), permissions)?;
+    assert_eq!(readable, workspace_digest(&worker).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() -> Result<()> {
     for timed in [false, true] {
         let trial = tempfile::tempdir()?;
@@ -1411,6 +1566,86 @@ async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() 
             }
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_tool_length_then_done_completes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "verify", "length", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_blocked_length_returns_partial() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["grep", "length", "grep", "length"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_blocked_and_executed_length_then_done_completes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "grep", "grep verify", "length", "done"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Complete);
+    assert_eq!(*tools.calls.lock().unwrap(), ["bash", "bash"]);
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn length_memory_length_returns_partial() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["length", "memory", "length"]);
+    let session = Session::new(history, dir.path())?;
+    let out = agent
+        .run(
+            &session,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(out.status, Status::Partial);
+    assert_eq!(*tools.calls.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(agent.backend.sent.lock().unwrap().len(), 3);
     Ok(())
 }
 

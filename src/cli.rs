@@ -22,7 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::UnixStream,
@@ -76,19 +76,30 @@ async fn stop_server() -> Result<()> {
         .api("/v1/shutdown", Some(json!({})))
         .await?;
     let log = fs::File::open(home.join("server.log")).ok();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let started = Instant::now();
+    let mut warned = false;
+    match tokio::time::timeout(Duration::from_secs(30), async {
         while socket.try_exists()?
             || log
                 .as_ref()
                 .is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
         {
+            if !warned && started.elapsed() >= Duration::from_secs(1) {
+                eprintln!("処理中の依頼が終わるのを待っています");
+                warned = true;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok::<_, io::Error>(())
     })
     .await
-    .context("停止を要求しましたが、終了処理が続いています")??;
-    Ok(())
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => bail!(
+            "停止を要求しましたが、終了処理が続いています。処理中の依頼が終わりしだい停止します。その依頼のクライアントを Ctrl+C で中断すれば早く止まります。"
+        ),
+    }
 }
 
 fn project_roots(home: &Path, explicit: &[PathBuf], cwd: &Path) -> Result<Vec<PathBuf>> {
@@ -483,16 +494,22 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         let body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort,"priority":priority.unwrap_or_default()});
         let v = endpoint.api("/v1/chat/completions", Some(body)).await?;
         let c = &v["choices"][0];
-        ensure!(c["finish_reason"] == "stop", "incomplete response");
+        let done = c["finish_reason"] == "stop";
         if json_mode {
             println!("{v}")
+        } else if let Some(content) = c["message"]["content"].as_str() {
+            println!("{content}")
         } else {
-            println!(
-                "{}",
-                c["message"]["content"].as_str().context("empty response")?
-            )
+            ensure!(!done, "empty response");
         }
-        return Ok(0);
+        if !done {
+            // Why: A truncated reply is still usable, so report the reason without discarding the text.
+            eprintln!(
+                "応答が途中で終わりました（finish_reason: {}）",
+                c["finish_reason"].as_str().unwrap_or("unknown")
+            );
+        }
+        return Ok(u8::from(!done));
     }
     let interactive = prompt.is_none();
     let info = if let Some(id) = resume {

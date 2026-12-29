@@ -292,6 +292,49 @@ async fn cancelling_a_count_wait_releases_the_next_task_in_the_same_project() ->
 }
 
 #[tokio::test]
+async fn stop_reports_waiting_for_in_flight_request_once_and_then_succeeds() -> Result<()> {
+    let f = Fixture::new()?;
+    f.upstream()?;
+    let _cleanup = AutoStop(&f);
+    fs::write(f._tmp.path().join("hold-count"), "")?;
+    let client = spawn(&f, &f.work, &["-p", "hello"])?;
+    wait_file(&f._tmp.path().join("count-started")).await?;
+    let stop = spawn(&f, &f.work, &["stop"])?;
+    sleep(Duration::from_secs(3)).await;
+    fs::write(f._tmp.path().join("release-count"), "")?;
+    let stopped = finish(stop).await?;
+    let stderr = String::from_utf8_lossy(&stopped.stderr).into_owned();
+    assert_eq!(
+        stderr
+            .matches("処理中の依頼が終わるのを待っています")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    success(stopped)?;
+    assert!(!f.socket.exists());
+    success(finish(client).await?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_without_in_flight_request_succeeds_without_waiting_message() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let _cleanup = AutoStop(&f);
+    let stopped = finish(spawn(&f, &f.work, &["stop"])?).await?;
+    let stderr = String::from_utf8_lossy(&stopped.stderr).into_owned();
+    assert!(
+        !stderr.contains("処理中の依頼が終わるのを待っています"),
+        "{stderr}"
+    );
+    success(stopped)?;
+    assert!(!f.socket.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_project_registration_fails_before_serving() -> Result<()> {
     let f = Fixture::new()?;
     let subdir = f.work.join("nested");

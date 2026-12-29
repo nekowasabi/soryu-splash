@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 pub const CAP: u64 = 64 * 1024 * 1024;
@@ -128,14 +130,22 @@ pub fn edited(mut text: String, args: &Value) -> Result<String> {
         .as_array()
         .filter(|a| !a.is_empty())
         .context("missing edits")?;
-    for e in edits {
+    for (index, e) in edits.iter().enumerate() {
         let old = arg(e, "oldText")?;
-        let Some(start) = text.find(old) else {
-            bail!("expected one literal match");
-        };
+        let n = index + 1;
+        ensure!(!old.is_empty(), "edit {n}: oldText is empty");
+        // Why: Count overlapping occurrences too, so "aa" in "aaa" is ambiguous.
+        let mut found = text
+            .char_indices()
+            .filter(|(at, _)| text[*at..].starts_with(old));
+        let (start, _) = found
+            .next()
+            .with_context(|| format!("edit {n}: oldText not found (expected one literal match)"))?;
+        let more = found.count();
         ensure!(
-            !old.is_empty() && text.rfind(old) == Some(start),
-            "expected one literal match"
+            more == 0,
+            "edit {n}: oldText matches {} times (expected one literal match)",
+            more + 1
         );
         text.replace_range(start..start + old.len(), arg(e, "newText")?);
     }
@@ -182,19 +192,33 @@ pub(crate) fn captured(mut file: fs::File, limit: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn command(mut command: Command) -> Result<ToolOutput> {
+fn command(mut command: Command, limit: u64) -> Result<ToolOutput> {
     // Why: Instead of waiting for pipe EOF, use files so a background grandchild cannot block completion.
     let out = tempfile::tempfile()?;
     let err = tempfile::tempfile()?;
-    let status = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
-        .status()?;
+        .spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait()));
+    // Why: Leave a timed-out child running so the launcher can still find and kill its whole tree.
+    let status = rx
+        .recv_timeout(Duration::from_secs(limit))
+        .ok()
+        .transpose()?;
+    let mut stderr = String::from_utf8_lossy(&captured(err, CAP)?).into_owned();
+    if status.is_none() {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("command timed out after {limit} s"));
+    }
     Ok(ToolOutput {
-        code: status.code().unwrap_or(1),
+        code: status.map_or(124, |s| s.code().unwrap_or(1)),
         stdout: String::from_utf8_lossy(&captured(out, CAP)?).into_owned(),
-        stderr: String::from_utf8_lossy(&captured(err, CAP)?).into_owned(),
+        stderr,
         read_only: false,
     })
 }
@@ -202,10 +226,13 @@ fn command(mut command: Command) -> Result<ToolOutput> {
 fn local(name: &str, a: &Value) -> Result<ToolOutput> {
     let path = Path::new(a["path"].as_str().unwrap_or("."));
     let result = match name {
-        "read" => read_file(path, a)?,
+        "read" => read_file(path, a).with_context(|| format!("read {}", path.display()))?,
         "edit" | "write" => {
             let text = if name == "edit" {
-                edited(fs::read_to_string(path)?, a)?
+                edited(
+                    fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+                    a,
+                )?
             } else {
                 arg(a, "content")?.to_owned()
             };
@@ -216,19 +243,32 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
             } else {
                 parent
             };
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create directory {}", parent.display()))?;
             ensure!(!path.is_symlink(), "refusing to replace a symlink");
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            file.write_all(text.as_bytes())?;
+            // Why: A new file should get the usual 0666 & ~umask permissions, not the temp file's 0600.
+            let mut file = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(parent)
+                .with_context(|| format!("create temporary file in {}", parent.display()))?;
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("write {}", path.display()))?;
             if let Ok(meta) = path.metadata() {
-                file.as_file().set_permissions(meta.permissions())?;
+                file.as_file()
+                    .set_permissions(meta.permissions())
+                    .with_context(|| format!("set permissions {}", path.display()))?;
             }
-            file.persist(path)?;
+            file.persist(path)
+                .with_context(|| format!("write {}", path.display()))?;
             format!("Wrote {} bytes to {}", text.len(), path.display())
         }
         "ls" => {
-            let mut names = fs::read_dir(path)?
-                .map(|r| Ok(r?.file_name().to_string_lossy().into_owned()))
+            let mut names = fs::read_dir(path)
+                .with_context(|| format!("list {}", path.display()))?
+                .map(|r| {
+                    let entry = r.with_context(|| format!("list {}", path.display()))?;
+                    Ok(entry.file_name().to_string_lossy().into_owned())
+                })
                 .collect::<Result<Vec<_>>>()?;
             names.sort();
             names.join("\n")
@@ -241,7 +281,11 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
                 cmd.args(["--files", "--glob", arg(a, "pattern")?]);
             }
             cmd.arg("--").arg(path);
-            return command(cmd);
+            let mut output = command(cmd, seconds(a))?;
+            if output.code == 1 && output.stdout.is_empty() && output.stderr.is_empty() {
+                output.stdout = "No matches.".into();
+            }
+            return Ok(output);
         }
         "bash" => {
             let mut cmd = Command::new("/bin/bash");
@@ -256,7 +300,7 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
                 script
             };
             cmd.arg(script);
-            return command(cmd);
+            return command(cmd, seconds(a));
         }
         "todolist" => serde_json::to_string(&a["todos"])?,
         "_digest" => crate::action_guard::digest()?,
@@ -279,11 +323,315 @@ pub fn worker() -> Result<()> {
         let mut cmd = Command::new("git");
         cmd.args(["-c", "core.fsmonitor=false"])
             .args(serde_json::from_value::<Vec<String>>(argv.clone())?);
-        command(cmd)
+        command(cmd, 120)
     } else {
         local(arg(&req, "name")?, &req["arguments"])
     }
-    .unwrap_or_else(ToolOutput::failure);
-    serde_json::to_writer(std::io::stdout().lock(), &output)?;
+    .unwrap_or_else(|e| ToolOutput::failure(format!("{e:#}")));
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &output)?;
+    stdout.flush()?;
+    // Why: A timed-out child is still ours; exiting first would orphan its tree before the launcher kills it.
+    unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct UmaskGuard(libc::mode_t);
+    impl UmaskGuard {
+        fn new(mask: libc::mode_t) -> Self {
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe { libc::umask(self.0) };
+        }
+    }
+
+    fn mode(path: &Path) -> Result<u32> {
+        Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[test]
+    fn write_new_file_applies_umask_and_existing_file_keeps_permissions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        {
+            let _guard = UmaskGuard::new(0o077);
+            let strict = dir.path().join("strict.txt");
+            local(
+                "write",
+                &json!({"path": strict.display().to_string(), "content": "hello"}),
+            )?;
+            assert_eq!(mode(&strict)?, 0o600);
+        }
+        {
+            let _guard = UmaskGuard::new(0);
+            let open = dir.path().join("open.txt");
+            local(
+                "write",
+                &json!({"path": open.display().to_string(), "content": "hello"}),
+            )?;
+            assert_eq!(mode(&open)?, 0o666);
+        }
+        let _guard = UmaskGuard::new(0o022);
+        let new = dir.path().join("new.txt");
+        local(
+            "write",
+            &json!({"path": new.display().to_string(), "content": "hello"}),
+        )?;
+        assert_eq!(mode(&new)?, 0o644);
+        let existing = dir.path().join("existing.txt");
+        fs::write(&existing, "old")?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o640))?;
+        local(
+            "write",
+            &json!({"path": existing.display().to_string(), "content": "new"}),
+        )?;
+        assert_eq!(mode(&existing)?, 0o640);
+        let edit_target = dir.path().join("edit.txt");
+        fs::write(&edit_target, "old")?;
+        fs::set_permissions(&edit_target, fs::Permissions::from_mode(0o640))?;
+        local(
+            "edit",
+            &json!({
+                "path": edit_target.display().to_string(),
+                "edits": [{"oldText": "old", "newText": "new"}]
+            }),
+        )?;
+        assert_eq!(mode(&edit_target)?, 0o640);
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "target")?;
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link)?;
+        assert!(
+            local(
+                "write",
+                &json!({"path": link.display().to_string(), "content": "x"})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_timeout_keeps_partial_output_and_normal_exit_is_immediate() -> Result<()> {
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "printf 'before\\n'; sleep 10",
+        ]);
+        let timed = command(cmd, 1)?;
+        assert_eq!(timed.code, 124, "{timed:?}");
+        assert!(timed.stdout.contains("before"), "{timed:?}");
+        assert!(
+            timed.stderr.ends_with("command timed out after 1 s"),
+            "{timed:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(4));
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "printf 'hello\\n'"]);
+        let ok = command(cmd, 1)?;
+        assert_eq!(ok.code, 0, "{ok:?}");
+        assert!(ok.stdout.contains("hello"), "{ok:?}");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn command_timeout_inserts_newline_before_timeout_message_and_handles_empty_output()
+    -> Result<()> {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "printf 'x' >&2; sleep 10"]);
+        let timed = command(cmd, 1)?;
+        assert_eq!(timed.code, 124, "{timed:?}");
+        assert_eq!(timed.stderr, "x\ncommand timed out after 1 s", "{timed:?}");
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "sleep 10"]);
+        let empty = command(cmd, 1)?;
+        assert_eq!(empty.code, 124, "{empty:?}");
+        assert!(empty.stdout.is_empty(), "{empty:?}");
+        assert_eq!(empty.stderr, "command timed out after 1 s", "{empty:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn grep_and_glob_use_seconds_for_their_timeout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("a.txt"), "needle\n")?;
+        let start = std::time::Instant::now();
+        let found = local(
+            "grep",
+            &json!({"pattern": "needle", "path": dir.path().display().to_string(), "timeout": 1}),
+        )?;
+        assert_eq!(found.code, 0, "{found:?}");
+        assert!(found.stdout.contains("needle"), "{found:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        let start = std::time::Instant::now();
+        let listed = local(
+            "glob",
+            &json!({"pattern": "a*", "path": dir.path().display().to_string()}),
+        )?;
+        assert_eq!(listed.code, 0, "{listed:?}");
+        assert!(listed.stdout.contains("a.txt"), "{listed:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        Ok(())
+    }
+
+    #[test]
+    fn second_edit_not_found_reports_number_and_reason() {
+        let args = json!({"edits":[{"oldText":"a","newText":"b"},{"oldText":"zzz","newText":"q"}]});
+        let err = edited("a".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("edit 2: oldText not found"), "{rendered}");
+        assert!(rendered.contains("one literal match"), "{rendered}");
+    }
+
+    #[test]
+    fn multiple_matches_report_number_and_count() {
+        let args = json!({"edits":[{"oldText":"match","newText":"value"}]});
+        let err = edited("match match match".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("edit 1: oldText matches 3 times"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("one literal match"), "{rendered}");
+    }
+
+    #[test]
+    fn overlapping_matches_are_counted() {
+        let args = json!({"edits":[{"oldText":"aa","newText":"b"}]});
+        let err = edited("aaaa".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("edit 1: oldText matches 3 times"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn empty_old_text_has_its_own_wording() {
+        let args = json!({"edits":[{"oldText":"","newText":"b"}]});
+        let err = edited("a".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("edit 1: oldText is empty"), "{rendered}");
+        assert!(!rendered.contains("one literal match"), "{rendered}");
+    }
+
+    #[test]
+    fn later_edits_count_against_the_current_text() {
+        let args = json!({"edits":[{"oldText":"a","newText":"b b"},{"oldText":"b","newText":"c"}]});
+        let err = edited("a b".to_owned(), &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("edit 2: oldText matches 3 times"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn single_match_replaces() {
+        let args = json!({"edits":[{"oldText":"a","newText":"b"}]});
+        assert_eq!(edited("a".to_owned(), &args).unwrap(), "b");
+    }
+
+    #[test]
+    fn read_and_ls_errors_include_the_path_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let missing = tmp.path().join("missing");
+        let read_err = local("read", &json!({"path": missing.display().to_string()})).unwrap_err();
+        let rendered = format!("{read_err:#}");
+        assert!(
+            rendered.contains(&missing.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("No such file"), "{rendered}");
+        let ls_err = local("ls", &json!({"path": missing.display().to_string()})).unwrap_err();
+        let rendered = format!("{ls_err:#}");
+        assert!(
+            rendered.contains(&missing.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("No such file"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn edit_error_includes_the_path_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let missing = tmp.path().join("missing.txt");
+        let args =
+            json!({"path": missing.display().to_string(), "edits":[{"oldText":"a","newText":"b"}]});
+        let err = local("edit", &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(&missing.display().to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains("No such file"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn write_error_includes_the_parent_path_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "x")?;
+        let path = blocker.join("sub/file.txt");
+        let args = json!({"path": path.display().to_string(), "content": "x"});
+        let err = local("write", &args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(&path.parent().unwrap().display().to_string()),
+            "{rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grep_and_glob_report_no_matches_without_changing_the_exit_code() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("abc.txt"), "hello\n")?;
+        let path = dir.path().display().to_string();
+        let grep = local("grep", &json!({"pattern": "zzz", "path": path}))?;
+        assert_eq!(grep.code, 1);
+        assert_eq!(grep.stdout, "No matches.");
+        assert!(grep.stderr.is_empty());
+        assert!(grep.content().contains("No matches."));
+        let glob = local("glob", &json!({"pattern": "zzz*", "path": path}))?;
+        assert_eq!(glob.code, 1);
+        assert_eq!(glob.stdout, "No matches.");
+        assert!(glob.stderr.is_empty());
+        assert!(glob.content().contains("No matches."));
+        Ok(())
+    }
+
+    #[test]
+    fn grep_and_glob_keep_matches_and_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("abc.txt"), "hello\n")?;
+        let path = dir.path().display().to_string();
+        let grep = local("grep", &json!({"pattern": "hello", "path": path}))?;
+        assert_eq!(grep.code, 0);
+        assert!(grep.stdout.contains("hello"));
+        assert!(!grep.stdout.contains("No matches."));
+        let glob = local("glob", &json!({"pattern": "abc*", "path": path}))?;
+        assert_eq!(glob.code, 0);
+        assert!(glob.stdout.contains("abc.txt"));
+        assert!(!glob.stdout.contains("No matches."));
+        let invalid = local("grep", &json!({"pattern": "[", "path": path}))?;
+        assert_eq!(invalid.code, 2);
+        assert!(!invalid.stderr.is_empty());
+        assert!(!invalid.stdout.contains("No matches."));
+        Ok(())
+    }
 }

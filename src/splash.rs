@@ -112,7 +112,15 @@ impl Splash {
             .unwrap_or_default();
         let payload = Bytes::from(payload);
         for retry in 0..=5 {
-            let socket = UnixStream::connect(&self.path).await?.into_std()?;
+            // Why: Name the socket and keep the original error visible in Display, so callers using to_string() can tell what failed to connect.
+            let socket = match UnixStream::connect(&self.path).await {
+                Ok(socket) => socket,
+                Err(e) => {
+                    let msg = format!("Splash に接続できません {}: {}", self.path.display(), e);
+                    return Err(anyhow::Error::new(e).context(msg));
+                }
+            };
+            let socket = socket.into_std()?;
             let io = UnixStream::from_std(socket.try_clone()?)?;
             let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
             tokio::spawn(async move {
@@ -151,7 +159,18 @@ impl Splash {
     }
 
     pub async fn json(&self, path: &str, body: Option<&Value>) -> Result<Value> {
-        timeout(Duration::from_secs(120), async {
+        self.json_with_timeout(path, body, Duration::from_secs(120))
+            .await
+    }
+
+    // Why: Wrap only the timeout, so inner send errors propagate unchanged and typed-error downcasts stay intact.
+    pub(crate) async fn json_with_timeout(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<Value> {
+        match timeout(limit, async {
             let mut response = self.send(path, body).await?;
             let mut buf = BytesMut::new();
             while let Some(frame) = response.body.frame().await {
@@ -162,7 +181,16 @@ impl Splash {
             }
             Ok(serde_json::from_slice(&buf)?)
         })
-        .await?
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => Err(anyhow::Error::new(e).context(format!(
+                "{} への応答ボディを {} 秒待ったが、ソケット {} から応答が来なかった",
+                path,
+                limit.as_secs(),
+                self.path.display()
+            ))),
+        }
     }
 
     async fn settle(&self) -> Option<f64> {
@@ -459,5 +487,40 @@ impl InferenceBackend for Splash {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn json_timeout_reports_request_and_socket_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = Splash::new(path.clone());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Hold the connection without writing, so the client times out.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(stream);
+        });
+        let err = client
+            .json_with_timeout("/status", None, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("/status"), "expected request path in: {msg}");
+        assert!(
+            msg.contains(&path.display().to_string()),
+            "expected socket path in: {msg}"
+        );
+        assert!(
+            msg.contains("応答ボディを 1 秒待った"),
+            "expected waited-for wording in: {msg}"
+        );
+        server.abort();
     }
 }

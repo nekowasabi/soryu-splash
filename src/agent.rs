@@ -14,7 +14,7 @@ use std::{
     path::Path,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::Mutex;
@@ -189,6 +189,7 @@ pub struct Session {
     serial: Mutex<()>,
     committed: RwLock<Snapshot>,
     next: AtomicU64,
+    dirty: AtomicBool,
 }
 impl Session {
     pub fn new(history: History, root: &Path) -> Result<Self> {
@@ -200,6 +201,7 @@ impl Session {
             serial: Mutex::new(()),
             next: AtomicU64::new(snapshot.history.turn),
             committed: RwLock::new(snapshot),
+            dirty: AtomicBool::new(false),
         }
     }
     pub(crate) fn next_turn(&self) -> u64 {
@@ -218,6 +220,13 @@ impl Session {
         s.history.turn = self.next.load(Ordering::Relaxed);
         s.history.version.0 += 1;
         *self.committed.write().unwrap() = s.clone();
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
+    }
+    pub(crate) fn mark_saved(&self) {
+        self.dirty.store(false, Ordering::Relaxed);
     }
 }
 
@@ -592,6 +601,7 @@ impl<B: InferenceBackend> Agent<B> {
             }
             let mut error = None;
             let mut read_tree = None;
+            progress.executed = false;
             for call in &reply.calls {
                 let result = if error.is_some() {
                     Ok("Skipped after tool failure.".to_owned())
@@ -609,6 +619,10 @@ impl<B: InferenceBackend> Agent<B> {
                 s.history.messages.push(
                     json!({"role":"tool","name":call.name,"tool_call_id":call.id,"content":text}),
                 );
+            }
+            // Why: Only a turn that actually ran a tool resets the cut count; blocked or memory-only turns do not.
+            if progress.executed {
+                progress.cuts = 0;
             }
             if progress.penalty {
                 s.history.effort = match s.history.effort {
@@ -636,6 +650,7 @@ struct Progress {
     invalid: u32,
     warning: u8,
     rebuilt: bool,
+    executed: bool,
 }
 
 async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
@@ -713,6 +728,7 @@ impl Progress {
                 h.guard.unexecuted(id);
             }
         })?;
+        self.executed = true;
         self.observe(name, args, &output, digest, executor).await?;
         if name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
@@ -746,7 +762,8 @@ impl Progress {
                 self.verified_tree = None;
             }
         }
-        if matches!(name, "edit" | "write") {
+        // Why: A failed edit/write leaves the file unchanged, so only a success or a timeout (code 124, where a write may have completed) invalidates verification.
+        if matches!(name, "edit" | "write") && (output.code == 0 || output.code == 124) {
             self.changed = true;
             self.verified_tree = None;
         }
@@ -770,5 +787,24 @@ impl Progress {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_marks_dirty_and_mark_saved_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(SessionId("test".to_owned()), "salt".to_owned(), vec![]);
+        let memory = VcmStore::open(dir.path(), SessionId("test".to_owned()), vec![]).unwrap();
+        let session = Session::restore(Snapshot { history, memory });
+        assert!(!session.is_dirty());
+        let mut s = session.snapshot();
+        session.commit(&mut s);
+        assert!(session.is_dirty());
+        session.mark_saved();
+        assert!(!session.is_dirty());
     }
 }

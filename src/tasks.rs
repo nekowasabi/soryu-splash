@@ -446,11 +446,19 @@ impl ToolExecutor for Workers {
             return self.tools.execute(name, args).await;
         }
         if args["wait"] != true {
-            let count = self.start(args).await?;
-            if args["run_in_background"] == true {
-                return Ok(ToolOutput::text(format!(
-                    "Started {count} tasks. Call task with wait=true to collect."
-                )));
+            let before = self.pending.lock().await.len();
+            match self.start(args).await {
+                Ok(count) => {
+                    if args["run_in_background"] == true {
+                        return Ok(ToolOutput::text(format!(
+                            "Started {count} tasks. Call task with wait=true to collect."
+                        )));
+                    }
+                }
+                Err(e) if e.is::<Approval>() || self.cancel.is_cancelled() => return Err(e),
+                // Why: A fork failure after earlier children spawned is a partial start, not a pre-start failure.
+                Err(e) if self.pending.lock().await.len() != before => return Err(e),
+                Err(e) => return Ok(ToolOutput::failure(format!("{e:#}"))),
             }
         }
         let results = self.collect().await?;
@@ -504,6 +512,80 @@ mod tests {
             result.stderr.contains("wait=true") && result.stderr.contains("run_in_background=true")
         );
         assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_prompt_is_a_tool_failure_not_a_request_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        let result = workers
+            .execute("task", &json!({"run_in_background": true}))
+            .await?;
+        assert_eq!(result.code, 1);
+        assert!(result.stderr.contains("missing prompt"));
+        assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_prompt_is_a_tool_failure_not_a_request_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        let result = workers
+            .execute("task", &json!({"prompt": "   ", "run_in_background": true}))
+            .await?;
+        assert_eq!(result.code, 1);
+        assert!(result.stderr.contains("empty task"));
+        assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_count_over_the_limit_is_a_tool_failure_not_a_request_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        let result = workers
+            .execute(
+                "task",
+                &json!({"prompt": "x", "count": 9, "run_in_background": true}),
+            )
+            .await?;
+        assert_eq!(result.code, 1);
+        assert!(result.stderr.contains("too many child tasks"));
+        assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_change_capture_is_a_tool_failure_not_a_request_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        let result = workers
+            .execute(
+                "task",
+                &json!({"prompt": "x", "copy_changes": true, "run_in_background": true}),
+            )
+            .await?;
+        assert_eq!(result.code, 1);
+        // Why: The only failure source in this setup is the capture path, whose message depends on the host.
+        assert!(!result.stderr.is_empty());
+        assert!(workers.pending.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_start_still_returns_an_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workers = offline_workers(dir.path(), tokio::sync::mpsc::unbounded_channel().0)?;
+        workers.cancel.cancel();
+        let result = workers
+            .execute("task", &json!({"run_in_background": true}))
+            .await;
+        let Err(e) = result else {
+            panic!("cancelled start must return an error")
+        };
+        assert!(e.to_string().contains("missing prompt"));
         Ok(())
     }
 

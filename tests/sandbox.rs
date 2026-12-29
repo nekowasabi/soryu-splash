@@ -246,6 +246,24 @@ async fn timeout_with_grandchild_and_held_output() -> Result<()> {
 }
 
 #[tokio::test]
+async fn timeout_preserves_partial_output() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ex = executor(tmp.path(), false)?;
+    let start = Instant::now();
+    let r = ex
+        .execute(
+            "bash",
+            &json!({"command": "printf 'before\\n'; sleep 10", "timeout": 1}),
+        )
+        .await?;
+    assert_eq!(r.code, 124, "{r:?}");
+    assert!(r.stdout.contains("before"), "{r:?}");
+    assert!(r.stderr.ends_with("command timed out after 1 s"), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    Ok(())
+}
+
+#[tokio::test]
 async fn realpath_queue_serializes_mutations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let work = dir.path().join("repo");
@@ -320,6 +338,74 @@ async fn dirty_linked_checkout_includes_deletions_and_prevents_git_writes() -> R
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn git_in_subdirectory_finds_repo_but_not_sibling_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let git = |args: &[&str]| -> Result<()> {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    fs::write(root.join("tracked"), "v1")?;
+    git(&["add", "tracked"])?;
+    git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ])?;
+    fs::write(root.join("sibling-secret"), "sibling-secret")?;
+    let sub = root.join("sub");
+    fs::create_dir(&sub)?;
+    fs::write(sub.join("untracked"), "staged")?;
+    let ex = executor(&sub, true)?;
+    let status = ex
+        .execute("bash", &json!({"command": "git status --short"}))
+        .await?;
+    assert_eq!(status.code, 0, "{status:?}");
+    assert!(status.stdout.contains("?? ./"), "{status:?}");
+    let log = ex
+        .execute("bash", &json!({"command": "git log --oneline -1"}))
+        .await?;
+    assert_eq!(log.code, 0, "{log:?}");
+    assert!(log.stdout.contains("fixture"), "{log:?}");
+    let leaked = ex
+        .execute("bash", &json!({"command": "cat ../sibling-secret"}))
+        .await?;
+    assert_ne!(leaked.code, 0, "{leaked:?}");
+    assert!(!leaked.stdout.contains("sibling-secret"), "{leaked:?}");
+
+    // A linked worktree outside the repository must not expose its own ancestors.
+    let outside = tempfile::tempdir()?;
+    let outside = outside.path().canonicalize()?;
+    let linked = outside.join("linked");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ])?;
+    let ex = executor(&linked, true)?;
+    let listed = ex
+        .execute("bash", &json!({"command": "git log --oneline -1 && ls .."}))
+        .await?;
+    assert!(listed.stdout.contains("fixture"), "{listed:?}");
+    assert_ne!(listed.code, 0, "{listed:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn shared_cargo_home_across_sessions() -> Result<()> {
     let host_cargo = std::env::var_os("CARGO_HOME")
@@ -351,5 +437,105 @@ async fn shared_cargo_home_across_sessions() -> Result<()> {
     assert_ne!(a_lines[0], b_lines[0]);
     assert_eq!(a_lines[1], b_lines[1]);
     assert!(Path::new(&a_lines[1]).is_absolute());
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_can_be_killed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let start = Instant::now();
+    let out = ex
+        .execute(
+            "bash",
+            &json!({"command": "sleep 5 & pid=$!; kill $pid; wait $pid; echo killed", "timeout": 5}),
+        )
+        .await?;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.stdout.trim(), "killed");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn dev_stderr_is_writable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let out = ex
+        .execute("bash", &json!({"command": "echo hi | tee /dev/stderr"}))
+        .await?;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.stdout.trim(), "hi");
+    assert_eq!(out.stderr.trim(), "hi");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn dev_stdout_and_fd_are_writable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    for command in ["echo hi > /dev/stdout", "echo hi > /dev/fd/1"] {
+        let out = ex.execute("bash", &json!({"command": command})).await?;
+        assert_eq!(out.code, 0, "{command}: {out:?}");
+        assert_eq!(out.stdout.trim(), "hi");
+        assert!(out.stderr.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn killing_parent_is_tool_failure_not_error() -> Result<()> {
+    for read_only in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let ex = executor(dir.path(), read_only)?;
+        let out = ex
+            .execute(
+                "bash",
+                &json!({"command": "kill -9 $PPID; echo unreachable"}),
+            )
+            .await?;
+        assert_eq!(out.code, 137, "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            "the command terminated its own execution environment before producing output"
+        );
+        assert_eq!(out.read_only, read_only);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn killing_process_group_is_tool_failure_not_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let out = ex
+        .execute("bash", &json!({"command": "kill 0; echo unreachable"}))
+        .await?;
+    assert_eq!(out.code, 143, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        "the command terminated its own execution environment before producing output"
+    );
+    assert!(!out.read_only);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn outside_process_cannot_be_killed() -> Result<()> {
+    let mut host = std::process::Command::new("sleep").arg("30").spawn()?;
+    let pid = host.id() as i32;
+    let dir = tempfile::tempdir()?;
+    let ex = executor(dir.path(), false)?;
+    let out = ex
+        .execute("bash", &json!({"command": format!("kill -9 {pid}")}))
+        .await?;
+    assert_ne!(out.code, 0, "{out:?}");
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    let _ = host.kill();
     Ok(())
 }

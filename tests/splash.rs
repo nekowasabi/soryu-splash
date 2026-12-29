@@ -965,3 +965,53 @@ async fn agent_run_falls_back_to_truncated_instruction_after_continuation_http_4
         1
     );
 }
+
+#[tokio::test]
+async fn json_missing_socket_reports_path_and_connection_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-s");
+    let client = Splash::new(path.clone());
+    let err = client.json("/status", None).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&path.display().to_string()),
+        "expected socket path in: {msg}"
+    );
+    assert!(
+        msg.contains("Splash に接続できません"),
+        "expected connection wording in: {msg}"
+    );
+    assert!(
+        msg.contains("No such file or directory") || msg.contains("os error 2"),
+        "expected original io error in: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn json_stale_socket_reports_path_and_connection_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let sock = UnixListener::bind(&path).unwrap();
+    drop(sock);
+    assert!(
+        path.exists(),
+        "stale socket file should remain after listener drop"
+    );
+    let client = Splash::new(path.clone());
+    let err = client.json("/status", None).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&path.display().to_string()),
+        "expected socket path in: {msg}"
+    );
+    assert!(
+        msg.contains("Splash に接続できません"),
+        "expected connection wording in: {msg}"
+    );
+    assert!(
+        msg.contains("Connection refused")
+            || msg.contains("os error 61")
+            || msg.contains("os error 111"),
+        "expected original io error in: {msg}"
+    );
+}
