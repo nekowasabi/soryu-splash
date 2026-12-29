@@ -262,8 +262,6 @@ class BackendReplayTests(unittest.TestCase):
             None,
             MUSE_GLIMMER.tags,
             MUSE_GLIMMER.header_tag,
-            None,
-            None,
         )
         state = _JobState(job, streamer)
         backend._on_event(
@@ -299,7 +297,7 @@ class BackendReplayTests(unittest.TestCase):
             strict=frozenset(),
             constrained=False,
         )
-        reader = OutputReader(MUSE_GLIMMER, policy, 1, thinking=False, answering=False)
+        reader = OutputReader(MUSE_GLIMMER, policy, 1, thinking=False)
         for piece in pieces:
             reader.put(piece)
         reader.finish(False, False)
