@@ -1,5 +1,7 @@
+import argparse
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -94,6 +96,87 @@ class ProbeTest(unittest.TestCase):
         for bad in (lines, [b'data: {"error":{}}', b"data: [DONE]"], [b"data: [DONE]"]):
             with self.assertRaises(ValueError):
                 practical.collect(bad)
+
+    def test_cache_dir_command(self):
+        argv = isolated_splash.command(
+            262144,
+            "auto",
+            "/tmp/isolated.sock",
+            Path("/models"),
+            Path("/tmp/splash-cache"),
+        )
+        self.assertEqual(argv[argv.index("--max-cache-disk") + 1], "auto")
+        self.assertIn("--persistent-cache", argv)
+        self.assertEqual(argv[argv.index("--cache-dir") + 1], "/tmp/splash-cache")
+        plain = isolated_splash.command(
+            262144, "auto", "/tmp/isolated.sock", Path("/models")
+        )
+        self.assertNotIn("--persistent-cache", plain)
+        self.assertNotIn("--cache-dir", plain)
+        self.assertEqual(plain[plain.index("--max-cache-disk") + 1], "0")
+
+    def test_cache_dir_check(self):
+        parser = argparse.ArgumentParser()
+        isolated_splash.check_cache_dir(parser, None)
+        isolated_splash.check_cache_dir(
+            parser, Path("/tmp/soryu-nonexistent-cache-dir")
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            path.chmod(0o700)
+            isolated_splash.check_cache_dir(parser, path)
+            path.chmod(0o755)
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                isolated_splash.check_cache_dir(parser, path)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.mkdir()
+            target.chmod(0o700)
+            link = Path(directory) / "link"
+            link.symlink_to(target)
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                isolated_splash.check_cache_dir(parser, link)
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "file"
+            file.write_text("x")
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                isolated_splash.check_cache_dir(parser, file)
+
+    def test_measure_cached(self):
+        args = practical.options(["--socket", "/tmp/x"])
+        body = {"max_tokens": 32}
+        reply = {
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 30},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            },
+            "timings": {
+                "prompt_n": 70,
+                "predicted_n": 10,
+                "cache_n": 30,
+                "prompt_ms": 12,
+                "predicted_ms": 20,
+                "prompt_per_second": 5.833,
+                "predicted_per_second": 0.5,
+            },
+            "choices": [{"finish_reason": "stop"}],
+        }
+        with (
+            patch.object(practical, "call", return_value=reply),
+            patch.object(practical.time, "monotonic", side_effect=[0.0, 1.0]),
+        ):
+            _, row = practical.measure(args, body)
+            self.assertEqual(row["prompt"], 100)
+            self.assertEqual(row["cached_tokens"], 30)
+        bad = {**reply, "timings": {**reply["timings"], "prompt_n": 100}}
+        with (
+            patch.object(practical, "call", return_value=bad),
+            patch.object(practical.time, "monotonic", side_effect=[0.0, 1.0]),
+            self.assertRaises(ValueError),
+        ):
+            practical.measure(args, body)
 
     def test_hot_summary(self):
         rows = [

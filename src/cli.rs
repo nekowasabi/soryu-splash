@@ -471,7 +471,10 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             let script =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/start-splash-soryu.sh");
             return Err(Command::new(script)
-                .args(["--wait-gpu-sec", "0", "--"])
+                .args(["--wait-gpu-sec", "0"])
+                .arg("--cache-dir")
+                .arg(endpoint.home.join("splash-cache"))
+                .arg("--")
                 .arg(env::current_exe()?)
                 .arg("serve")
                 .args(root_args(&roots))
