@@ -19,7 +19,7 @@ impl Drop for AutoStop<'_> {
     }
 }
 
-async fn api(
+pub(super) async fn api(
     f: &Fixture,
     project: Option<&Path>,
     path: &str,

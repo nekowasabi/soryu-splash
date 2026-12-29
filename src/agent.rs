@@ -4,7 +4,7 @@ use crate::{
     splash::{InferenceBackend, Observer, emit},
     stream_guard::ToolCall,
     tools::{self, ToolExecutor, ToolOutput},
-    types::{Effort, HistoryVersion, Priority, SessionId, TurnEnvelope},
+    types::{Effort, HistoryVersion, Priority, Sampling, SessionId, TurnEnvelope},
     vcm::{self, HIGH_WATER, OUTPUT, VcmStore, WINDOW, WorkingMemory},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -48,6 +48,9 @@ pub struct History {
     pub priority: Priority,
     pub reasoning: ReasoningPolicy,
     pub require_verification: bool,
+    // Why: Saved sessions predate this field, so restore them with an empty sampling.
+    #[serde(default)]
+    pub sampling: Sampling,
     guard: ActionLoopGuard,
     todos: Value,
     turn: u64,
@@ -66,6 +69,7 @@ impl History {
             priority: Priority::Normal,
             reasoning: ReasoningPolicy::default(),
             require_verification: true,
+            sampling: Sampling::default(),
             guard: ActionLoopGuard::default(),
             todos: Value::Null,
             turn: 0,
@@ -84,6 +88,7 @@ impl History {
         }
         let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
             "reasoning_effort":self.effort,"priority":self.priority,"max_tokens":OUTPUT,"thinking_token_budget":12288,"temperature":0});
+        self.sampling.apply(&mut body);
         if penalty {
             body["repetition_penalty"] = json!(1.08)
         }
@@ -794,6 +799,47 @@ impl Progress {
 mod tests {
     use super::*;
 
+    #[test]
+    fn request_keeps_default_when_sampling_unset_and_reflects_all_three_when_set() {
+        let mut history = History::new(SessionId("test".to_owned()), "salt".to_owned(), vec![]);
+        let body = history.request(&[], false);
+        assert_eq!(body["temperature"], json!(0));
+        assert!(!body.as_object().unwrap().contains_key("top_p"));
+        assert!(!body.as_object().unwrap().contains_key("top_k"));
+        history.sampling = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(64),
+        };
+        let body = history.request(&[], false);
+        assert_eq!(body["temperature"], json!(1.0));
+        assert_eq!(body["top_p"], json!(0.95));
+        assert_eq!(body["top_k"], json!(64));
+    }
+    #[test]
+    fn old_history_restores_with_default_sampling() {
+        let history = History::new(SessionId("test".to_owned()), "salt".to_owned(), vec![]);
+        let mut value = serde_json::to_value(&history).unwrap();
+        value.as_object_mut().unwrap().remove("sampling");
+        let restored: History = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.sampling, Sampling::default());
+    }
+    #[test]
+    fn fork_inherits_parent_sampling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new(SessionId("parent".to_owned()), "salt".to_owned(), vec![]);
+        history.sampling = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(64),
+        };
+        let memory = VcmStore::open(dir.path(), SessionId("parent".to_owned()), vec![]).unwrap();
+        let snap = Snapshot { history, memory };
+        let child = snap
+            .fork(SessionId("child".to_owned()), HistoryVersion(0))
+            .unwrap();
+        assert_eq!(child.history.sampling, snap.history.sampling);
+    }
     #[test]
     fn commit_marks_dirty_and_mark_saved_clears() {
         let dir = tempfile::tempdir().unwrap();

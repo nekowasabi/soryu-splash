@@ -152,6 +152,12 @@ impl Fixture {
                 attempts[attempts.len()-2]["content"].as_str().unwrap().to_owned()
             }else if last.trim()=="show print priority"{
                 body["priority"].as_str().unwrap_or("normal").to_owned()
+            }else if last.trim_end().ends_with("show sampling"){
+                let mut map=serde_json::Map::new();
+                if let Some(v)=body.get("temperature"){map.insert("temperature".into(),v.clone());}
+                if let Some(v)=body.get("top_p"){map.insert("top_p".into(),v.clone());}
+                if let Some(v)=body.get("top_k"){map.insert("top_k".into(),v.clone());}
+                serde_json::Value::Object(map).to_string()
             }else if last.ends_with("show input"){last.to_owned()}
             else{format!("history {}",body["messages"].as_array().unwrap().len())};
             let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
@@ -1116,6 +1122,10 @@ async fn invalid_input_fails_before_startup_and_does_not_register_session() -> R
         &["--effort", "bogus", "-p", "hello"][..],
         &["--priority", "bogus", "-p", "hello"][..],
         &["--reasoning", "bogus", "-p", "hello"][..],
+        &["--temperature", "-0.1", "-p", "hello"][..],
+        &["--top-p", "1.5", "-p", "hello"][..],
+        &["--top-k", "-1", "-p", "hello"][..],
+        &["--temperature", "1.0", "code-1"][..],
     ] {
         let f = Fixture::new()?;
         let out = f.client(args).await?;
@@ -1123,6 +1133,21 @@ async fn invalid_input_fails_before_startup_and_does_not_register_session() -> R
         assert!(!f.state.exists(), "state created for {args:?}");
         assert!(!f.socket.exists(), "socket created for {args:?}");
     }
+    let resume_id = Uuid::new_v4().to_string();
+    let f = Fixture::new()?;
+    let out = f
+        .client(&[
+            "--resume",
+            &resume_id,
+            "--temperature",
+            "1.0",
+            "-p",
+            "hello",
+        ])
+        .await?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!f.state.exists());
+    assert!(!f.socket.exists());
     let mut f = Fixture::new()?;
     f.upstream()?;
     f.start().await?;
@@ -1319,3 +1344,5 @@ async fn chat_stream_delivers_reasoning_sequentially() -> Result<()> {
 
 #[path = "cutover/projects.rs"]
 mod projects;
+#[path = "cutover/sampling.rs"]
+mod sampling;

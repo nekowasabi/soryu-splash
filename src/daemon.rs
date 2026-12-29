@@ -4,8 +4,8 @@ use crate::{
     sandbox::{LocalSandboxExecutor, allowed},
     skills::{self, Catalog},
     splash::{InferenceBackend, Splash},
-    tasks::{Approval, Events, GatedTools, Workers, forward},
-    types::{Effort, HistoryVersion, Priority, SessionId, TurnEnvelope},
+    tasks::{Approval, Events, GatedTools, Workers, forward, parse_arena_prefix},
+    types::{Effort, HistoryVersion, Priority, Sampling, SessionId, TurnEnvelope},
     vcm::{SegmentRef, VcmStore},
 };
 use anyhow::{Context, Result, ensure};
@@ -20,6 +20,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -315,6 +316,8 @@ struct Create {
     reasoning: ReasoningPolicy,
     #[serde(default)]
     require_verification: bool,
+    #[serde(flatten)]
+    sampling: Sampling,
 }
 async fn create(
     State(service): State<Shared>,
@@ -330,6 +333,8 @@ async fn create(
             );
         }
         let local = s.local(&req.workdir)?;
+        req.sampling.validate()?;
+        let sampling = req.sampling;
         let id = if let Some(id) = req.session_id {
             Uuid::parse_str(&id)?
         } else {
@@ -344,6 +349,7 @@ async fn create(
         history.priority = req.priority;
         history.reasoning = req.reasoning;
         history.require_verification = req.require_verification;
+        history.sampling = sampling;
         Ok(s.insert(local, Session::new(history, &s.data)?)?.info())
     })();
     match result {
@@ -382,14 +388,24 @@ async fn info(Selected(s): Selected, Param(id): Param<String>) -> Response {
 #[derive(Deserialize)]
 struct Fork {
     history_version: HistoryVersion,
+    #[serde(flatten)]
+    sampling: Sampling,
 }
 async fn fork(Selected(s): Selected, Param(id): Param<String>, Json(req): Json<Fork>) -> Response {
     let Ok(parent) = s.find(&id) else {
         return error(StatusCode::NOT_FOUND, "session not found");
     };
+    if let Err(e) = req.sampling.validate() {
+        return error(StatusCode::BAD_REQUEST, e);
+    }
+    let override_sampling = req.sampling;
     let snap = parent.session.snapshot();
     let result = snap
         .fork(SessionId(Uuid::new_v4().to_string()), req.history_version)
+        .map(|mut child| {
+            child.history.sampling = child.history.sampling.overlay(&override_sampling);
+            child
+        })
         .and_then(|child| s.insert(parent.tools.local.clone(), Session::restore(child)));
     match result {
         Ok(e) => (StatusCode::CREATED, Json(e.info())).into_response(),
@@ -493,10 +509,37 @@ async fn drive(
     let command = project
         .command(&req.content)
         .or_else(|| s.global.command(&req.content));
+    // Why: Determine the execution kind once, before expanding, appending, or saving, so an invalid arena option leaves no history behind.
+    enum DriveKind {
+        Arena(Sampling, String),
+        Interrogate(String),
+        Normal,
+    }
+    let kind = match command.as_ref() {
+        Some(c) if c.name == "arena" => {
+            let (sampling, task) = parse_arena_prefix(&req.content)?;
+            DriveKind::Arena(sampling, task)
+        }
+        Some(c) if c.name == "interrogate" => DriveKind::Interrogate(
+            req.content
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or(String::new(), |(_, t)| t.to_owned()),
+        ),
+        _ => DriveKind::Normal,
+    };
+    let prompt_content: std::borrow::Cow<'_, str> = match &kind {
+        DriveKind::Arena(_, task) => Cow::Owned(if task.is_empty() {
+            "/arena".to_owned()
+        } else {
+            format!("/arena {task}")
+        }),
+        _ => Cow::Borrowed(&req.content),
+    };
     let expanded = e
         .tools
         .local
-        .prompt(&s.global, &project, &req.content)
+        .prompt(&s.global, &project, &prompt_content)
         .await?;
     let text = if first {
         format!(
@@ -519,16 +562,14 @@ async fn drive(
         events: tx.clone(),
         pending: AsyncMutex::new(Default::default()),
     };
-    let result = match command.map(|c| c.name.as_str()) {
-        Some(mode @ ("arena" | "interrogate")) => {
-            let task = req
-                .content
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .map_or("", |(_, t)| t);
-            workers.group(mode, task).await
+    let result = match kind {
+        DriveKind::Arena(sampling, task) => {
+            workers
+                .group_with_override("arena", &task, Some(sampling))
+                .await
         }
-        _ => {
+        DriveKind::Interrogate(task) => workers.group("interrogate", &task).await,
+        DriveKind::Normal => {
             s.agent
                 .run(
                     &e.session,
@@ -985,6 +1026,34 @@ mod tests {
         assert_eq!(map.len(), 65);
     }
 
+    #[test]
+    fn create_and_fork_flatten_sampling_and_reject_invalid() {
+        let create: Create = serde_json::from_value(json!({
+            "workdir": "/tmp",
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 64
+        }))
+        .unwrap();
+        assert_eq!(create.sampling.temperature, Some(1.0));
+        assert_eq!(create.sampling.top_p, Some(0.95));
+        assert_eq!(create.sampling.top_k, Some(64));
+        assert!(create.sampling.validate().is_ok());
+        let bad: Create =
+            serde_json::from_value(json!({"workdir": "/tmp", "temperature": -0.1})).unwrap();
+        assert!(bad.sampling.validate().is_err());
+        let fork: Fork =
+            serde_json::from_value(json!({"history_version": 1, "temperature": 1.0})).unwrap();
+        assert_eq!(fork.sampling.temperature, Some(1.0));
+        assert!(fork.sampling.top_p.is_none() && fork.sampling.top_k.is_none());
+        let bad: Fork =
+            serde_json::from_value(json!({"history_version": 1, "top_p": 1.5})).unwrap();
+        assert!(bad.sampling.validate().is_err());
+        // Why: A wrong JSON type for top_k is a deserialization (422) failure, not a value (400) failure.
+        assert!(
+            serde_json::from_value::<Fork>(json!({"history_version": 1, "top_k": "64"})).is_err()
+        );
+    }
     #[test]
     fn save_clears_dirty_on_success() {
         let dir = tempfile::tempdir().unwrap();

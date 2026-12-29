@@ -2,7 +2,7 @@ use crate::{
     agent::{Outcome, ReasoningPolicy, Status},
     contracts,
     daemon::{self, Endpoint},
-    types::{Effort, Priority},
+    types::{Effort, Priority, Sampling},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -358,7 +358,8 @@ impl Endpoint {
 pub const HELP: &str =
     "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
       [--priority foreground|normal|background] [--reasoning keep_recent_reasoning|lean]
-soryu --print [--priority foreground|normal|background] < 指示.txt
+      [--temperature VALUE] [--top-p VALUE] [--top-k VALUE]
+soryu --print [--priority foreground|normal|background] [--temperature VALUE] [--top-p VALUE] [--top-k VALUE] < 指示.txt
 soryu code-N  (1〜15)
 soryu serve [--root DIR]... [--splash-socket PATH]
 soryu stop
@@ -406,6 +407,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     let mut effort = Effort::default();
     let mut priority: Option<Priority> = None;
     let mut reasoning = ReasoningPolicy::default();
+    let mut sampling = Sampling::default();
     let mut legacy = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} の値が必要です"));
@@ -422,6 +424,15 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             "--resume" if !server => resume = Some(Uuid::parse_str(&value()?)?.to_string()),
             "--session-id" if !server => session = Some(Uuid::parse_str(&value()?)?.to_string()),
             "-p" if !server && prompt.is_none() => prompt = Some(value()?),
+            "--temperature" if !server => {
+                sampling.temperature = Some(value()?.parse().context("invalid temperature")?)
+            }
+            "--top-p" if !server => {
+                sampling.top_p = Some(value()?.parse().context("invalid top_p")?)
+            }
+            "--top-k" if !server => {
+                sampling.top_k = Some(value()?.parse().context("invalid top_k")?)
+            }
             "--print" if !server => print = true,
             "--engine" if !server => {
                 ensure!(value()? == "pi", "unsupported legacy engine");
@@ -446,6 +457,11 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     ensure!(
         resume.is_none() || session.is_none(),
         "--resume と --session-id は同時指定できません"
+    );
+    sampling.validate()?;
+    ensure!(
+        sampling.is_empty() || (resume.is_none() && !contract),
+        "--temperature・--top-p・--top-k は --resume や code-N と同時指定できません"
     );
     if server {
         let endpoint = Endpoint::load(true)?;
@@ -491,7 +507,8 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     }
     let endpoint = Endpoint::load(false)?;
     if print {
-        let body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort,"priority":priority.unwrap_or_default()});
+        let mut body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort,"priority":priority.unwrap_or_default()});
+        sampling.apply(&mut body);
         let v = endpoint.api("/v1/chat/completions", Some(body)).await?;
         let c = &v["choices"][0];
         let done = c["finish_reason"] == "stop";
@@ -520,7 +537,8 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         } else {
             Priority::Normal
         });
-        let options = json!({"workdir":root,"session_id":session,"priority":priority,"effort":effort,"reasoning":reasoning});
+        let mut options = json!({"workdir":root,"session_id":session,"priority":priority,"effort":effort,"reasoning":reasoning});
+        sampling.apply(&mut options);
         endpoint.api("/v1/sessions", Some(options)).await?
     };
     let id = info["id"].as_str().context("missing session")?;
@@ -600,6 +618,38 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rejected_before_server_start() {
+        let id = Uuid::new_v4().to_string();
+        for (args, want) in [
+            (
+                vec!["--temperature".into(), "-1".into()],
+                "invalid temperature",
+            ),
+            (vec!["--top-p".into(), "1.5".into()], "invalid top_p"),
+            (vec!["--top-k".into(), "-1".into()], "invalid top_k"),
+            (
+                vec!["--temperature".into(), "abc".into()],
+                "invalid temperature",
+            ),
+            (
+                vec![
+                    "--resume".into(),
+                    id.clone(),
+                    "--temperature".into(),
+                    "1.0".into(),
+                ],
+                "--resume や code-N",
+            ),
+            (
+                vec!["code-1".into(), "--temperature".into(), "1.0".into()],
+                "--resume や code-N",
+            ),
+        ] {
+            let err = run(args).await.unwrap_err();
+            assert!(err.to_string().contains(want), "{want} not in {err}");
+        }
+    }
     #[test]
     fn explicit_roots_override_registration_and_invalid_registration_fails_closed() -> Result<()> {
         let dir = tempfile::tempdir()?;
