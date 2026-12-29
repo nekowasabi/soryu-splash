@@ -5,7 +5,7 @@ use crate::{
     skills::Catalog,
     splash::{Event, InferenceBackend, Splash},
     tools::{ToolExecutor, ToolOutput, arg, definition},
-    types::{Effort, Priority, SessionId, TurnEnvelope},
+    types::{Effort, Priority, Sampling, SessionId, TurnEnvelope},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -81,9 +81,77 @@ fn task_tool() -> Value {
     definition(
         "task",
         "Run independent child tasks in isolated git worktrees. Set run_in_background=true to start and wait=true to collect outstanding results. Nested workers cannot spawn more tasks.",
-        json!({"prompt":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":8},"run_in_background":{"type":"boolean"},"wait":{"type":"boolean"},"copy_changes":{"type":"boolean"},"read_only":{"type":"boolean"},"effort":{"type":"string","enum":["low","medium","high","xhigh"]}}),
+        json!({"prompt":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":8},"run_in_background":{"type":"boolean"},"wait":{"type":"boolean"},"copy_changes":{"type":"boolean"},"read_only":{"type":"boolean"},"effort":{"type":"string","enum":["low","medium","high","xhigh"]},"temperature":{"type":"number"},"top_p":{"type":"number"},"top_k":{"type":"integer"}}),
         &[],
     )
+}
+fn sampling_from_value(request: &Value) -> Result<Sampling> {
+    // Why: Deserializing as Sampling checks top_k type and u32 range together, so overflow does not wrap.
+    let sampling = serde_json::from_value::<Sampling>(request.clone())?;
+    sampling.validate()?;
+    Ok(sampling)
+}
+pub(crate) fn parse_arena_prefix(input: &str) -> Result<(Sampling, String)> {
+    let mut rest = input.trim_start();
+    let Some((_, after_first)) = rest.split_once(char::is_whitespace) else {
+        return Ok((Sampling::default(), String::new()));
+    };
+    rest = after_first;
+    let mut sampling = Sampling::default();
+    let mut task = String::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let (token, remainder) = match rest.split_once(char::is_whitespace) {
+            Some((token, remainder)) => (token, remainder),
+            None => (rest, ""),
+        };
+        if token == "--" {
+            task = remainder.trim_start().to_owned();
+            break;
+        }
+        let Some((key, value)) = token.split_once('=') else {
+            task = rest.to_owned();
+            break;
+        };
+        match key {
+            "temperature" => {
+                ensure!(sampling.temperature.is_none(), "duplicate sampling option");
+                sampling.temperature = Some(value.parse().context("invalid temperature")?);
+            }
+            "top_p" => {
+                ensure!(sampling.top_p.is_none(), "duplicate sampling option");
+                sampling.top_p = Some(value.parse().context("invalid top_p")?);
+            }
+            "top_k" => {
+                ensure!(sampling.top_k.is_none(), "duplicate sampling option");
+                sampling.top_k = Some(value.parse().context("invalid top_k")?);
+            }
+            _ => {
+                task = rest.to_owned();
+                break;
+            }
+        }
+        rest = remainder;
+    }
+    sampling.validate()?;
+    Ok((sampling, task))
+}
+// Why: Child scope construction is the single place that inherits parent sampling and applies only specified child overrides.
+fn child_scope(
+    snapshot: &Snapshot,
+    id: SessionId,
+    effort: Effort,
+    sampling: &Sampling,
+) -> Result<Snapshot> {
+    let mut scope = snapshot.fork(id, snapshot.history.version)?;
+    scope.history.priority = Priority::Background;
+    scope.history.effort = effort;
+    scope.history.sampling = snapshot.history.sampling.overlay(sampling);
+    scope.history.require_verification = true;
+    Ok(scope)
 }
 impl ToolExecutor for GatedTools {
     fn extra_tools(&self) -> Vec<Value> {
@@ -161,6 +229,7 @@ impl Workers {
             (1..=8).contains(&count) && jobs.len() + count <= 8,
             "too many child tasks"
         );
+        let sampling = sampling_from_value(request)?;
         let snapshot = self.parent.snapshot();
         let effort = if request["effort"].is_string() {
             serde_json::from_value(request["effort"].clone())?
@@ -191,10 +260,7 @@ impl Workers {
         for i in 0..count {
             let id = Uuid::new_v4().to_string();
             let branch = format!("soryu-{id}");
-            let mut scope = snapshot.fork(SessionId(id), snapshot.history.version)?;
-            scope.history.priority = Priority::Background;
-            scope.history.effort = effort;
-            scope.history.require_verification = true;
+            let scope = child_scope(&snapshot, SessionId(id), effort, &sampling)?;
             let index = jobs.len() + 1;
             let prompt = format!(
                 "{worker}This is independent worker {index} of {count}. Do the assigned task directly with no further delegation. Use relative paths in your own checkout. For the final check set bash verify=true.\n{prompt}\nFocus: {}.",
@@ -296,6 +362,14 @@ impl Workers {
         Ok(())
     }
     pub async fn group(&self, mode: &str, task: &str) -> Result<Outcome> {
+        self.group_with_override(mode, task, None).await
+    }
+    pub(crate) async fn group_with_override(
+        &self,
+        mode: &str,
+        task: &str,
+        override_sampling: Option<Sampling>,
+    ) -> Result<Outcome> {
         self.preload().await?;
         let arena = mode == "arena";
         let count = if arena { 3 } else { 2 };
@@ -308,8 +382,12 @@ impl Workers {
                 "Independently investigate the uncommitted changes. Read only. Run reproducers and report verified issues with commands and observed versus expected output. Never apply fixes. {task}"
             )
         };
-        self.start(&json!({"count":count,"prompt":prompt,"copy_changes":true,"read_only":!arena}))
-            .await?;
+        let mut start_req =
+            json!({"count":count,"prompt":prompt,"copy_changes":true,"read_only":!arena});
+        if let Some(s) = &override_sampling {
+            s.apply(&mut start_req);
+        }
+        self.start(&start_req).await?;
         let results = self.collect().await?;
         ensure!(
             results.iter().any(|r| r["status"] == "complete"),
@@ -617,6 +695,107 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn arena_prefix_parses_any_order_and_keeps_task() {
+        let (sampling, task) =
+            parse_arena_prefix("/arena top_k=64 temperature=1.0 top_p=0.95 make a widget").unwrap();
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(sampling.top_p, Some(0.95));
+        assert_eq!(sampling.top_k, Some(64));
+        assert_eq!(task, "make a widget");
+        let (sampling, task) = parse_arena_prefix("/arena make a widget").unwrap();
+        assert!(sampling.is_empty());
+        assert_eq!(task, "make a widget");
+    }
+    #[test]
+    fn arena_prefix_stops_at_double_dash() {
+        let (sampling, task) =
+            parse_arena_prefix("/arena temperature=1.0 -- top_p=0.95 make a widget").unwrap();
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert!(sampling.top_p.is_none());
+        assert_eq!(task, "top_p=0.95 make a widget");
+    }
+    #[test]
+    fn arena_prefix_rejects_duplicates_and_invalid_values() {
+        assert!(parse_arena_prefix("/arena temperature=1.0 temperature=2.0 task").is_err());
+        assert!(parse_arena_prefix("/arena top_p=1.5 task").is_err());
+        assert!(parse_arena_prefix("/arena top_k=-1 task").is_err());
+        assert!(parse_arena_prefix("/arena temperature=abc task").is_err());
+    }
+    #[test]
+    fn arena_prefix_boundaries_single_word_spaces_and_trailing_options() {
+        let (sampling, task) = parse_arena_prefix("/arena one").unwrap();
+        assert!(sampling.is_empty());
+        assert_eq!(task, "one");
+        let (sampling, task) =
+            parse_arena_prefix("/arena   temperature=1.0    make   a widget").unwrap();
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(task, "make   a widget");
+        let (sampling, task) = parse_arena_prefix("/arena temperature=1.0").unwrap();
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(task, "");
+        let (sampling, task) = parse_arena_prefix("/arena -- one").unwrap();
+        assert!(sampling.is_empty());
+        assert_eq!(task, "one");
+        let (sampling, task) = parse_arena_prefix("/arena temperature=1.0 --").unwrap();
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(task, "");
+        assert!(parse_arena_prefix("/arena temperature=1.0 temperature=2.0").is_err());
+        assert!(parse_arena_prefix("/arena top_p=1.5").is_err());
+        assert!(parse_arena_prefix("/arena top_k=-1").is_err());
+        assert!(parse_arena_prefix("/arena temperature=abc").is_err());
+    }
+    #[test]
+    fn sampling_from_value_reflects_all_three_and_rejects_invalid() {
+        let sampling =
+            sampling_from_value(&json!({"temperature":1.0,"top_p":0.95,"top_k":64})).unwrap();
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(sampling.top_p, Some(0.95));
+        assert_eq!(sampling.top_k, Some(64));
+        assert!(sampling_from_value(&json!({"temperature":-0.1})).is_err());
+        assert!(sampling_from_value(&json!({"top_p":0.0})).is_err());
+        assert!(sampling_from_value(&json!({"top_k":-1})).is_err());
+        assert!(sampling_from_value(&json!({"temperature":"1.0"})).is_err());
+        // Why: u32::MAX + 1 must be rejected, not wrapped to 0.
+        let overflow = serde_json::from_str::<Value>(r#"{"top_k":4294967296}"#).unwrap();
+        assert!(sampling_from_value(&overflow).is_err());
+        assert!(sampling_from_value(&json!({"top_k":"64"})).is_err());
+        assert!(sampling_from_value(&json!({"top_k":64.5})).is_err());
+    }
+    #[test]
+    fn child_scope_inherits_parent_and_overrides_only_specified() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut history =
+            crate::agent::History::new(SessionId("parent".into()), "salt".into(), vec![]);
+        history.sampling = Sampling {
+            temperature: Some(0.5),
+            top_p: Some(0.9),
+            top_k: Some(32),
+        };
+        let memory = crate::vcm::VcmStore::open(dir.path(), SessionId("parent".into()), vec![])?;
+        let parent = Snapshot { history, memory };
+        let inherited = child_scope(
+            &parent,
+            SessionId("child".into()),
+            Effort::High,
+            &Sampling::default(),
+        )?;
+        assert_eq!(inherited.history.sampling, parent.history.sampling);
+        assert_eq!(inherited.history.priority, Priority::Background);
+        assert!(inherited.history.require_verification);
+        let child = Sampling {
+            temperature: Some(1.0),
+            top_p: None,
+            top_k: None,
+        };
+        let overridden = child_scope(&parent, SessionId("child".into()), Effort::Low, &child)?;
+        assert_eq!(overridden.history.sampling.temperature, Some(1.0));
+        assert_eq!(overridden.history.sampling.top_p, Some(0.9));
+        assert_eq!(overridden.history.sampling.top_k, Some(32));
+        assert_eq!(overridden.history.effort, Effort::Low);
+        assert_eq!(parent.history.sampling.temperature, Some(0.5));
+        Ok(())
+    }
     #[test]
     fn arena_reports_three_candidates_and_the_skipped_judge() {
         let rows: Vec<_> = (1..=3)
