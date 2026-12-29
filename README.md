@@ -32,7 +32,7 @@ soryu
 
 ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
 
-専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.2-muse-affine/splash`、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。
+専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.2-muse-affine/splash`（1.9.3 版は未作成。公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。
 
 手動で起動するには `soryu serve --root DIR` を使う。既に管理している Splash があれば `SORYU_SPLASH_SOCKET` または `soryu serve --splash-socket PATH --root DIR` で指定できる。外部から指定した Splash は `soryu stop` でも停止しない。
 
@@ -182,7 +182,7 @@ scripts/start-splash-soryu.sh --context 262144 -- python3 -B bench/session_probe
 
 直接計測には `bench/practical.py --socket PATH --model glimmer_1_5 --effort high --stream` を使う。接続先は必須で、本番ポートは拒否する。`--cache-salt` を省略すると毎問異なる値を使う。出力枠の既定は16,384。強度が `high` 以上で出力枠が16,384以上なら、思考上限は12,288となる。
 
-出力が 16,384 トークンで切れたとき、Splash が `metrics.continuation` を返せば、同じ要求を最大2回（合計 49,152 トークン）自動で続ける。パッチの無い Splash や、反復の介入後、窓に収まらないときは、従来どおり分割の指示に落ちる。[Splash 1.9.2 continuation](patches/splash-1.9.2-continuation/README.md) のパッチを当てた Splash が前提である。
+出力が 16,384 トークンで切れたとき、Splash が `metrics.continuation` を返せば、同じ要求を最大2回（合計 49,152 トークン）自動で続ける。パッチの無い Splash や、反復の介入後、窓に収まらないときは、従来どおり分割の指示に落ちる。[Splash 1.9.3 continuation](patches/splash-1.9.3-continuation/README.md) のパッチを当てた Splash が前提である。同じパッチは現行の専用ビルド（1.9.2）にも当たる。
 
 Terminal-Bench は `scripts/start-splash-soryu.sh` を通して `bench/tbench41/run.sh` に新しいジョブ名と対象課題を渡す。Harbor は試行ごとに異なる認証トークンを持つ。ツールは課題コンテナに転送し、接続に失敗したときは実行を停止する。
 

@@ -17,7 +17,7 @@
  
  
  @dataclass
-@@ -202,6 +207,10 @@
+@@ -198,6 +203,10 @@
      generation_prompt_tokens: int = 0
      # Where the system prompt and tools end; zero without them.
      head_tokens: int = 0
@@ -28,7 +28,7 @@
      # How a tool call opens, where the reply may hold one.
      call_opening: tuple = wire.call_opening()
      flags: wire.RequestFlag = wire.RequestFlag(0)
-@@ -459,6 +468,8 @@
+@@ -441,6 +450,8 @@
      # The engine sent it tokens, so it must not be re-run. Set by the reader thread before the grammar or the streamer
      # can fail or wait.
      output_began: bool = False
@@ -37,7 +37,7 @@
  
      def detach(self):
          self.detached = True
-@@ -1050,8 +1061,9 @@
+@@ -1032,8 +1043,9 @@
          """The engine's limit on the job's thinking, read as the frame is written: a relaunch may lower the output's."""
          budget, max_new = job.thinking_token_budget, job.max_new_tokens
          requested = job.requested_max_new_tokens
@@ -46,9 +46,9 @@
              # Scale the budget to the output the context leaves, so that the answer keeps its share.
 +            # A continuation already subtracted its spent tokens, so scaling it again would double-count.
              budget = budget * max_new // min(requested, budget + max_new)
-         # A model that opens its reasoning itself spends the opening's tokens first, less those the prompt wrote.
-         # A budget past the output limit closes nothing, but strict thinking still needs one.
-@@ -1301,6 +1313,18 @@
+         if budget is not None:
+             budget = max(budget, job.chat_format.least_budget)
+@@ -1284,6 +1296,18 @@
              if not state.start_sent:
                  state.start_sent = True
                  job.events.put(("start", None))
@@ -67,7 +67,7 @@
          elif isinstance(event, wire.PromptProgressEvent):
              # A re-run's prefill starts over, but its client's progress must not go back.
              if state.retried and event.processed_tokens <= state.progress_forwarded:
-@@ -1373,18 +1397,25 @@
+@@ -1356,18 +1380,25 @@
                  job.constraint.finish()
              state.streamer.end()
              stop_sequence = state.streamer.stop_sequence
@@ -103,7 +103,7 @@
                  option_logits=done.option_logits,
                  start_to_first_token_ms=done.prefill_micros / 1000.0,
                  first_token_to_done_ms=done.decode_micros / 1000.0,
-@@ -1398,6 +1429,7 @@
+@@ -1381,6 +1412,7 @@
                  draft_cycles=done.draft_cycles,
                  bounded=done.bounded,
                  text_starts=state.streamer.text_starts,
@@ -111,7 +111,7 @@
              )
              if job.keep_reply is not None and stop_sequence is None:
                  job.keep_reply(state.streamer.token_ids)
-@@ -1526,7 +1558,12 @@
+@@ -1509,7 +1541,12 @@
              record["request_id"] = request_id
          if result:
              record["completion_tokens"] = result.completion_tokens
@@ -124,10 +124,9 @@
 +            }
          if job.tools_signature:
              record["tools"] = {
-                 "count": job.tools_signature[0],
---- a/server/frontend.py
+                 "count": job.tools_signature[0],--- a/server/frontend.py
 +++ b/server/frontend.py
-@@ -33,6 +33,7 @@
+@@ -37,6 +37,7 @@
  from .documents import render_files
  from .errors import (
      APIError,
@@ -135,10 +134,10 @@
      ContextLengthError,
      ImageCountError,
      RequestValidationError,
-@@ -166,6 +167,67 @@
-                 end = index
-                 break
-     return end
+@@ -133,6 +134,67 @@
+         if index >= start or "tools" not in message
+     ]
+     return messages, leading, later
 +
 +
 +def _validate_continuation(body, vocabulary):
@@ -202,8 +201,8 @@
 +    return spent, state == "open"
  
  
- @dataclass(kw_only=True)
-@@ -1108,6 +1170,7 @@
+ def _head_tokens(messages, tools, tokens, openings):
+@@ -1045,6 +1107,7 @@
      ):
          """The generation job of a Chat body, prepared under the caller's preparation slot."""
          # Check cheap fields before the prompt, which may render documents.
@@ -211,7 +210,7 @@
          options = self._generation_options(body, stop_field)
          n = body.get("n", 1)
          logprobs = body.get("logprobs")
-@@ -1194,6 +1257,29 @@
+@@ -1120,6 +1183,29 @@
              begun = "" if thinking else self.chat_format.prompt_opens
              if constraint is not None and begun:
                  constraint.commit(self._tokenize(begun))
@@ -241,7 +240,7 @@
          remaining_request_time(deadline)
          tools_signature = None
          if tools:
-@@ -1211,6 +1297,9 @@
+@@ -1137,6 +1223,9 @@
                  rendered.video_positions,
              )
          remaining_request_time(deadline)
@@ -251,7 +250,7 @@
          requested = body.get("max_completion_tokens", body.get("max_tokens"))
          if output_field is None:
              # Errors name the field the client sent.
-@@ -1220,6 +1309,14 @@
+@@ -1146,6 +1235,14 @@
                  else "max_tokens"
              )
          max_new = self._output_budget(requested, prompt_tokens, output_field)
@@ -266,7 +265,7 @@
          # A grammar decides itself when thinking ends, and ignore_eos has no stop token to hold back.
          if (
              thinking
-@@ -1247,12 +1344,15 @@
+@@ -1171,12 +1268,15 @@
                  prompt.template_effort,
              ),
              chat_format=self.chat_format,
@@ -283,10 +282,9 @@
 +            continuation_thinking_tokens=continuation_spent,
              tool_policy=tool_policy,
              response_validator=response_validator,
-             response_format=body.get("response_format"),
---- a/server/server.py
+             response_format=body.get("response_format"),--- a/server/server.py
 +++ b/server/server.py
-@@ -790,7 +790,12 @@
+@@ -817,7 +817,12 @@
          stopped = result.stop_sequence is not None
          if reader:
              publish(reader.finish(at_length, stopped))

@@ -1,6 +1,6 @@
-# Splash 1.9.2 continuation
+# Splash 1.9.3 continuation
 
-対象は Splash 1.9.2 の `server/` で、変更は `backend.py`・`frontend.py`・`server.py` の3ファイルです。ネイティブ側は無変更です。
+対象は Splash 1.9.3 の `server/` です。soryu が今使っている専用ビルド `~/opt/splash-1.9.2-muse-affine` にも同じパッチが当たります。変更は `backend.py`・`frontend.py`・`server.py` の3ファイルです。ネイティブ側は無変更です。
 
 ## 当て方と戻し方
 
@@ -8,13 +8,13 @@
 
 ```sh
 cp -R server server.bak
-patch -p1 < ~/repos/soryu-splash/patches/splash-1.9.2-continuation/continuation.patch
+patch -p1 < ~/repos/soryu-splash/patches/splash-1.9.3-continuation/continuation.patch
 ```
 
 戻すときは、Splash のルートで逆向きに当てます。
 
 ```sh
-patch -R -p1 < ~/repos/soryu-splash/patches/splash-1.9.2-continuation/continuation.patch
+patch -R -p1 < ~/repos/soryu-splash/patches/splash-1.9.3-continuation/continuation.patch
 ```
 
 当てた後は Splash の再起動が必要です。
@@ -38,7 +38,7 @@ patch -R -p1 < ~/repos/soryu-splash/patches/splash-1.9.2-continuation/continuati
 mkdir -p ~/tmp/splash-copy
 cp -R server install ~/tmp/splash-copy
 # 写しにパッチを当てる（soryu-splash の作業ツリーのパス）
-(cd ~/tmp/splash-copy && patch -p1 < ~/repos/soryu-splash/patches/splash-1.9.2-continuation/continuation.patch)
+(cd ~/tmp/splash-copy && patch -p1 < ~/repos/soryu-splash/patches/splash-1.9.3-continuation/continuation.patch)
 # 写しでテストする
-SPLASH_SERVER_ROOT=~/tmp/splash-copy SPLASH_TOKENIZER=~/models/muse-glimmer-1.5-mixed ~/opt/splash-1.9.2-muse-affine/python/bin/python3 -B -m unittest discover -s ~/repos/soryu-splash/patches/splash-1.9.2-continuation -v
+SPLASH_SERVER_ROOT=~/tmp/splash-copy SPLASH_TOKENIZER=~/models/muse-glimmer-1.5-mixed ./python/bin/python3 -B -m unittest discover -s ~/repos/soryu-splash/patches/splash-1.9.3-continuation -v
 ```
