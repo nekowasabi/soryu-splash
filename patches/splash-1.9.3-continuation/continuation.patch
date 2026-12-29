@@ -124,7 +124,8 @@
 +            }
          if job.tools_signature:
              record["tools"] = {
-                 "count": job.tools_signature[0],--- a/server/frontend.py
+                 "count": job.tools_signature[0],
+--- a/server/frontend.py
 +++ b/server/frontend.py
 @@ -37,6 +37,7 @@
  from .documents import render_files
@@ -282,7 +283,8 @@
 +            continuation_thinking_tokens=continuation_spent,
              tool_policy=tool_policy,
              response_validator=response_validator,
-             response_format=body.get("response_format"),--- a/server/server.py
+             response_format=body.get("response_format"),
+--- a/server/server.py
 +++ b/server/server.py
 @@ -817,7 +817,12 @@
          stopped = result.stop_sequence is not None
