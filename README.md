@@ -32,7 +32,7 @@ soryu
 
 ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
 
-専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.3-muse-affine/splash`（公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットと `--max-cache-disk 0` で起動する。
+専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.3-muse-affine/splash`（公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットで起動する。soryu が自動起動する Splash は、状態ディレクトリの `splash-cache`（`0700`、それ以外なら起動を拒否）に KV を暗号化して残し、停止やアイドル解放の後も続きから使える。上限は Splash の `auto`（空きの4分の1、最大 32 GiB）。鍵は `~/models/muse-glimmer-home/Library/Application Support/Splash/thinking.key` にあり、同じユーザーのプログラムからは両方読める。消すには `soryu stop` の後で `splash-cache` を削除すること。`bench` から `start-splash-soryu.sh` を直接使う場合はキャッシュなしのままである。測定記録は [persistent-cache](docs/evidence/persistent-cache/README.md) にある。
 
 手動で起動するには `soryu serve --root DIR` を使う。既に管理している Splash があれば `SORYU_SPLASH_SOCKET` または `soryu serve --splash-socket PATH --root DIR` で指定できる。外部から指定した Splash は `soryu stop` でも停止しない。
 

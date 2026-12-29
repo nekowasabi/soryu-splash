@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,9 @@ else:
     from practical import HUB, call
 
 
-def command(context, memory, sock, models):
+def command(context, memory, sock, models, cache_dir=None):
     binary = Path.home() / "opt/splash-1.9.3-muse-affine/splash"
-    return [
+    argv = [
         str(binary),
         "serve",
         "--host",
@@ -42,7 +43,7 @@ def command(context, memory, sock, models):
         "--max-concurrent-requests",
         "1",
         "--max-cache-disk",
-        "0",
+        "auto" if cache_dir is not None else "0",
         "--kv-format",
         "bf16",
         "--disable-ane",
@@ -59,6 +60,27 @@ def command(context, memory, sock, models):
         "--sampling-default",
         "top_p=1",
     ]
+    if cache_dir is not None:
+        argv.extend(["--persistent-cache", "--cache-dir", str(cache_dir)])
+    return argv
+
+
+def check_cache_dir(parser, cache_dir):
+    # Splash creates it with 0700 and excludes it from Time Machine; creating it early would break that exclusion.
+    if cache_dir is None:
+        return
+    try:
+        info = os.lstat(cache_dir)
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077 != 0
+    ):
+        parser.error(
+            f"キャッシュディレクトリ {cache_dir} は 0700 の本物のディレクトリでなければ起動できません"
+        )
 
 
 def stop(child):
@@ -91,7 +113,7 @@ def run(args, fd):
     env.pop("LLM_HUB_KEY", None)
     env.pop("SORYU_TOKEN", None)
     server = subprocess.Popen(
-        command(args.context, args.max_memory, args.socket, models),
+        command(args.context, args.max_memory, args.socket, models, args.cache_dir),
         env=env,
         stdout=sys.stderr,
         start_new_session=True,
@@ -164,12 +186,14 @@ def main():
     )
     parser.add_argument("--max-memory", default="auto")
     parser.add_argument("--wait-gpu-sec", type=int, default=600)
+    parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("check", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.check[:1] == ["--"]:
         args.check.pop(0)
     if not args.check:
         parser.error("-- の後に検証コマンドが必要です")
+    check_cache_dir(parser, args.cache_dir)
     sys.path.insert(0, str(HUB / "bench"))
     from gpu_guard import reserve_gpu
 
