@@ -1,6 +1,6 @@
 # Splash 1.9.3 continuation
 
-対象は Splash 1.9.3 の `server/` です。soryu が今使っている専用ビルド `~/opt/splash-1.9.2-muse-affine` にも同じパッチが当たります。変更は `backend.py`・`frontend.py`・`server.py` の3ファイルです。ネイティブ側は無変更です。
+対象は Splash 1.9.3 の `server/` です。soryu が今使っている専用ビルド `~/opt/splash-1.9.3-muse-affine` には適用済みです。変更は `backend.py`・`frontend.py`・`server.py` の3ファイルです。ネイティブ側は無変更です。
 
 ## 当て方と戻し方
 
@@ -27,7 +27,7 @@ patch -R -p1 < ~/repos/soryu-splash/patches/splash-1.9.3-continuation/continuati
 
 思考が開いたまま残り上限があるときは、出力を残り上限で一度切って継続を1回使います。
 
-実機（GPU）での確認はまだ行っていない。
+実機（GPU）では、専用ビルド 1.9.3 で継続1回（出力 100 トークンで切断し、続きを最後まで出力）を確認しました。継続2回と長い出力は未確認です。
 
 ## テスト用の写しの作り方
 
