@@ -17,7 +17,7 @@ else:
 
 
 def command(context, memory, sock, models):
-    binary = Path.home() / "opt/splash-1.9.2-muse-affine/splash"
+    binary = Path.home() / "opt/splash-1.9.3-muse-affine/splash"
     return [
         str(binary),
         "serve",
