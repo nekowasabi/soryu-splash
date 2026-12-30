@@ -150,8 +150,8 @@ impl Fixture {
                 json!({"answer.py":"def score(x): return x*x+2*x-3","README.md":"score(0) = -3"}).to_string()
             }else if last.trim()=="show previous message"{
                 attempts[attempts.len()-2]["content"].as_str().unwrap().to_owned()
-            }else if last.trim()=="show print priority"{
-                body["priority"].as_str().unwrap_or("normal").to_owned()
+            }else if last.trim()=="show print settings"{
+                json!([body["priority"],body["reasoning_effort"]]).to_string()
             }else if last.trim_end().ends_with("show sampling"){
                 let mut map=serde_json::Map::new();
                 if let Some(v)=body.get("temperature"){map.insert("temperature".into(),v.clone());}
@@ -1186,15 +1186,26 @@ async fn invalid_input_fails_before_startup_and_does_not_register_session() -> R
 }
 
 #[tokio::test]
-async fn print_priority_is_forwarded_to_upstream() -> Result<()> {
+async fn print_forwards_default_and_explicit_effort_and_priority() -> Result<()> {
     let mut f = Fixture::new()?;
     f.upstream()?;
     f.start().await?;
     let input = f._tmp.path().join("print-input.txt");
-    fs::write(&input, "show print priority\n")?;
+    fs::write(&input, "show print settings\n")?;
     for (args, want) in [
-        (&["--print", "--priority", "background"][..], "background"),
-        (&["--print"][..], "normal"),
+        (&["--print"][..], json!(["normal", "xhigh"])),
+        (
+            &["--print", "--priority", "background", "--effort", "high"][..],
+            json!(["background", "high"]),
+        ),
+        (
+            &["--print", "--effort", "medium"][..],
+            json!(["normal", "medium"]),
+        ),
+        (
+            &["--print", "--effort", "low"][..],
+            json!(["normal", "low"]),
+        ),
     ] {
         let mut cmd = tokio::process::Command::from(f.command());
         let out = timeout(
@@ -1211,7 +1222,7 @@ async fn print_priority_is_forwarded_to_upstream() -> Result<()> {
             "{args:?} {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(String::from_utf8(out.stdout)?.trim(), want);
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout)?, want);
     }
     Ok(())
 }

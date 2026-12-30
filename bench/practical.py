@@ -13,6 +13,7 @@ from pathlib import Path
 from statistics import median
 
 CHAT = "/v1/chat/completions"
+DEFAULT_EFFORT = "xhigh"
 HUB = Path(os.environ.get("LOCAL_LLM_HUB_DIR") or Path.home() / "repos/local-llm-hub")
 
 
@@ -34,7 +35,7 @@ def options(argv=None, *, probe=False):
     target.add_argument("--port", type=int)
     parser.add_argument("--model", default="glimmer_1_5")
     parser.add_argument(
-        "--effort", choices=["low", "medium", "high", "xhigh"], default="xhigh"
+        "--effort", choices=["low", "medium", "high", "xhigh"], default=DEFAULT_EFFORT
     )
     parser.add_argument("--stream", action="store_true")
     parser.add_argument(

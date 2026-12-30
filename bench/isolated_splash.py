@@ -13,9 +13,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 if __package__:
-    from .practical import HUB, call
+    from .practical import DEFAULT_EFFORT, HUB, call
 else:
-    from practical import HUB, call
+    from practical import DEFAULT_EFFORT, HUB, call
 
 
 def command(context, memory, sock, models, cache_dir=None):
@@ -53,7 +53,7 @@ def command(context, memory, sock, models, cache_dir=None):
         "--verify-rows",
         "all",
         "--default-reasoning-effort",
-        "xhigh",
+        DEFAULT_EFFORT,
         "--sampling-default",
         "temperature=0",
         "--sampling-default",

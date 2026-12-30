@@ -125,7 +125,7 @@ impl TurnEnvelope {
 
 #[cfg(test)]
 mod tests {
-    use super::{Effort, Priority::*, Sampling};
+    use super::{Priority::*, Sampling};
     #[test]
     #[allow(clippy::type_complexity)]
     fn sampling_omits_unset_fields_and_validates() {
@@ -195,6 +195,5 @@ mod tests {
             [q.pop(), q.pop(), q.pop()],
             [Some(Foreground), Some(Normal), Some(Background)]
         );
-        assert_eq!(Effort::default(), Effort::XHigh);
     }
 }
