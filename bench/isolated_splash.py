@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 if __package__:
@@ -83,13 +84,17 @@ def check_cache_dir(parser, cache_dir):
         )
 
 
-def stop(child):
+def stop(child, deadline):
     if child is None:
         return
     try:
-        os.killpg(child.pid, signal.SIGTERM)
-        child.wait(20)
-    except subprocess.TimeoutExpired:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(min(20, remaining))
+            except subprocess.TimeoutExpired:
+                pass
         os.killpg(child.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
@@ -103,7 +108,7 @@ def rss_kib(group):
     )
 
 
-def run(args, fd):
+def run(args, fd, hold_deadline):
     models = Path.home() / "models"
     env = dict(
         os.environ,
@@ -122,18 +127,19 @@ def run(args, fd):
     check = None
     peak = 0
     try:
-        deadline = time.monotonic() + 240
+        deadline = min(time.monotonic() + 240, hold_deadline)
         while server.poll() is None and time.monotonic() < deadline:
             peak = max(peak, rss_kib(server.pid))
             try:
-                status = call(args, "/status", timeout=5)
+                timeout = max(0.001, min(5, deadline - time.monotonic()))
+                status = call(args, "/status", timeout=timeout)
                 if status.get("ready") and status.get("capabilities", {}).get(
                     "max_context_tokens"
                 ):
                     break
             except (OSError, ValueError):
                 pass
-            time.sleep(0.5)
+            time.sleep(max(0, min(0.5, deadline - time.monotonic())))
         else:
             raise RuntimeError("Splash の起動失敗または時間切れ")
         if status["capabilities"]["max_context_tokens"] != args.context:
@@ -158,14 +164,17 @@ def run(args, fd):
         while check.poll() is None:
             if server.poll() is not None:
                 raise RuntimeError("Splash が停止しました")
+            remaining = hold_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("ジョブの GPU 占有上限（30 分）に達しました")
             peak = max(peak, rss_kib(server.pid))
-            time.sleep(0.5)
+            time.sleep(min(0.5, remaining))
         return check.returncode
     finally:
         try:
-            stop(check)
+            stop(check, hold_deadline)
         finally:
-            stop(server)
+            stop(server, hold_deadline)
         print(
             json.dumps(
                 {
@@ -179,16 +188,39 @@ def run(args, fd):
         )
 
 
+def log_gpu(event, owner, **fields):
+    print(
+        json.dumps(
+            {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "gpu": event,
+                "owner": owner,
+                "pid": os.getpid(),
+                **fields,
+            }
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--context", type=int, choices=[65536, 262144, 524288], default=262144
     )
     parser.add_argument("--max-memory", default="auto")
-    parser.add_argument("--wait-gpu-sec", type=int, default=600)
+    parser.add_argument(
+        "--resident", action="store_true", help="常駐 soryu 用に GPU を確保する"
+    )
+    parser.add_argument("--wait-gpu-sec", type=int)
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("check", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.wait_gpu_sec is None:
+        args.wait_gpu_sec = 2400 if args.resident else 3600
+    if args.wait_gpu_sec < 0:
+        parser.error("--wait-gpu-sec は 0 以上でなければなりません")
     if args.check[:1] == ["--"]:
         args.check.pop(0)
     if not args.check:
@@ -204,8 +236,42 @@ def main():
         signal.signal(sig, interrupt)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="soryu-") as directory:
         args.socket = directory + "/s.sock"
-        with reserve_gpu(args.wait_gpu_sec) as fd:
-            return run(args, fd)
+        waiting = time.monotonic()
+        owner = "soryu" if args.resident else "job"
+        acquired = None
+        if args.resident:
+            print("soryu: gpu-wait", file=sys.stderr, flush=True)
+        try:
+            with reserve_gpu(args.wait_gpu_sec) as fd:
+                acquired = time.monotonic()
+                if args.resident:
+                    print("soryu: gpu-acquired", file=sys.stderr, flush=True)
+                log_gpu("acquired", owner, wait_sec=acquired - waiting)
+                deadline = float("inf") if args.resident else acquired + 1800
+                return run(args, fd, deadline)
+        finally:
+            if acquired is None:
+                error = sys.exception()
+                if isinstance(error, KeyboardInterrupt) or (
+                    isinstance(error, SystemExit)
+                    and error.code in (128 + signal.SIGTERM, 128 + signal.SIGHUP)
+                ):
+                    reason = "cancelled"
+                elif isinstance(error, RuntimeError) and str(error).startswith(
+                    "GPU mutual exclusion violated: "
+                ):
+                    # Why: Existing gpu_guard releases report lock deadlines as RuntimeError.
+                    reason = "contention_timeout"
+                else:
+                    reason = "guard_error"
+                log_gpu(
+                    "acquire_failed",
+                    owner,
+                    reason=reason,
+                    wait_sec=time.monotonic() - waiting,
+                )
+            else:
+                log_gpu("released", owner, hold_sec=time.monotonic() - acquired)
 
 
 if __name__ == "__main__":

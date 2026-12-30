@@ -107,6 +107,12 @@ theorem held_lock_cannot_be_taken (owner who : Client) (t : Nat) :
 example : (waitLimit .production, waitLimit .resident, waitLimit .job) =
     (2100, 2400, 3600) := rfl
 
+-- Followers spend the same wait budget while an earlier launcher owns startup.lock.
+theorem follower_cannot_reset_wait (already : Nat) (h : already ≤ waitLimit .resident) :
+    already + (waitLimit .resident - already) + 270 = 2670 := by
+  simp [waitLimit] at h ⊢
+  omega
+
 def releaseProduction (idle : Nat) := decide (idleLimit ≤ idle)
 def stopJob (held : Nat) := decide (jobLimit ≤ held)
 

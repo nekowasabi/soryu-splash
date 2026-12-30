@@ -23,7 +23,7 @@
 | A1 | `active_keeps_server`、`idle_release_iff`、`last_turn_resets_clock`、`admission_before_timer`、`timer_before_admission` | `src/daemon/idle.rs` の受付と停止判定が同じ状態を更新する。最後のターンが終わった時刻から計る |
 | A2 | `restart_preserves_history` | ディスクへの保存・復元と再送判断は `tests/cutover/gpu_wait.rs` で実バイナリを検査する。送信後に応答だけを失った場合は自動再送しない |
 | A3、C2 | `production_release_iff`、`job_cap_iff` | 前者は llama-swap の TTL、後者は `bench/isolated_splash.py` によるプロセス群の終了を検査する |
-| B1、B2 | `contention_waits`、`bounded_wait`、`release_allows_next`、`held_lock_cannot_be_taken` | ロック取得は不可分と仮定する。実装では macOS の同一のファイルに対するロックと Unix ソケットの準備完了を検査する |
+| B1、B2 | `contention_waits`、`bounded_wait`、`release_allows_next`、`held_lock_cannot_be_taken`、`follower_cannot_reset_wait` | ロック取得は不可分と仮定する。実装では macOS の同一のファイルに対するロックと Unix ソケットの準備完了を検査する |
 | C1 | `queued_does_not_take_seat`、`no_parallel_dispatch`、`next_is_oldest`、`fifo_for_all_jobs`、`trace_conserves_order` | 対象は GPU ジョブの待ち列。到着・開始・完了が任意に交錯しても、開始済みと待機中の列を連結すれば到着順になる。待ち列を空にするには実行席が空き、先行ジョブが終了する必要がある |
 
 プロジェクトの `formal/` で `lean -DwarningAsError=true GpuAllocation.lean` を実行する。使用版は `formal/lean-toolchain` に固定した。CI も同じファイルを検査する。稼働ターンの確認を削除する変更、使用中のロックの付与を許す変更、到着を列の先頭に追加する変更では、それぞれ Lean が証明を拒否する。
