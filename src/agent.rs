@@ -419,11 +419,10 @@ impl<B: InferenceBackend> Agent<B> {
     ) -> Result<crate::stream_guard::Reply> {
         let pending = async move {
             let (body, tokens) = prepare.await?;
-            let budget = self.scheduler.admit(tokens, output).await?;
-            let lane = self.scheduler.acquire(priority).await;
-            Ok::<_, anyhow::Error>((body, budget, lane))
+            let lane = self.scheduler.admit(priority, tokens, output).await?;
+            Ok::<_, anyhow::Error>((body, lane))
         };
-        let (body, _budget, _lane) = tokio::select! {
+        let (body, _lane) = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("cancelled"),
             result = pending => result?,

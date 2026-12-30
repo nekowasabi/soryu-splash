@@ -798,8 +798,7 @@ async fn completion(
     };
     let input = s.agent.backend.count(&body).await?;
     ensure!(input <= crate::vcm::WINDOW - max as u32, "input too long");
-    let _budget = s.agent.scheduler.admit(input, max as u32).await?;
-    let _lane = s.agent.scheduler.acquire(priority).await;
+    let _lane = s.agent.scheduler.admit(priority, input, max as u32).await?;
     let id = Uuid::new_v4().to_string();
     let mut turn = TurnEnvelope::new(SessionId(id.clone()), HistoryVersion(0), 1, salt);
     let chunk = |delta: Value, reason: Value| json!({"id":id,"object":"chat.completion.chunk","model":"glimmer_1_5","choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
