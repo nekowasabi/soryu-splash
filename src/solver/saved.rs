@@ -30,6 +30,7 @@ async fn replay() -> Result<()> {
             "/app",
             &fs::read_to_string(env::var("REPLAY_INSTRUCTION")?)?,
             &env::var("REPLAY_CAPABILITIES").unwrap_or_default(),
+            30,
         ),
     );
     history.set_roles(ROLES);
@@ -87,6 +88,7 @@ async fn replay() -> Result<()> {
         .await?;
     ensure!(result.code == 0, "{}", result.content());
     let outcome = Outcome {
+        stop_reason: "fixture",
         session_id: snapshot.history.id.clone(),
         version: snapshot.history.version,
         status: Status::Complete,

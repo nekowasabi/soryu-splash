@@ -17,6 +17,7 @@ pub struct HarborBridgeExecutor {
     token: String,
     gate: Mutex<()>,
     isolated: Option<uuid::Uuid>,
+    pub(crate) primary_deadline: Option<tokio::time::Instant>,
 }
 
 fn quote(s: &str) -> String {
@@ -36,12 +37,25 @@ impl HarborBridgeExecutor {
             token,
             gate: Mutex::new(()),
             isolated: None,
+            primary_deadline: None,
         })
     }
     async fn remote(&self, command: &str, limit: u64) -> Result<ToolOutput> {
         self.request(command, limit, false).await
     }
     async fn request(&self, command: &str, limit: u64, transaction: bool) -> Result<ToolOutput> {
+        let limit = match self.primary_deadline {
+            Some(end) if !transaction => {
+                let remaining = end
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_secs();
+                if remaining == 0 {
+                    return Ok(ToolOutput::failure("primary deadline reached"));
+                }
+                limit.min(remaining)
+            }
+            _ => limit,
+        };
         let io = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
             .await
             .context("Harbor bridge unavailable")?;
@@ -256,6 +270,48 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    #[tokio::test]
+    async fn primary_shell_limit_leaves_transactions_their_own_budget() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
+        bridge.primary_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+        for transaction in [false, true] {
+            let fake = async {
+                let (mut conn, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                let mut buf = [0; 4096];
+                let body: Value = loop {
+                    let n = conn.read(&mut buf).await?;
+                    ensure!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = request.windows(4).position(|b| b == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice(&request[pos + 4..])
+                    {
+                        break body;
+                    }
+                };
+                let limit = body["timeout"].as_u64().unwrap();
+                if transaction {
+                    assert_eq!(limit, 600);
+                } else {
+                    assert!((1..=30).contains(&limit));
+                }
+                let out = json!({"code":0,"stdout":"","stderr":""}).to_string();
+                conn.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+                        out.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(bridge.request("true", 600, transaction), fake)?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ambiguous_edit_is_a_tool_failure_without_a_write() -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;

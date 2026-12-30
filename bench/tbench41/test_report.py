@@ -38,6 +38,65 @@ class ReportTest(unittest.TestCase):
             "実行済み 3 / 残り 49 / 環境非対応 14 / 解題 1 (66件中 1.5%)",
         )
 
+    def test_candidate_limits_exclude_review_and_repeated_checks(self):
+        with tempfile.TemporaryDirectory() as job:
+            agent = Path(job, "example__a", "agent")
+            agent.mkdir(parents=True)
+            calls = [
+                {
+                    "thinking_token_budget": budget,
+                    "max_tokens": budget + 4096,
+                    "reasoning_tokens": used,
+                    "prompt_tokens": 50,
+                    "finish": "tool_calls",
+                    "sec": 1,
+                }
+                for budget, used in [(1536, 1536), (12288, 12288), (24576, 15000)]
+            ]
+            (agent / "requests.jsonl").write_text("\n".join(map(json.dumps, calls)))
+            self.assertEqual(report.cuts(job)[0]["candidate_stops_recorded"], 0)
+            gates = [
+                {
+                    "kind": "solver",
+                    "data": {"phase": "gate", "family": family, "stop_reason": reason},
+                }
+                for family, reason in [
+                    ("primary", "turn_limit"),
+                    ("primary", "turn_limit"),
+                    ("b", "deadline"),
+                ]
+            ]
+            (agent / "events.jsonl").write_text("\n".join(map(json.dumps, gates)))
+            row = report.cuts(job)[0]
+            self.assertEqual(row["candidate_requests"], 2)
+            self.assertEqual(row["candidate_thinking_capped"], 1)
+            self.assertEqual(row["candidate_stops_recorded"], 2)
+            self.assertEqual(row["candidate_turn_limits"], 1)
+            events = [
+                {
+                    "kind": "solver",
+                    "data": {
+                        "phase": phase,
+                        "family": "primary",
+                        "candidate_id": cid,
+                        "stop_reason": reason,
+                    },
+                }
+                for phase, cid, reason in [
+                    ("gate", "a", "turn_limit"),
+                    ("gate", "a", "turn_limit"),
+                    ("candidate_end", "a", "turn_limit"),
+                    ("candidate_end", "b", "interrupted"),
+                ]
+            ]
+            (agent / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+            self.assertEqual(report.cuts(job)[0]["candidate_stops_recorded"], 2)
+            events[-1]["data"]["disposition"] = "interrupted"
+            events[2]["data"]["checkpoint"] = "saved"
+            (agent / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+            self.assertEqual(report.cuts(job)[0]["candidate_interrupted"], 1)
+            self.assertEqual(report.cuts(job)[0]["candidate_without_checkpoint"], 1)
+
     def test_native_context_does_not_shrink_budget_at_65k(self):
         call = {
             "max_tokens": 16384,

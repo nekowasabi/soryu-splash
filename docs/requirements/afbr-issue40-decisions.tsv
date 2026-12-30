@@ -1,0 +1,12 @@
+ts	phase	decision	why	evidence	result
+2026-12-30T12:12:06Z	基準	8問と追試と保存誤答を別集計	公式採点と公開仕様による反証の分母が異なる	docs/evidence/afbr/a-e/README.md:33	VERIFIED
+2026-12-30T12:12:06Z	集計	検査43行を22候補に集約し未完14件を確認	ROYは再検査、食品は検査記録なし	docs/evidence/afbr/a-e/gates.csv	VERIFIED
+2026-12-30T12:12:06Z	原因	ターン不足と履歴喪失は仮説として残す	過去の終了理由と再調査の所要時間がない	src/solver.rs:674	INCONCLUSIVE
+2026-12-30T12:12:06Z	検査	任意シェル解禁を保留し既存の参照実行を利用	公開入力で参照値を作る処理と検査の修復経路がある	src/solver/gate.rs:253	VERIFIED
+2026-12-30T12:12:06Z	研究	要約の継承と候補選別を分離	逐次改善と並列選別は別の介入	https://arxiv.org/abs/2604.16529	VERIFIED
+2026-12-30T12:13:34Z	対照	単一軌道も探索側の実行条件を維持	通常実行は反復時の推論強度とツールが異なる	src/agent.rs:855	VERIFIED
+2026-12-30T12:13:34Z	網羅性	部分満点による終了を全経路で見直す	FreeCADは3項目のみで公式不合格	docs/evidence/afbr/a-e/README.md:22	VERIFIED
+2026-12-30T12:13:34Z	採否	記憶と行動切替は後段へ	有用な履歴を選別した課題の効果を一般化できない	https://arxiv.org/abs/2609.23570	INCONCLUSIVE
+2026-12-30T12:14:07Z	監査	復元した最終候補の採点一致を必須にする	提出物だけでは環境変更が失われる	src/harbor_bridge.rs:189	INCONCLUSIVE
+2026-12-30T12:14:07Z	監査	正解維持と全滅の集合も比較に含める	選択失敗だけでは新たな退行を検出できない	docs/requirements/afbr-issue40-improvement.md:61	VERIFIED
+2026-12-30T12:14:07Z	検算	基準値の再集計と資料の参照先を確認	保存した検算手順で8問と保存誤答3件を再現できる	docs/requirements/afbr-issue40-improvement.md	VERIFIED

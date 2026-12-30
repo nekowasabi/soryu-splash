@@ -126,6 +126,31 @@ def cuts(job):
         # Why: rows from the relay before stage 1 carry no limit; it always asked for 6000.
         full = [c for c in cut if c["completion_tokens"] >= c.get("max_tokens", 6000)]
         capped = [c for c in calls if thinking_capped(c)]
+        candidates = [
+            c
+            for c in calls
+            if c.get("thinking_token_budget") in (12288, 24576)
+            and c.get("reasoning_tokens") is not None
+        ]
+        events = log.with_name("events.jsonl")
+        stops = {}
+        unmeasured = interrupted = 0
+        if events.exists():
+            for line in events.read_text().splitlines():
+                event = json.loads(line)
+                if event["kind"] != "solver":
+                    continue
+                data = event["data"]
+                if data["phase"] == "candidate_end" and data.get("stop_reason"):
+                    stops[data["candidate_id"]] = data["stop_reason"]
+                    unmeasured += not data.get("checkpoint")
+                    interrupted += data.get("disposition") == "interrupted"
+                elif (
+                    data["phase"] == "gate"
+                    and not data.get("candidate_id")
+                    and data.get("stop_reason")
+                ):
+                    stops[data["family"]] = data["stop_reason"]
         rows.append(
             {
                 "task": end["task"],
@@ -135,12 +160,20 @@ def cuts(job):
                 "cuts_at_limit": len(full),
                 "cuts_at_window": len(cut) - len(full),
                 "ended_on_cut": int(
-                    end.get("stop") == "error" and calls[-1].get("finish") == "length"
+                    end.get("stop") == "error"
+                    and bool(calls)
+                    and calls[-1].get("finish") == "length"
                 ),
                 "window_refusals": sum(
                     "context window" in c.get("error", "") for c in calls
                 ),
                 "thinking_capped": len(capped),
+                "candidate_requests": len(candidates),
+                "candidate_thinking_capped": sum(map(thinking_capped, candidates)),
+                "candidate_stops_recorded": len(stops),
+                "candidate_interrupted": interrupted,
+                "candidate_without_checkpoint": unmeasured,
+                "candidate_turn_limits": sum(s == "turn_limit" for s in stops.values()),
                 "capped_then_answered": sum(
                     c["finish"] in ("stop", "tool_calls") for c in capped
                 ),

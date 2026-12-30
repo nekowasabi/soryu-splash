@@ -319,7 +319,10 @@ fn prepare(body: &mut Value, turn: &TurnEnvelope) -> Result<()> {
         .or_insert(json!(16384))
         .as_u64()
         .context("invalid output limit")?;
-    ensure!((1..=16384).contains(&max), "invalid output limit");
+    ensure!(
+        (1..=u64::from(crate::vcm::MAX_OUTPUT)).contains(&max),
+        "invalid output limit"
+    );
     if max == 16384 && matches!(obj["reasoning_effort"].as_str(), Some("high" | "xhigh")) {
         obj.entry("thinking_token_budget").or_insert(json!(12288));
     }
@@ -389,7 +392,9 @@ impl InferenceBackend for Splash {
                         turn,
                         observer,
                         "usage",
-                        json!({"usage":reply.usage,"timings":reply.timings,"finish_reason":reply.finish_reason,"effort":body["reasoning_effort"],"max_tokens":body["max_tokens"],"thinking_token_budget":body["thinking_token_budget"]}),
+                        json!({"usage":reply.usage,"timings":reply.timings,"finish_reason":reply.finish_reason,
+                        "effort":body["reasoning_effort"],"temperature":body["temperature"],
+                        "top_p":body["top_p"],"top_k":body["top_k"],"max_tokens":body["max_tokens"],"thinking_token_budget":body["thinking_token_budget"]}),
                     );
                     if reply.finish_reason == "length"
                         && turn.attempt_id == 0

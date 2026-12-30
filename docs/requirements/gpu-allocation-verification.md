@@ -11,7 +11,7 @@
 | B2 | 排他 | 保持中の別所有者は取得できない | 全入口の共用ロック |
 | C1 | ジョブの配分 | 待機中は席を消費せず、先頭から一件ずつ開始 | GPU ジョブ三件の開始順と重複 |
 | C1a | ジョブごとの実行役 | ateam の実行役は既定で soryu。各ジョブの履歴とソケットを区別し、終了時に自身のサーバーを停止 | 二つの作業ツリーを順に実行して最初の履歴を再開。明示指定と既存ジョブの再試行を検査 |
-| C2 | 測定の占有上限 | 1800 秒で測定を打ち切り解放 | 子プロセス終了と後続の開始 |
+| C2 | 測定の占有上限 | 既定は 1800 秒で測定を打ち切り解放。試行時間指定時は指定時間に 300 秒を加算 | 子プロセス終了と後続の開始 |
 | 運用 | 時刻・待ち時間・保持時間の記録 | 実行記録で一週間の起動失敗を集計 | 実機・観測期間が必要 |
 
 本番、常駐、ジョブの順は初期運用方針。C の順序保証はディスパッチャに投入した GPU ジョブ間に適用する。本番を含む全入口の厳密な優先順位、期限を超えた要求の成功は保証の対象外。案 D は本番の待ちが五分を超える日が続いた場合に再評価し、E は保留する。同時常駐と Pi の既定モデル変更は実機測定と排他条件の改定を要する。
@@ -22,7 +22,7 @@
 |---|---|---|
 | A1 | `active_keeps_server`、`idle_release_iff`、`last_turn_resets_clock`、`admission_before_timer`、`timer_before_admission` | `src/daemon/idle.rs` の受付と停止判定が同じ状態を更新する。最後のターンが終わった時刻から計る |
 | A2 | `restart_preserves_history` | ディスクへの保存・復元と再送判断は `tests/cutover/gpu_wait.rs` で実バイナリを検査する。送信後に応答だけを失った場合は自動再送しない |
-| A3、C2 | `production_release_iff`、`job_cap_iff` | 前者は llama-swap の TTL、後者は `bench/isolated_splash.py` によるプロセス群の終了を検査する |
+| A3、C2 | `production_release_iff`、`job_cap_iff` | 前者は llama-swap の TTL、後者は既定の 1800 秒を対象とする。試行時間指定時の期限は `test_concurrency_probe.py` の `test_gpu_wait_and_hold_limits` で検査する |
 | B1、B2 | `contention_waits`、`bounded_wait`、`release_allows_next`、`held_lock_cannot_be_taken`、`follower_cannot_reset_wait` | ロック取得は不可分と仮定する。実装では macOS の同一のファイルに対するロックと Unix ソケットの準備完了を検査する |
 | C1 | `queued_does_not_take_seat`、`no_parallel_dispatch`、`next_is_oldest`、`fifo_for_all_jobs`、`trace_conserves_order` | 対象は GPU ジョブの待ち列。到着・開始・完了が任意に交錯しても、開始済みと待機中の列を連結すれば到着順になる。待ち列を空にするには実行席が空き、先行ジョブが終了する必要がある |
 

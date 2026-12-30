@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from experiment import configure, settings
 from pi_local_agent import Bridge, SoryuAgent, usage
 
 
@@ -153,6 +154,52 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "soryu-mounted:1")
 
+    @unittest.skipUnless(
+        os.environ.get("TELECOM_PUBLIC_IMAGE"), "通信課題の公開イメージが未指定です"
+    )
+    def test_read_only_public_data_is_searchable_only_on_the_clone(self):
+        bridge = Bridge(None)
+        clone, base, final = [str(uuid.uuid4()) for _ in range(3)]
+        folder = f"{bridge.store}/iso-{clone}"
+
+        def transaction(operation, key, isolated=None):
+            script = f"operation={operation}\nkey={key}\ndest={folder}\nsrc={bridge.store}/{key}\n"
+            if operation == "spawn":
+                script += 'mkdir -p "$dest/root/tmp"; cp -a "$src/work" "$dest/work"'
+            else:
+                script += 'mkdir -p "$src/work"; cp -a data "$src/work/"'
+            return bridge.command(
+                {"transaction": True, "isolated": isolated, "command": script}
+            )
+
+        read = "set -o pipefail; sha256sum data/*.csv | sha256sum"
+        isolated = bridge.command({"isolated": clone, "command": read})
+        script = f"""set -e
+test "$(stat -c %a data)" = 444
+{read}
+({transaction("checkpoint", base)})
+({transaction("spawn", base)})
+{isolated}
+({transaction("checkpoint", final, clone)})
+test "$(stat -c %a {bridge.store}/{final}/work/data)" = 444
+test "$(stat -c %a data)" = 444
+"""
+        output = subprocess.check_output(
+            [
+                "container",
+                "run",
+                "--rm",
+                os.environ["TELECOM_PUBLIC_IMAGE"],
+                "bash",
+                "-c",
+                script,
+            ],
+            text=True,
+            timeout=60,
+        )
+        main, branch = output.splitlines()
+        self.assertEqual(branch, "soryu-mounted:" + main)
+
     def test_blind_clone_sees_public_input_without_grading_files(self):
         image = "soryu-falsifier-probe:local"
         if (
@@ -250,7 +297,29 @@ test "$(cat {folder}/root/results/output)" = checked"""
             patch("asyncio.create_subprocess_exec", return_value=proc),
         ):
             logs = Path(directory)
-            agent = SoryuAgent(logs_dir=logs)
+            job = logs / "test"
+            with patch.dict(
+                os.environ,
+                SORYU_EFFORT="xhigh",
+                SORYU_TEMPERATURE="1.0",
+                SORYU_TRIAL_MINUTES="120",
+                SORYU_EXTEND="1",
+                SORYU_THINKING_BUDGET="24576",
+                SORYU_TURN_MULTIPLIER="2",
+            ):
+                configure(job)
+                config = (logs / "test.agent.json").read_text()
+                job.mkdir()
+                (job / "config.json").write_text(config)
+                configure(job)
+                with (
+                    patch.dict(os.environ, SORYU_TRIAL_MINUTES="15"),
+                    self.assertRaises(ValueError),
+                ):
+                    configure(job)
+            saved = json.loads(config)["agents"][0]
+            self.assertEqual(saved["override_timeout_sec"], 7200)
+            agent = SoryuAgent(logs_dir=logs, **saved["kwargs"])
             agent.cwd = "/app"
             environment = SimpleNamespace(
                 exec=AsyncMock(
@@ -261,6 +330,12 @@ test "$(cat {folder}/root/results/output)" = checked"""
             )
             await agent.run("private instruction", environment, SimpleNamespace())
             trial = json.loads(proc.stdin.write.call_args.args[0])
+            self.assertEqual(trial["effort"], "xhigh")
+            self.assertEqual(trial["temperature"], 1)
+            self.assertEqual(trial["minutes"], 120)
+            self.assertTrue(trial["extend_on_improvement"])
+            self.assertEqual(trial["thinking_token_budget"], 24576)
+            self.assertEqual(trial["turn_multiplier"], 2)
             self.assertEqual(trial["instruction"], "private instruction")
             self.assertIn("same runtimes as main", trial["capabilities"])
             self.assertEqual(json.loads((logs / "checks.jsonl").read_text()), evidence)
@@ -268,6 +343,101 @@ test "$(cat {folder}/root/results/output)" = checked"""
                 json.loads((logs / "events.jsonl").read_text()),
                 {"kind": "solver", "data": {"phase": "gate"}},
             )
+
+    async def test_capture_keeps_later_checkpoints_after_a_failed_candidate(self):
+        stream = asyncio.StreamReader()
+        lost, saved, checkpoint = [str(uuid.uuid4()) for _ in range(3)]
+        for cid, key in [(lost, None), (saved, checkpoint)]:
+            data = {"phase": "candidate_end", "candidate_id": cid, "checkpoint": key}
+            stream.feed_data(
+                json.dumps({"kind": "solver", "data": data}).encode() + b"\n"
+            )
+        stream.feed_data(b'{"kind":"outcome","data":{"status":"partial"}}\n')
+        stream.feed_eof()
+        proc = SimpleNamespace(
+            stdin=Mock(drain=AsyncMock()),
+            stdout=stream,
+            wait=AsyncMock(return_value=2),
+            returncode=2,
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, SORYU_SPLASH_SOCKET="/unused"),
+            patch("asyncio.create_subprocess_exec", return_value=proc),
+            patch("pi_local_agent.BINARY", Path(__file__)),
+            patch("candidate_archive.dependencies", return_value="unchanged"),
+            patch("candidate_archive.save", new_callable=AsyncMock) as save,
+        ):
+            root = Path(directory)
+            (root / "task.toml").write_text('artifacts = ["/app/answer"]')
+            env = SimpleNamespace(
+                environment_dir=root / "environment",
+                task_env_config=SimpleNamespace(docker_image="test-image"),
+                exec=AsyncMock(
+                    return_value=SimpleNamespace(
+                        return_code=0, stdout="soryu-mounted:python3"
+                    )
+                ),
+            )
+            agent = SoryuAgent(
+                logs_dir=root,
+                experiment=settings(
+                    {"SORYU_CAPTURE_CANDIDATES": "1", "SORYU_TRIAL_MINUTES": "30"}
+                ),
+            )
+            agent.cwd = "/other"
+            with self.assertRaises(ValueError):
+                await agent.run("private instruction", env, SimpleNamespace())
+            agent.cwd = "/app"
+            await agent.run("private instruction", env, SimpleNamespace())
+            save.assert_awaited_once()
+            self.assertEqual(
+                save.await_args.args[2:],
+                (checkpoint, ["/app/answer"], root / "candidates" / saved),
+            )
+            metadata = (root / "capture.json").read_text()
+            self.assertNotIn("private instruction", metadata)
+            self.assertEqual(
+                json.loads(metadata)["archive_errors"][0]["candidate_id"], lost
+            )
+            self.assertEqual(len(json.loads(metadata)["binary_sha256"]), 64)
+
+    def test_budget_defaults_resume_existing_experiments(self):
+        defaults = {"SORYU_THINKING_BUDGET": "12288", "SORYU_TURN_MULTIPLIER": "1"}
+        self.assertEqual(settings({}), settings(defaults))
+        self.assertNotIn("thinking_token_budget", settings({}))
+        self.assertNotIn("turn_multiplier", settings({}))
+        for name in ("SORYU_THINKING_BUDGET", "SORYU_TURN_MULTIPLIER"):
+            with self.assertRaises(ValueError):
+                settings({name: "0"})
+
+    def test_single_track_is_an_independent_condition(self):
+        self.assertEqual(settings({}), settings({"SORYU_SINGLE_TRACK": "0"}))
+        single = {"SORYU_SINGLE_TRACK": "1"}
+        self.assertEqual(settings(single), settings({}) | {"single_track": True})
+        for option in (
+            {"SORYU_TURN_MULTIPLIER": "2"},
+            {"SORYU_EXTEND": "1"},
+            {"SORYU_SINGLE_TRACK": "2"},
+        ):
+            with self.assertRaises(ValueError):
+                settings(single | option)
+
+    def test_archive_reserves_time_outside_generation(self):
+        with self.assertRaises(ValueError):
+            settings({"SORYU_CAPTURE_CANDIDATES": "1"})
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ, SORYU_TRIAL_MINUTES="30", SORYU_CAPTURE_CANDIDATES="1"
+            ),
+        ):
+            configure(Path(tmp) / "capture")
+            agent = json.loads((Path(tmp) / "capture.agent.json").read_text())[
+                "agents"
+            ][0]
+            self.assertEqual(agent["override_timeout_sec"], 1860)
+            self.assertEqual(agent["kwargs"]["experiment"]["minutes"], 30)
 
     def test_native_usage(self):
         event = {
@@ -283,9 +453,16 @@ test "$(cat {folder}/root/results/output)" = checked"""
                 "max_tokens": 16384,
                 "thinking_token_budget": 12288,
                 "effort": "high",
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
             }
         }
         measured = usage(event)
+        self.assertEqual(
+            (measured["temperature"], measured["top_p"], measured["top_k"]),
+            (1.0, 0.95, 64),
+        )
         self.assertEqual(
             (measured["cached_tokens"], measured["context_limit"], measured["sec"]),
             (352, 262144, 0.075),

@@ -829,6 +829,33 @@ async fn rebuild_and_recount_before_inference() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn expanded_output_reserves_the_full_window_before_inference() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&[]);
+    let episode = Episode {
+        max_tokens: 28672,
+        thinking_token_budget: 24576,
+        ..Episode::default()
+    };
+    let count = WINDOW - episode.max_tokens + 1;
+    set_counts(&agent, vec![count, count, count]);
+    let error = agent
+        .run_episode(
+            &Session::new(history, dir.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+            Some((episode, |_| async { Ok(()) })),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("reserved output"));
+    assert!(agent.backend.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_rebuilt_history_preserves_the_initial_and_current_requests() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (agent, tools, mut h) = setup(&[]);
@@ -1559,6 +1586,7 @@ async fn turn_limit_applies_with_and_without_deadline() -> Result<()> {
             .await?;
         assert_eq!(r.status, Status::Partial);
         assert_eq!(r.text, "turn limit reached");
+        assert_eq!(r.stop_reason, "turn_limit");
         assert_eq!(a.backend.sent.lock().unwrap().len(), 1);
     }
     Ok(())
@@ -1620,7 +1648,7 @@ async fn episode_forks_the_complete_read_prefix_before_a_mixed_batch() -> Result
     let plan = &sent[4];
     assert_eq!(plan["max_tokens"], 1024);
     assert_eq!(plan["thinking_token_budget"], 512);
-    assert_eq!(plan["reasoning_effort"], "high");
+    assert_eq!(plan["reasoning_effort"], "low");
     for key in ["cache_salt", "reasoning_effort", "tools"] {
         assert_eq!(plan[key], sent[1][key]);
     }

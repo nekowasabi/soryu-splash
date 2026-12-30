@@ -255,16 +255,34 @@ async fn solve(
     steps.extend(after_primary);
     let mut agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
     agent.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(seconds));
-    let mut events = vec![];
-    let result = SearchOrchestrator::new(&agent)
+    let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = events.clone();
+    let mut solver = SearchOrchestrator::new(&agent);
+    solver.attempts = Some(std::sync::Arc::new(move |data| {
+        log.lock().unwrap().push(data)
+    }));
+    let result = solver
         .solve(
             &session,
             &workspace,
             Some("produce answer".into()),
             &CancellationToken::new(),
-            &mut |event| events.push(event.data),
+            &mut |event| events.lock().unwrap().push(event.data),
         )
         .await?;
+    let events = events.lock().unwrap().clone();
+    let count = |phase| events.iter().filter(|e| e["phase"] == phase).count();
+    assert_eq!(count("candidate_start"), 1 + count("rewind"));
+    assert_eq!(count("candidate_end"), count("candidate_start"));
+    for start in events.iter().filter(|e| e["phase"] == "candidate_start") {
+        uuid::Uuid::parse_str(start["candidate_id"].as_str().unwrap())?;
+        let ends: Vec<_> = events
+            .iter()
+            .filter(|e| e["phase"] == "candidate_end" && e["candidate_id"] == start["candidate_id"])
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert!(ends[0]["stop_reason"].is_string());
+    }
     assert!(
         !events.iter().any(|data| data["phase"] == "search_error"),
         "{events:?}"
@@ -332,6 +350,7 @@ async fn repeated_family_or_different_evidence_does_not_demote_a_hard_check() ->
         let session_id = SessionId(name.into());
         let history = History::new(session_id.clone(), "salt".into(), vec![]);
         let outcome = Outcome {
+            stop_reason: "fixture",
             session_id,
             status: Status::Complete,
             version: history.version,
@@ -368,6 +387,7 @@ async fn checker_errors_are_neither_rejections_nor_passes() -> Result<()> {
     let session_id = SessionId("checker".into());
     let history = History::new(session_id.clone(), "salt".into(), vec![]);
     let outcome = Outcome {
+        stop_reason: "fixture",
         session_id,
         status: Status::Complete,
         version: history.version,
@@ -390,30 +410,6 @@ async fn checker_errors_are_neither_rejections_nor_passes() -> Result<()> {
         let record = c.snapshot.memory.read(c.gate.checks[0].segment, 0)?;
         assert!(record.contains(command));
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn completed_verification_cancels_speculation_and_restores_repair() -> Result<()> {
-    let plans = json!([{"family_id":"repair","directive":"repair"},{"family_id":"alternate","directive":"try again"}]);
-    let run = solve(
-        1200,
-        vec![
-            suite("repair"),
-            plans.to_string(),
-            "submit branch".into(),
-            "branch".into(),
-            "stall".into(),
-        ],
-        "branch",
-    );
-    let (restores, events) = tokio::time::timeout(Duration::from_secs(2), run).await??;
-    assert_eq!(restores, ["branch"]);
-    assert!(
-        events
-            .iter()
-            .any(|e| e["phase"] == "rewind" && e["family"] == "alternate")
-    );
     Ok(())
 }
 
@@ -791,6 +787,7 @@ async fn description_length_only_breaks_ties_between_passed_solutions() -> Resul
         let session_id = SessionId(name.into());
         let history = History::new(session_id.clone(), "salt".into(), vec![]);
         let result = Outcome {
+            stop_reason: "fixture",
             session_id,
             status: Status::Partial,
             version: history.version,
@@ -819,6 +816,7 @@ async fn description_length_only_breaks_ties_between_passed_solutions() -> Resul
     a.outcome.status = Status::Complete;
     b.outcome.status = Status::Complete;
     assert!(b.compare(a).is_gt());
+    assert!(b.rank_against(a, false).is_eq());
     Ok(())
 }
 
@@ -844,6 +842,7 @@ async fn replay_records_contain_only_checks_and_results_and_bypass_ui_events() -
     let mut solver = SearchOrchestrator::new(&agent);
     assert!(solver.evidence.is_none());
     solver.evidence = Some(&record);
+    solver.attempts = Some(std::sync::Arc::new(|_| {}));
     let mut events = vec![];
     solver
         .solve(
@@ -859,6 +858,8 @@ async fn replay_records_contain_only_checks_and_results_and_bypass_ui_events() -
     assert_eq!(rows[0]["phase"], "blind");
     assert_eq!(rows[0]["results"][0]["code"], 42);
     assert_eq!(rows[1]["phase"], "repair");
+    assert!(rows[0]["candidate_id"].is_string());
+    assert_eq!(rows[1]["candidate_id"], rows[0]["candidate_id"]);
     assert_eq!(rows[1]["results"][0]["code"], 0);
     assert_eq!(rows[1]["suite"]["checks"], repaired["checks"]);
     let replay: super::FalsifierSuite = serde_json::from_value(rows[1]["suite"].clone())?;

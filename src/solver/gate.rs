@@ -179,12 +179,19 @@ impl FalsifierCheck {
 
 #[derive(Deserialize, Serialize, Default)]
 pub(super) struct FalsifierSuite {
+    #[serde(skip)]
+    pub unverified: Vec<String>,
     pub checks: Vec<FalsifierCheck>,
     #[serde(default)]
     pub outputs: Vec<String>,
     pub complexity_cmd: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+}
+
+fn oversized(command: &str) -> bool {
+    // Why: Harbor quotes the isolated command twice. Each apostrophe expands to 17 bytes.
+    command.len() + 16 * command.matches('\'').count() > 65_536
 }
 
 impl FalsifierSuite {
@@ -258,6 +265,10 @@ impl FalsifierSuite {
                 let command = python_command(&format!(
                     "sys.stdout=sys.__stdout__\nprint=_reference_print\nglobals().update(_shared_inputs({quoted},{observation}))\nif _literal_reference({quoted}): _print('soryu:literal',file=sys.stderr)\n{source}\nif 'expected' in globals():\n    _print('\\n'+_serialize(expected),file=sys.__stdout__)\nraise SystemExit(0)"
                 ))?;
+                if !check.deterministic && oversized(&command) {
+                    self.skipped.push(check.id.clone());
+                    continue;
+                }
                 let output = public
                     .execute(
                         "bash",
@@ -286,12 +297,18 @@ impl FalsifierSuite {
                     continue;
                 }
             }
+            if oversized(&check.command) && !check.deterministic {
+                self.skipped.push(check.id.clone());
+                continue;
+            }
             let output = public.execute("bash", &check.args()).await?;
             control.passed = output.code == 0;
             control.measurement = serde_json::from_str(&output.stdout).ok();
             control.diagnostic = clip(&output.content(), 900).to_owned();
             check.control = Some(control);
         }
+        self.checks
+            .retain(|check| !self.skipped.contains(&check.id));
         Ok(())
     }
 
@@ -340,6 +357,8 @@ pub(super) struct Evidence {
     pub segment: SegmentId,
     pub code: i32,
     pub inconclusive: bool,
+    pub artifact_present: bool,
+    pub reference_ok: Option<bool>,
     pub reason: Option<&'static str>,
     pub detail: String,
     pub fingerprint: String,
@@ -350,6 +369,8 @@ pub(super) struct Evidence {
 
 #[derive(Default, Serialize)]
 pub(super) struct GateVerdict {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
     pub checks: Vec<Evidence>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
@@ -444,6 +465,7 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
     let mut verdict = GateVerdict {
         complexity: candidate.diff_bytes,
         skipped: suite.skipped.clone(),
+        unverified: suite.unverified.clone(),
         ..Default::default()
     };
     let mut jobs = JoinSet::new();
@@ -500,6 +522,11 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
             .save(snapshot.history.version, &serde_json::to_vec(&record)?)?;
         verdict.checks.push(Evidence {
             deterministic: check.deterministic,
+            artifact_present: exists,
+            reference_ok: check
+                .reference
+                .as_ref()
+                .and_then(|_| check.control.as_ref().map(|c| c.expected.is_some())),
             id: check.id,
             basis: check.basis,
             tier: check.tier,

@@ -33,15 +33,24 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
     suite.validate(&snapshot)?;
     suite.controls(&workspace, &base).await?;
     let mut candidates = vec![];
-    for (count, expected) in [
-        (250, Mode::Deeper),
-        (635, Mode::Deeper),
-        (635, Mode::Wider),
-        (400, Mode::Wider),
+    let freeze = Some(Instant::now() + Duration::from_secs(120));
+    let config = super::super::SolverConfig {
+        extend_on_improvement: true,
+        ..Default::default()
+    };
+    for (count, expected, extend) in [
+        (250, Mode::Deeper, false),
+        (635, Mode::Deeper, true),
+        (635, Mode::Wider, false),
+        (400, Mode::Wider, false),
+        (500, Mode::Wider, false),
+        (700, Mode::Deeper, true),
+        (780, Mode::Deeper, false),
     ] {
         let family = count.to_string();
         *workspace.answer.lock().unwrap() = family.clone();
         let outcome = Outcome {
+            stop_reason: "fixture",
             session_id: snapshot.history.id.clone(),
             version: snapshot.history.version,
             status: Status::Partial,
@@ -50,7 +59,10 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
         let mut candidate =
             Candidate::new(&workspace, &base, snapshot.clone(), outcome, family).await?;
         candidate.gate = verify(&workspace, &mut candidate, &suite, 1).await?;
-        assert_eq!(candidate.gate.successes().count(), 0);
+        assert_eq!(
+            candidate.gate.successes().count(),
+            usize::from(count == 780)
+        );
         assert_eq!(
             candidate.gate.measured_score(),
             Some(f64::from(count) / 780.)
@@ -62,7 +74,22 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
             warm: expected == Mode::Wider,
         };
         assert_eq!(policy::mode(&candidates, &plan), expected);
+        assert!(policy::extension(&Default::default(), &candidates, freeze).is_err());
+        assert!(policy::extension(&config, &candidates, None).is_err());
+        assert!(policy::extension(&config, &candidates, Some(Instant::now())).is_err());
+        let next = policy::extension(&config, &candidates, freeze);
+        assert_eq!(
+            next.ok().map(|p| policy::mode(&candidates, &p)),
+            extend.then_some(Mode::Deeper)
+        );
     }
+    assert!(!policy::stalled(&candidates, freeze));
+    candidates.truncate(4);
+    assert!(policy::stalled(&candidates, freeze));
+    assert!(!policy::stalled(&candidates, None));
+    let summary = candidates[3].public_summary();
+    assert!(summary.contains("400"));
+    assert!(!summary.contains("produce answer"));
     let winner = candidates.iter().max_by(|a, b| a.compare(b)).unwrap();
     assert_eq!(winner.id.0, "635");
 
@@ -102,7 +129,12 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
 fn progress_receives_more_time_and_turns_within_the_freeze() {
     let now = Instant::now();
     let freeze = Some(now + Duration::from_secs(120));
-    let primary = policy::primary_deadline(now, None, freeze);
+    let primary = policy::primary_deadline(now, None, freeze, false);
+    assert_eq!(policy::primary_deadline(now, None, freeze, true), Some(now));
+    assert_eq!(
+        policy::primary_deadline(now, None, Some(now + Duration::from_secs(1600)), true),
+        Some(now + Duration::from_secs(1180))
+    );
     assert_eq!(primary, Some(now + Duration::from_secs(60)));
     let wider = policy::budget(Mode::Wider, 24, 3, now, freeze);
     for mode in [Mode::Deeper, Mode::Continue] {
@@ -113,15 +145,27 @@ fn progress_receives_more_time_and_turns_within_the_freeze() {
         assert!(later.deadline > deeper.deadline && later.deadline < freeze);
     }
     assert_eq!(policy::budget(Mode::Wider, 1, 2, now, None).max_turns, 1);
+    assert_eq!(
+        policy::budget(Mode::Wider, 48, 2, now, freeze).max_turns,
+        24
+    );
+    assert_eq!(
+        policy::budget(Mode::Wider, 48, 1, now, freeze).max_turns,
+        48
+    );
 }
 
 #[tokio::test]
 async fn missing_output_continues_once_when_the_planner_returns_invalid_json() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let session = Session::new(
-        History::new(SessionId("progress".into()), "salt".into(), vec![]),
-        root.path(),
-    )?;
+    let mut history = History::new(SessionId("progress".into()), "salt".into(), vec![]);
+    history.effort = crate::types::Effort::XHigh;
+    history.sampling = crate::types::Sampling {
+        temperature: Some(1.),
+        top_p: Some(0.95),
+        top_k: Some(64),
+    };
+    let session = Session::new(history, root.path())?;
     let mut checks: Value = serde_json::from_str(&suite("distinguish"))?;
     checks["outputs"] = json!(["answer", "receipt.csv"]);
     let script = VecDeque::from([
@@ -130,8 +174,10 @@ async fn missing_output_continues_once_when_the_planner_returns_invalid_json() -
         "invalid plan".into(),
         "inspect 1".into(),
     ]);
-    let agent = Agent::new(Script(Mutex::new(script), Mutex::default()));
+    let mut agent = Agent::new(Script(Mutex::new(script), Mutex::default()));
+    agent.deadline = Some(Instant::now() + Duration::from_secs(900));
     let mut solver = SearchOrchestrator::new(&agent);
+    solver.config.thinking_token_budget = 24576;
     solver.config.primary_max_turns = 1;
     solver.config.branch_max_turns = 1;
     let workspace = Workspace::default();
@@ -151,6 +197,40 @@ async fn missing_output_continues_once_when_the_planner_returns_invalid_json() -
         events
             .iter()
             .any(|e| e["mode"] == "Continue" && e["warm"] == true)
+    );
+    let gates: Vec<_> = events.iter().filter(|e| e["phase"] == "gate").collect();
+    assert_eq!(gates.len(), 2);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["phase"] == "search_end" && e["stop_reason"] == "plans_exhausted")
+    );
+    for event in gates {
+        assert_eq!(event["stop_reason"], "turn_limit");
+        assert!(event["remaining_ms"].as_u64().unwrap() > 0);
+    }
+    let requests = agent.backend.1.lock().unwrap();
+    let settings: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            json!([
+                r["reasoning_effort"],
+                r["temperature"],
+                r["top_p"],
+                r["top_k"],
+                r["thinking_token_budget"],
+                r["max_tokens"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        settings,
+        [
+            json!(["xhigh", 1., 0.95, 64, 24576, 28672]),
+            json!(["high", 0., 1., 0, 1536, 4096]),
+            json!(["high", 1., 0.95, 64, 1536, 4096]),
+            json!(["xhigh", 1., 0.95, 64, 24576, 28672]),
+        ]
     );
     assert_eq!(workspace.answer.into_inner().unwrap(), "primary");
     assert!(agent.backend.0.lock().unwrap().is_empty());
@@ -200,6 +280,7 @@ async fn smaller_measured_error_wins_even_before_it_reaches_the_limit() -> Resul
     ] {
         *workspace.answer.lock().unwrap() = error.into();
         let outcome = Outcome {
+            stop_reason: "fixture",
             session_id: SessionId("numeric".into()),
             version: Default::default(),
             status,
@@ -224,5 +305,186 @@ async fn smaller_measured_error_wins_even_before_it_reaches_the_limit() -> Resul
             Some(json!({"unit":"violations","actual":errors,"expected":0,"relation":"eq"}));
     }
     assert!(candidates[0].compare(&candidates[1]).is_gt());
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_track_deadline_still_checks_the_primary_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("budget".into()), "salt".into(), vec![]),
+        root.path(),
+    )?;
+    let mut agent = Agent::new(Script(
+        Mutex::new(VecDeque::from([suite("distinguish")])),
+        Mutex::default(),
+    ));
+    agent.deadline = Some(Instant::now() + Duration::from_secs(600));
+    let mut solver = SearchOrchestrator::new(&agent);
+    solver.config.max_branches = 1;
+    solver.config.primary_max_turns = 256;
+    let attempts = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = attempts.clone();
+    solver.attempts = Some(std::sync::Arc::new(move |data| {
+        log.lock().unwrap().push(data)
+    }));
+    let mut events = vec![];
+    let result = solver
+        .solve(
+            &session,
+            &Workspace::default(),
+            Some("produce answer".into()),
+            &CancellationToken::new(),
+            &mut |e| events.push(e.data),
+        )
+        .await?;
+    assert_eq!(result.status, Status::Partial);
+    let log = attempts.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["phase"], "candidate_start");
+    assert_eq!(log[0]["max_turns"], 256);
+    assert_eq!(log[1]["phase"], "candidate_end");
+    assert_eq!(log[1]["stop_reason"], "deadline");
+    assert_eq!(log[1]["candidate_id"], log[0]["candidate_id"]);
+    for (phase, count) in [("gate", 1), ("search_end", 1), ("rewind", 0)] {
+        assert_eq!(
+            events.iter().filter(|e| e["phase"] == phase).count(),
+            count,
+            "{events:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_checks_uses_one_correction_and_keeps_the_first_diagnostic() -> Result<()> {
+    let (_, events) = solve(
+        1200,
+        vec![r#"{"outputs":["answer"]}"#.into(), suite("distinguish")],
+        "primary",
+    )
+    .await?;
+    let forms: Vec<_> = events
+        .iter()
+        .filter(|e| e["phase"] == "falsifier_form")
+        .collect();
+    assert_eq!(forms.len(), 2);
+    assert_eq!(forms[0]["diagnostic"], "Missing required checks array.");
+    assert_eq!(forms[1]["valid"], true);
+    assert_eq!(events.last().unwrap()["phase"], "restore");
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_coverage_attempts_one_alternative_and_preserves_better_primary() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("coverage".into()), "salt".into(), vec![]),
+        root.path(),
+    )?;
+    let steps = VecDeque::from([
+        "submit primary".into(),
+        "primary".into(),
+        suite("distinguish"),
+        "submit branch".into(),
+        "branch".into(),
+    ]);
+    let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
+    let mut solver = SearchOrchestrator::new(&agent);
+    solver.config.retry_unverified = true;
+    let mut events = vec![];
+    let result = solver
+        .solve(
+            &session,
+            &Workspace::default(),
+            Some("produce answer".into()),
+            &CancellationToken::new(),
+            &mut |e| events.push(e.data),
+        )
+        .await?;
+    assert_eq!(result.text, "primary");
+    assert_eq!(events.iter().filter(|e| e["phase"] == "rewind").count(), 1);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["phase"] == "search_end" && e["stop_reason"] == "coverage_retry")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["phase"] == "gate" && e["verdict"]["unverified"][0].is_string())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_verification_cancels_speculation_and_restores_repair() -> Result<()> {
+    let plans = json!([{"family_id":"repair","directive":"repair"},{"family_id":"alternate","directive":"try again"}]);
+    let run = solve(
+        1200,
+        vec![
+            suite("repair"),
+            plans.to_string(),
+            "submit branch".into(),
+            "branch".into(),
+            "stall".into(),
+        ],
+        "branch",
+    );
+    let (restores, events) = tokio::time::timeout(Duration::from_secs(2), run).await??;
+    let discarded = events
+        .iter()
+        .find(|e| e["phase"] == "rewind" && e["family"] == "alternate")
+        .unwrap();
+    assert!(events.iter().any(|e| e["phase"] == "candidate_end"
+        && e["candidate_id"] == discarded["candidate_id"]
+        && e["disposition"] == "interrupted"));
+    assert_eq!(restores, ["branch"]);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["phase"] == "rewind" && e["family"] == "alternate")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_final_inference_cannot_take_single_track_validation_time() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("deadline".into()), "salt".into(), vec![]),
+        root.path(),
+    )?;
+    let steps = VecDeque::from([
+        "submit primary".into(),
+        "stall".into(),
+        suite("distinguish"),
+    ]);
+    let mut agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
+    agent.deadline = Some(Instant::now() + Duration::from_millis(601500));
+    let mut solver = SearchOrchestrator::new(&agent);
+    solver.config.max_branches = 1;
+    solver.config.primary_max_turns = 256;
+    let mut events = vec![];
+    let workspace = Workspace::default();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        solver.solve(
+            &session,
+            &workspace,
+            Some("produce answer".into()),
+            &CancellationToken::new(),
+            &mut |e| events.push(e.data),
+        ),
+    )
+    .await??;
+    assert_eq!(result.stop_reason, "deadline");
+    assert_eq!(workspace.answer.into_inner().unwrap(), "primary");
+    assert_eq!(events.iter().filter(|e| e["phase"] == "gate").count(), 1);
+    assert_eq!(
+        events.iter().filter(|e| e["phase"] == "search_end").count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e["phase"] == "rewind"));
     Ok(())
 }

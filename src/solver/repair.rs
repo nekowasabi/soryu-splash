@@ -16,8 +16,7 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
     ) -> Result<()> {
         let parallelism = self.solver.config.cpu_parallelism;
         primary.gate = verify(self.workspace, primary, suite, parallelism).await?;
-        self.solver
-            .archive("blind", &primary.family, suite, &primary.gate);
+        self.solver.archive("blind", primary, suite, &primary.gate);
         self.record(primary, observer);
         self.repair_once(primary, suite, observer).await?;
         // Why: Keep unresolved public checks in the denominator without attributing their errors to each branch.
@@ -43,10 +42,11 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 .gate
                 .missing()
                 .is_some_and(|path| suite.outputs.iter().any(|o| o == path));
-        let no_hard = !suite
-            .checks
-            .iter()
-            .any(|c| c.tier == CheckTier::HardInvariant);
+        let no_hard = suite.skipped.is_empty()
+            && !suite
+                .checks
+                .iter()
+                .any(|c| c.tier == CheckTier::HardInvariant);
         let mut repairs = vec![];
         let mut direct = true;
         for evidence in &primary.gate.checks {
@@ -175,8 +175,7 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 .outputs
                 .retain(|path, _| suite.checks.iter().any(|c| &c.artifact == path));
         }
-        self.solver
-            .archive("repair", &primary.family, suite, &primary.gate);
+        self.solver.archive("repair", primary, suite, &primary.gate);
         self.record(primary, observer);
         Ok(())
     }

@@ -52,6 +52,11 @@ pub(super) fn suite(task: &str) -> Option<FalsifierSuite> {
                 &format!("expected=len(['body','feature','solid']) + len({dimensions})"),
                 &source,
             )],
+            unverified: ["X", "Y", "Z"]
+                .into_iter()
+                .filter(|axis| dimensions.get(*axis).is_none())
+                .map(|axis| format!("drawing: {axis}Length"))
+                .collect(),
             outputs: vec![model.into(), script.into()],
             ..Default::default()
         });
@@ -109,6 +114,7 @@ pub(super) fn suite(task: &str) -> Option<FalsifierSuite> {
     })
     .collect();
     Some(FalsifierSuite {
+        unverified: vec!["GSEA statistics recomputed from public inputs with the CLI".into()],
         checks,
         outputs,
         ..Default::default()
@@ -127,6 +133,9 @@ mod tests {
         let source = suite.checks[0].python.as_ref().unwrap();
         assert!(source.contains(r#"dimensions={"X":10.0}"#));
         assert_eq!(suite.outputs, ["/app/model.FCStd", "/app/build.py"]);
+        assert_eq!(suite.unverified, ["drawing: YLength", "drawing: ZLength"]);
+        let explicit = super::suite(&format!("{task}\nYLength = 20 mm\nZLength = 30 mm")).unwrap();
+        assert!(explicit.unverified.is_empty());
         assert!(super::suite(&format!("{task} /app/other.FCStd")).is_none());
     }
 
@@ -140,6 +149,10 @@ mod tests {
              {root}/edge.txt one protein per line in alphabetical order"
         );
         let suite = suite(&task).unwrap();
+        assert_eq!(
+            suite.unverified,
+            ["GSEA statistics recomputed from public inputs with the CLI"]
+        );
         let report = dir.path().join("gsea_report_for_sample.tsv");
         fs::write(&report, "NES\tNOM p-val\tFDR q-val\n1\t0.001\t0.2\n").unwrap();
         let run = |i: usize| {

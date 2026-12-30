@@ -1,0 +1,9 @@
+job,order,id,parent,mode,max_turns,stop_reason,disposition,requests,generated_tokens,gates,submitted,required,conclusive_checks,checks,public_matches,reward
+pilot-gsea-A-1,1,b4b40cef-6992-4909-9d8f-eeae61cacc5c,,Primary,32,turn_limit,evaluated,32,9485,1,0,3,0,3,,0.0
+pilot-gsea-A-1,2,a5604ea4-290e-47a4-bb52-a0d775d622fd,1,Continue,24,answer,selected,7,6142,1,3,3,3,3,,0.0
+pilot-sound-B-1,1,fcc69ccd-efa0-492d-8d7b-f8e1feed1d41,,Primary,256,answer,selected,38,52725,1,2,2,2,2,625,0.0
+pilot-gsea-B-1,1,baefe5f2-1351-4e9c-962d-d897bca65006,,Primary,256,deadline,selected,109,61666,1,3,3,3,3,,0.0
+pilot-sound-A-1,1,bdb691a8-652f-49a4-a460-f516140ff487,,Primary,32,answer,evaluated,22,30037,1,2,2,2,2,166,0.0
+pilot-sound-A-1,2,1bc1b620-af29-4a66-857e-1b2dc1bf5288,1,Deeper,24,answer,evaluated,23,24150,1,2,2,2,2,411,0.0
+pilot-sound-A-1,3,79c026ad-f270-4a81-b895-46f7732e2937,2,Deeper,24,answer,evaluated,24,19262,1,2,2,2,2,577,0.0
+pilot-sound-A-1,4,3bf863a6-9dd5-40e9-99b7-90ca058d80a5,3,Deeper,24,answer,selected,18,9575,1,2,2,2,2,672,0.0

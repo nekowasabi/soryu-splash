@@ -7,7 +7,7 @@ description: soryu が Splash に送る推論強度と上限を検査する。�
 
 ## Rust 版
 
-`src/types.rs` と `src/splash.rs` の既定は `high`。出力枠 16,384 の場合、`high` と `xhigh` の思考上限は既定で 12,288。次のテストで既定値と Unix ソケットに実際に送った要求を照合する。
+既定値と Unix ソケットに実際に送った要求を照合する。
 
 ```sh
 cargo test --lib types::tests::heap_order

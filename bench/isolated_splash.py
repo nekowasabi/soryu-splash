@@ -144,6 +144,8 @@ def run(args, fd, hold_deadline):
             raise RuntimeError("Splash の起動失敗または時間切れ")
         if status["capabilities"]["max_context_tokens"] != args.context:
             raise RuntimeError("指定した文脈長を確保できません")
+        if hold_deadline != float("inf"):
+            log_gpu("ready", "job", remaining_sec=hold_deadline - time.monotonic())
         budget = status["memory_plan"]["budget"]
         print(
             json.dumps(
@@ -166,7 +168,7 @@ def run(args, fd, hold_deadline):
                 raise RuntimeError("Splash が停止しました")
             remaining = hold_deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("ジョブの GPU 占有上限（30 分）に達しました")
+                raise TimeoutError("ジョブの GPU 占有上限に達しました")
             peak = max(peak, rss_kib(server.pid))
             time.sleep(min(0.5, remaining))
         return check.returncode
@@ -219,6 +221,11 @@ def main():
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("check", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    minutes = os.environ.get("SORYU_TRIAL_MINUTES")
+    if minutes is not None and minutes not in ("15", "30", "60", "120"):
+        parser.error("SORYU_TRIAL_MINUTES は 15, 30, 60, 120 から指定してください")
+    setup_seconds = 300
+    hold_seconds = 1800 if minutes is None else int(minutes) * 60 + setup_seconds
     if args.wait_gpu_sec is None:
         args.wait_gpu_sec = 2400 if args.resident else 3600
     if args.wait_gpu_sec < 0:
@@ -248,8 +255,13 @@ def main():
                 acquired = time.monotonic()
                 if args.resident:
                     print("soryu: gpu-acquired", file=sys.stderr, flush=True)
-                log_gpu("acquired", owner, wait_sec=acquired - waiting)
-                deadline = float("inf") if args.resident else acquired + 1800
+                log_gpu(
+                    "acquired",
+                    owner,
+                    wait_sec=acquired - waiting,
+                    limit_sec=None if args.resident else hold_seconds,
+                )
+                deadline = float("inf") if args.resident else acquired + hold_seconds
                 return run(args, fd, deadline)
         finally:
             if acquired is None:
