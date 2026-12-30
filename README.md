@@ -22,17 +22,17 @@ HOUSHO とは機材も推論エンジンも違うため、速度の優劣は比�
 
 このリポジトリで `make` を実行すると、リリース版をビルドし、`~/.local/bin/soryu` から `bin/soryu` へのリンクを作る。更新時も同じコマンドを使う。既存の別ファイルやシェルの設定は変更しない。`~/.local/bin` が PATH にない環境では、シェルの起動設定に `export PATH="$HOME/.local/bin:$PATH"` を追加しておく。
 
-作業したいリポジトリで `soryu` を実行する。サーバーが未起動なら、登録済みのプロジェクト（未設定時は現在のディレクトリ）を許可範囲として専用 Splash とデーモンを起動し、接続できるまで待つ。次回からは起動中のサーバーを再利用する。ログは `~/.local/state/soryu/server.log` に残る。
+作業したいリポジトリで `soryu` を実行する。サーバーが未起動なら、登録済みのプロジェクト（未設定時は現在のディレクトリ）を許可範囲として専用 Splash とデーモンを起動し、接続できるまで待つ。次回からは起動中のサーバーを再利用する。他の利用者が GPU を保持している間は最大40分待つ。Ctrl+C で起動待ちを中断できる。ログは `~/.local/state/soryu/server.log` に残る。
 
 ```sh
 soryu
 ```
 
-`/exit` は対話だけを終了する。**自動起動したサーバーは GPU ロックを保持したまま常駐する。** GPU を解放する場合、許可範囲の外で作業する場合、更新したバイナリを使う場合は `soryu stop` で停止する。次の `soryu` で再び起動する。
+`/exit` は対話だけを終了する。最後のターンが完了してから10分間仕事がなければ、自動起動したサーバーと専用 Splash は終了し、GPU を解放する。対話画面を開いたままでも、次の入力で同じセッションを再開できる。GPU をすぐ解放する場合、許可範囲の外で作業する場合、更新したバイナリを使う場合は `soryu stop` で停止する。次の `soryu` で再び起動する。
 
 ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
 
-専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.3-muse-affine/splash`（公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットで起動する。soryu が自動起動する Splash は、状態ディレクトリの `splash-cache`（`0700`、それ以外なら起動を拒否）に KV を暗号化して残し、停止やアイドル解放の後も続きから使える。上限は Splash の `auto`（空きの4分の1、最大 32 GiB）。鍵は `~/models/muse-glimmer-home/Library/Application Support/Splash/thinking.key` にあり、同じユーザーのプログラムからは両方読める。消すには `soryu stop` の後で `splash-cache` を削除すること。`bench` から `start-splash-soryu.sh` を直接使う場合はキャッシュなしのままである。測定記録は [persistent-cache](docs/evidence/persistent-cache/README.md) にある。
+専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.3-muse-affine/splash`（公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットで起動する。soryu が自動起動する Splash は、状態ディレクトリの `splash-cache`（`0700`、それ以外なら起動を拒否）に KV を暗号化して残し、停止やアイドル解放の後も続きから使える。上限は Splash の `auto`（空きの4分の1、最大 32 GiB）。鍵は `~/models/muse-glimmer-home/Library/Application Support/Splash/thinking.key` にあり、同じユーザーのプログラムからは両方読める。消すには `soryu stop` の後で `splash-cache` を削除すること。`bench` から `start-splash-soryu.sh` を直接使う場合はキャッシュなしのままである。ジョブとして起動する場合の GPU 待機上限は60分、取得後の占有上限は起動時間を含めて30分。配分の仕様と検証手順は [GPU 割り振りの検証](docs/requirements/gpu-allocation-verification.md) を参照。測定記録は [persistent-cache](docs/evidence/persistent-cache/README.md) にある。
 
 手動で起動するには `soryu serve --root DIR` を使う。既に管理している Splash があれば `SORYU_SPLASH_SOCKET` または `soryu serve --splash-socket PATH --root DIR` で指定できる。外部から指定した Splash は `soryu stop` でも停止しない。
 

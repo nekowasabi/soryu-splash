@@ -1,10 +1,18 @@
 import argparse
 import io
 import json
+import os
+import select
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from bench import concurrency_probe as probe
 from bench import isolated_splash, practical
@@ -31,6 +39,127 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(argv[argv.index(flag) + 1], value)
         self.assertIn("--disable-ane", argv)
         self.assertNotIn("--port", argv)
+
+    def test_gpu_wait_and_hold_limits(self):
+        for flags, wait, hold in [
+            ([], 3600, 1800),
+            (["--resident"], 2400, float("inf")),
+        ]:
+            guard = Mock(return_value=nullcontext(42))
+            output = io.StringIO()
+            with (
+                patch.dict(sys.modules, gpu_guard=SimpleNamespace(reserve_gpu=guard)),
+                patch.object(sys, "argv", ["launcher", *flags, "--", "work"]),
+                patch.object(sys, "stderr", output),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.object(isolated_splash.signal, "signal"),
+                patch.object(isolated_splash.time, "monotonic", return_value=1234),
+                patch.object(isolated_splash, "run", return_value=0) as run,
+            ):
+                self.assertEqual(isolated_splash.main(), 0)
+            guard.assert_called_once_with(wait)
+            self.assertEqual(run.call_args.args[1:], (42, 1234 + hold))
+            self.assertEqual("soryu: gpu-acquired" in output.getvalue(), bool(flags))
+            self.assertIn('"gpu": "released"', output.getvalue())
+
+    def test_gpu_wait_log_distinguishes_cancellation_and_contention(self):
+        for error, reason in [
+            (
+                RuntimeError(
+                    "GPU mutual exclusion violated: other Splash PIDs active: [42]"
+                ),
+                "contention_timeout",
+            ),
+            (KeyboardInterrupt(), "cancelled"),
+            (SystemExit(128 + signal.SIGTERM), "cancelled"),
+            (
+                RuntimeError("pgrep failed to list GPU engine processes (exit 3)"),
+                "guard_error",
+            ),
+            (PermissionError("lock"), "guard_error"),
+        ]:
+            output = io.StringIO()
+            with (
+                self.subTest(reason=reason, error=error),
+                patch.dict(
+                    sys.modules,
+                    gpu_guard=SimpleNamespace(reserve_gpu=Mock(side_effect=error)),
+                ),
+                patch.object(sys, "argv", ["launcher", "--", "work"]),
+                patch.object(sys, "stderr", output),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.object(isolated_splash.signal, "signal"),
+                self.assertRaises(type(error)),
+            ):
+                isolated_splash.main()
+            event = json.loads(output.getvalue())
+            self.assertEqual(event["gpu"], "acquire_failed")
+            self.assertEqual(event["reason"], reason)
+
+    def test_stop_terminates_descendants_after_group_leader_exits(self):
+        grandchild = (
+            "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+            "print('ready',flush=True); time.sleep(30)"
+        )
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess,sys; subprocess.run([sys.executable,'-c',sys.argv[1]])",
+                grandchild,
+            ],
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+        ) as leader:
+            try:
+                self.assertTrue(select.select([leader.stdout], [], [], 5)[0])
+                self.assertEqual(leader.stdout.readline(), b"ready\n")
+                isolated_splash.stop(leader, time.monotonic() + 20)
+                self.assertTrue(select.select([leader.stdout], [], [], 2)[0])
+                self.assertEqual(leader.stdout.read(), b"")
+            finally:
+                try:
+                    os.killpg(leader.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_job_deadline_stops_both_processes(self):
+        children = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+        settings = SimpleNamespace(
+            context=65536,
+            max_memory="auto",
+            socket="/tmp/test",
+            cache_dir=None,
+            check=sleeper,
+        )
+        status = {
+            "ready": True,
+            "capabilities": {"max_context_tokens": settings.context},
+            "memory_plan": {"budget": {"hard_budget_bytes": 1, "kv_capacity_bytes": 1}},
+            "verify_rows": "all",
+            "streamed_experts": 0,
+        }
+        with (
+            open(os.devnull, "rb") as lock,
+            patch.object(isolated_splash, "command", return_value=sleeper),
+            patch.object(isolated_splash, "rss_kib", return_value=0),
+            patch.object(isolated_splash, "call", return_value=status),
+            patch.object(subprocess, "Popen", side_effect=track),
+            tempfile.TemporaryFile(mode="w+") as log,
+            patch.object(sys, "stderr", log),
+            self.assertRaisesRegex(TimeoutError, "占有上限"),
+        ):
+            isolated_splash.run(settings, lock.fileno(), time.monotonic() + 0.3)
+        self.assertEqual(len(children), 2)
+        self.assertTrue(all(child.returncode is not None for child in children))
 
     def test_destination(self):
         with patch("sys.stderr", io.StringIO()):

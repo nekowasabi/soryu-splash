@@ -327,12 +327,16 @@ impl Terminal {
             let mut fds = [PollFd::new(self.port.as_fd(), PollFlags::POLLIN)];
             let left = end.saturating_duration_since(Instant::now()).as_millis() as u16;
             let screen = self.screen.screen().contents();
-            anyhow::ensure!(
-                left > 0 && poll(&mut fds, left)? > 0,
-                "terminal timed out: {screen}"
-            );
+            anyhow::ensure!(left > 0, "terminal timed out: {screen}");
+            match poll(&mut fds, left) {
+                Err(nix::errno::Errno::EINTR) => continue,
+                result => anyhow::ensure!(result? > 0, "terminal timed out: {screen}"),
+            }
             let mut buf = [0; 1024];
-            let n = self.port.read(&mut buf)?;
+            let n = match self.port.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             anyhow::ensure!(n > 0, "terminal closed: {screen}");
             self.screen.process(&buf[..n]);
             let text = self.screen.screen().contents();
@@ -1346,3 +1350,6 @@ async fn chat_stream_delivers_reasoning_sequentially() -> Result<()> {
 mod projects;
 #[path = "cutover/sampling.rs"]
 mod sampling;
+
+#[path = "cutover/gpu_wait.rs"]
+mod gpu_wait;

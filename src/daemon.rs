@@ -1,3 +1,5 @@
+mod idle;
+
 use crate::{
     agent::{Agent, History, Outcome, ReasoningPolicy, Session, Snapshot, Status},
     contracts,
@@ -116,9 +118,11 @@ impl Entry {
         json!({"id":h.id,"history_version":h.version,"workdir":self.tools.local.work(),"effort":h.effort,"priority":h.priority})
     }
 }
+pub(crate) const IDLE_SHUTDOWN_HEADER: &str = "x-soryu-idle-shutdown";
 pub(crate) const WORKDIR_HEADER: &str = "x-soryu-workdir";
 
 struct Service {
+    idle: idle::Idle,
     agent: Arc<Agent<Splash>>,
     secret: blake3::Hash,
     projects: Vec<Arc<Project>>,
@@ -613,6 +617,7 @@ async fn drive(
     }
 }
 async fn messages(
+    State(service): State<Shared>,
     Selected(s): Selected,
     Param(id): Param<String>,
     Json(req): Json<Message>,
@@ -620,9 +625,13 @@ async fn messages(
     let Ok(e) = s.find(&id) else {
         return error(StatusCode::NOT_FOUND, "session not found");
     };
+    let Some(turn) = service.idle.begin() else {
+        return idle_shutdown();
+    };
     let cancel = e.cancel.lock().unwrap().child_token();
     let (tx, rx) = unbounded_channel();
     tokio::spawn(async move {
+        let _turn = turn;
         let task = drive(s, e, req, cancel.clone(), tx.clone());
         tokio::pin!(task);
         let result = tokio::select! {
@@ -718,6 +727,7 @@ pub async fn serve_projects(endpoint: Endpoint, roots: &[PathBuf], splash: &Path
         }));
     }
     let service = Arc::new(Service {
+        idle: idle::Idle::new(),
         agent,
         secret,
         projects,
@@ -741,7 +751,7 @@ pub async fn serve_projects(endpoint: Endpoint, roots: &[PathBuf], splash: &Path
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(service.clone(), auth))
-        .with_state(service);
+        .with_state(service.clone());
     let socket = UnixListener::bind(&endpoint.socket)?;
     fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o600))?;
     use std::os::unix::fs::MetadataExt;
@@ -752,6 +762,7 @@ pub async fn serve_projects(endpoint: Endpoint, roots: &[PathBuf], splash: &Path
             tokio::select! {
                 _=crate::cli::signal_exit()=>{},
                 _=shutdown.cancelled()=>{},
+                _=service.idle.wait(idle::IDLE_TIMEOUT)=>eprintln!("soryu idle shutdown"),
             }
         })
         .await;
@@ -846,7 +857,19 @@ async fn completion(
     )
 }
 
+fn idle_shutdown() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(IDLE_SHUTDOWN_HEADER, "1")],
+        "soryu idle shutdown",
+    )
+        .into_response()
+}
+
 async fn chat(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Some(turn) = s.idle.begin() else {
+        return idle_shutdown();
+    };
     let cancel = CancellationToken::new();
     if body["stream"] != true {
         return match completion(s, body, None, &cancel).await {
@@ -856,6 +879,7 @@ async fn chat(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
     }
     let (tx, rx) = unbounded_channel();
     tokio::spawn(async move {
+        let _turn = turn;
         tokio::select! {
             _=tx.closed()=>cancel.cancel(),
             r=completion(s,body,Some(&tx),&cancel)=>{

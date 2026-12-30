@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 mod input;
 mod progress;
+mod startup;
 use input::{Input, Source};
 use progress::Progress;
 
@@ -55,22 +56,39 @@ async fn listening(socket: &Path) -> Result<bool> {
     }
 }
 
-fn startup_lock(home: &Path) -> Result<fs::File> {
+fn open_startup_lock(home: &Path) -> Result<fs::File> {
     let file = fs::File::options()
         .create(true)
         .write(true)
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW)
         .open(home.join("startup.lock"))?;
-    file.lock()?;
     Ok(file)
 }
 
-async fn stop_server() -> Result<()> {
+async fn lock_or_signal(file: &fs::File) -> Result<Option<u8>> {
+    let wait = async {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(None),
+                Err(fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    };
+    tokio::select! { result = wait => result, code = signal_exit() => Ok(Some(code)) }
+}
+
+async fn stop_server() -> Result<u8> {
     let (home, socket) = Endpoint::paths(true)?;
-    let _lock = startup_lock(&home)?;
+    let lock = open_startup_lock(&home)?;
+    if let Some(code) = lock_or_signal(&lock).await? {
+        return Ok(code);
+    }
     if !listening(&socket).await? {
-        return Ok(());
+        return Ok(0);
     }
     Endpoint::load(false)?
         .api("/v1/shutdown", Some(json!({})))
@@ -94,7 +112,7 @@ async fn stop_server() -> Result<()> {
     })
     .await
     {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => Ok(0),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => bail!(
             "停止を要求しましたが、終了処理が続いています。処理中の依頼が終わりしだい停止します。その依頼のクライアントを Ctrl+C で中断すれば早く止まります。"
@@ -142,44 +160,76 @@ fn root_args(roots: &[PathBuf]) -> impl Iterator<Item = &std::ffi::OsStr> {
 }
 
 async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8>> {
-    use tokio::time::{sleep, timeout};
+    let start = Instant::now();
     let (home, socket) = Endpoint::paths(true)?;
-    if listening(&socket).await? {
+    let log_path = home.join("server.log");
+    let attempt = Uuid::new_v4();
+    let result = start_until(root, splash, &home, &socket, &log_path, start, attempt).await;
+    if let Err(e) = &result
+        && let Some(reason) = e.downcast_ref::<startup::Timeout>()
+    {
+        reason
+            .record(&log_path, attempt, start.elapsed())
+            .with_context(|| format!("{e}。起動失敗の記録先 {}", log_path.display()))?;
+    }
+    result
+}
+
+async fn start_until(
+    root: &Path,
+    splash: Option<&Path>,
+    home: &Path,
+    socket: &Path,
+    path: &Path,
+    start: Instant,
+    attempt: Uuid,
+) -> Result<Option<u8>> {
+    use startup::Timeout;
+    use tokio::time::{sleep, timeout};
+    let end = startup::total_deadline(start);
+    if startup::before_deadline(end, Timeout::Startup, listening(socket)).await? {
         eprintln!("soryu サーバーを再利用します {}", socket.display());
         return Ok(None);
     }
     // Why: Instead of racing two GPU launches, serialize cold starts until the API accepts connections.
-    let _lock = startup_lock(&home)?;
-    if listening(&socket).await? {
+    let lock = open_startup_lock(home)?;
+    if let Some(code) = startup::before_deadline(end, Timeout::Queue, lock_or_signal(&lock)).await?
+    {
+        return Ok(Some(code));
+    }
+    if startup::before_deadline(end, Timeout::Startup, listening(socket)).await? {
         eprintln!("soryu サーバーを再利用します {}", socket.display());
         return Ok(None);
     }
     if let Ok(meta) = socket.symlink_metadata() {
         ensure!(
-            meta.file_type().is_socket() && socket.parent() == Some(home.as_path()),
+            meta.file_type().is_socket() && socket.parent() == Some(home),
             "使用できないソケットです {}",
             socket.display()
         );
     }
-    let roots = project_roots(&home, &[], root)?;
+    let roots = project_roots(home, &[], root)?;
     if let Some(path) = splash {
         ensure!(
-            listening(path).await?,
+            startup::before_deadline(end, Timeout::Startup, listening(path)).await?,
             "指定された Splash に接続できません {}",
             path.display()
         );
     }
-    let path = home.join("server.log");
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+        .open(path)?;
     // Why: Instead of treating socket removal as GPU release, track the launcher until its last log descriptor closes.
-    log.lock()?;
+    if let Some(code) = startup::before_deadline(end, Timeout::Queue, lock_or_signal(&log)).await? {
+        return Ok(Some(code));
+    }
+    let mut startup = startup::StartupLog::follow(path, start, Instant::now())?;
     eprintln!("soryu サーバーを起動しています。ログ {}", path.display());
     let mut child = tokio::process::Command::new(env::current_exe()?)
+        .env("SORYU_STARTUP_ATTEMPT", attempt.to_string())
         .arg("serve")
         .args(root_args(&roots))
         .stdin(Stdio::null())
@@ -195,17 +245,20 @@ async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8
                     path.display()
                 );
             }
-            if listening(&socket).await? {
+            let deadline = startup
+                .poll(Instant::now())
+                .with_context(|| format!("ログ {}", path.display()))?;
+            if startup::before_deadline(deadline, startup.phase(), listening(socket)).await? {
                 return Ok(());
             }
             sleep(Duration::from_millis(100)).await;
         }
     };
     let outcome = tokio::select! {
-        result = timeout(Duration::from_secs(270), ready) => match result {
-            Ok(Ok(())) => return Ok(None),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(anyhow::anyhow!("サーバーの起動が時間切れです。ログ {}", path.display()))
+        result = startup::before_deadline(end, Timeout::Startup, ready) => match result {
+            Ok(()) => return Ok(None),
+            Err(e) if e.is::<Timeout>() => Err(anyhow!(startup.phase()).context(format!("ログ {}", path.display()))),
+            Err(e) => Err(e),
         },
         code = signal_exit() => Ok(Some(code))
     };
@@ -215,16 +268,40 @@ async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8
         }
         let _ = timeout(Duration::from_secs(25), child.wait()).await;
     }
+    if let Err(e) = &outcome
+        && e.is::<Timeout>()
+        && startup.already_reported(attempt)?
+    {
+        // Why: Python can log the same deadline while this client is signalling its launcher.
+        bail!("GPU の待機が時間切れです。ログ {}", path.display());
+    }
     outcome
 }
 
+#[derive(Debug)]
+struct NotAccepted;
+
+impl std::fmt::Display for NotAccepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("サーバーが依頼を受け付ける前に停止しました")
+    }
+}
+
+impl std::error::Error for NotAccepted {}
+
 impl Endpoint {
     async fn request(&self, path: &str, payload: Option<Value>) -> Result<Incoming> {
-        let stream = UnixStream::connect(&self.socket).await.with_context(|| {
-            format!(
-                "{} に接続できません。soryu serve の起動を確認してください",
-                self.socket.display()
-            )
+        let stream = UnixStream::connect(&self.socket).await.map_err(|e| {
+            let absent = matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            );
+            let error = anyhow!(e).context(format!("{} に接続できません", self.socket.display()));
+            if absent {
+                error.context(NotAccepted)
+            } else {
+                error
+            }
         })?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(async move {
@@ -249,8 +326,24 @@ impl Endpoint {
             );
         }
         let request = request.body(Full::new(Bytes::from(body)))?;
-        let reply = sender.send_request(request).await?;
+        let reply = sender.try_send_request(request).await.map_err(|e| {
+            let unsent = e.message().is_some();
+            let error = anyhow!(e.into_error());
+            if unsent {
+                error.context(NotAccepted)
+            } else {
+                error
+            }
+        })?;
         let code = reply.status();
+        if code == hyper::StatusCode::SERVICE_UNAVAILABLE
+            && reply
+                .headers()
+                .get(daemon::IDLE_SHUTDOWN_HEADER)
+                .is_some_and(|v| v == "1")
+        {
+            return Err(NotAccepted.into());
+        }
         if !code.is_success() {
             let data = Limited::new(reply.into_body(), 4096)
                 .collect()
@@ -274,7 +367,7 @@ impl Endpoint {
     async fn message(
         &self,
         id: &str,
-        text: String,
+        text: &str,
         json_mode: bool,
         contract: bool,
         live: bool,
@@ -394,8 +487,7 @@ fn one_line(text: &str) -> String {
 
 pub async fn run(args: Vec<String>) -> Result<u8> {
     if args == ["stop"] {
-        stop_server().await?;
-        return Ok(0);
+        return stop_server().await;
     }
     let server = args.first().is_some_and(|a| a == "serve");
     let mut args = args.into_iter().skip(usize::from(server));
@@ -471,7 +563,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             let script =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/start-splash-soryu.sh");
             return Err(Command::new(script)
-                .args(["--wait-gpu-sec", "0"])
+                .arg("--resident")
                 .arg("--cache-dir")
                 .arg(endpoint.home.join("splash-cache"))
                 .arg("--")
@@ -508,7 +600,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     if let Some(exit) = start_if_needed(&root, splash.as_deref()).await? {
         return Ok(exit);
     }
-    let endpoint = Endpoint::load(false)?;
+    let mut endpoint = Endpoint::load(false)?;
     if print {
         let mut body = json!({"messages":[{"role":"user","content":prompt}],"reasoning_effort":effort,"priority":priority.unwrap_or_default()});
         sampling.apply(&mut body);
@@ -600,15 +692,31 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
                 _ => text,
             }
         };
-        last = tokio::select! {
-            r=endpoint.message(id,line,json_mode,contract,live)=>r?,
-            exit=signal_exit()=>{
-                let cancelled=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
-                if !live || exit != 130 || !matches!(cancelled, Ok(Ok(ref response)) if response["cancelled"] == true) {
-                    return Ok(exit)
+        let retry_deadline = Instant::now() + Duration::from_secs(30);
+        last = loop {
+            let result = tokio::select! {
+                r=endpoint.message(id,&line,json_mode,contract,live)=>r,
+                exit=signal_exit()=>{
+                    let cancelled=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
+                    if !live || exit != 130 || !matches!(cancelled, Ok(Ok(ref response)) if response["cancelled"] == true) {
+                        return Ok(exit)
+                    }
+                    eprintln!("中断しました。");
+                    break exit
                 }
-                eprintln!("中断しました。");
-                exit
+            };
+            match result {
+                Err(e)
+                    if interactive && e.is::<NotAccepted>() && Instant::now() < retry_deadline =>
+                {
+                    // Why: A lost response can follow a committed turn. Only replay an explicitly unaccepted input.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Some(code) = start_if_needed(&root, splash.as_deref()).await? {
+                        return Ok(code);
+                    }
+                    endpoint = Endpoint::load(false)?;
+                }
+                other => break other?,
             }
         };
         if !interactive {
