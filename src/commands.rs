@@ -162,23 +162,40 @@ pub(crate) fn read_only_inspection(line: &str) -> bool {
             .filter(|part| !part.trim().is_empty())
             .all(|part| match shlex::split(part).as_deref() {
                 Some([cmd, ..]) if matches!(cmd.as_str(), "echo" | "printf") => true,
-                Some([cmd, op, args @ ..]) if cmd == "git" => {
-                    matches!(op.as_str(), "diff" | "status")
+                Some([cmd, args @ ..]) if cmd == "git" => {
+                    git_inspection(args).is_some()
                         && !args.iter().any(|a| a.starts_with("--output"))
                 }
                 _ => display_only_filter(part),
             })
 }
 
-// Why: Plain status and diff succeed even if the files are wrong.
-fn git_displays_only(mut words: shlex::Shlex<'_>) -> bool {
-    match words.next().as_deref() {
-        Some("status") => true,
-        Some("diff") => !words
-            .take_while(|arg| arg != "--")
-            .any(|arg| matches!(arg.as_str(), "--check" | "--exit-code" | "--quiet")),
-        _ => false,
+enum GitInspection {
+    Display,
+    Check,
+}
+
+fn git_inspection(mut args: &[String]) -> Option<GitInspection> {
+    while let Some((arg, rest)) = args.split_first() {
+        match arg.as_str() {
+            "--no-pager" | "-P" | "--no-optional-locks" => args = rest,
+            "-C" | "-c" => args = rest.get(1..)?,
+            "status" => return Some(GitInspection::Display),
+            "diff" => {
+                let check = rest
+                    .iter()
+                    .take_while(|a| *a != "--")
+                    .any(|a| matches!(a.as_str(), "--check" | "--exit-code" | "--quiet"));
+                return Some(if check {
+                    GitInspection::Check
+                } else {
+                    GitInspection::Display
+                });
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 pub(crate) fn has_check(line: &str) -> bool {
@@ -238,7 +255,13 @@ pub(crate) fn has_check(line: &str) -> bool {
                     ":" | "true" | "false" | "echo" | "printf" | "set" | "pwd" | "cd" => break,
                     _ if !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()) => break,
                     _ if blocked || depth > 0 => break,
-                    "git" if git_displays_only(words) => break,
+                    "git" => {
+                        let inspection = git_inspection(&words.collect::<Vec<_>>());
+                        if matches!(inspection, Some(GitInspection::Display)) {
+                            break;
+                        }
+                        return true;
+                    }
                     "head" | "tail" | "sed" if display_only_filter(part) => break,
                     _ => return true,
                 }
@@ -320,6 +343,8 @@ mod tests {
             "true || cargo test",
             "false || exit 0; cargo test",
             "git diff --stat; git status --short",
+            "git -C . --no-pager diff -- --check",
+            "git -P -c color.ui=false status --short",
             "git diff -- --check",
             "pwd",
             "pwd; echo ok",
@@ -357,6 +382,7 @@ mod tests {
         assert!(has_check("test 'a||b' = 'a||b'"));
         assert!(has_check("grep optional log || true; cargo test"));
         assert!(has_check("git diff --check"));
+        assert!(has_check("git --no-pager status; test -s file"));
         assert!(has_check("git diff --quiet -- src"));
         assert!(has_check("git status --short | grep modified"));
         assert!(has_check("pwd | grep target"));
@@ -409,6 +435,8 @@ mod tests {
         ));
         for cmd in [
             "git diff --output=patch",
+            "git -C . --no-pager diff --output=patch",
+            "git -C . add -- file",
             "git diff > patch",
             "git status; touch file",
             "git status; echo --- > file; git diff",

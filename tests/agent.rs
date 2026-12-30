@@ -140,6 +140,14 @@ impl InferenceBackend for Probe {
                     "bash",
                     json!({"command":"git status --short; git diff --stat", "verify":true}),
                 ),
+                "pagediff" => (
+                    "bash",
+                    json!({"command":"git --no-pager status --short; echo ---; git -C . diff --stat", "verify":true}),
+                ),
+                "pagecheck" => (
+                    "bash",
+                    json!({"command":"git -C . --no-pager diff --check", "verify":true}),
+                ),
                 "labeldiff" => (
                     "bash",
                     json!({"command":"git status --short; echo ---; git diff", "verify":true}),
@@ -393,6 +401,11 @@ async fn a_final_git_inspection_preserves_but_cannot_create_a_verification() -> 
         ("checkfile grep", Some(1), Status::Partial),
         ("checkfile diff", None, Status::Complete),
         ("checkfile gitclaim", None, Status::Complete),
+        ("failed pagediff", None, Status::Partial),
+        ("pagediff", None, Status::Partial),
+        ("checkfile pagediff", None, Status::Complete),
+        ("checkfile pagediff", Some(1), Status::Partial),
+        ("pagecheck", None, Status::Complete),
         ("checkfile labeldiff", None, Status::Complete),
         ("labeldiff", None, Status::Partial),
         ("checkfile labeldiff", Some(1), Status::Partial),
