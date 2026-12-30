@@ -6,18 +6,10 @@ import json
 import sys
 from pathlib import Path
 
+from evaluation_plan import PLAN
 from report import row
 
-TASKS = (
-    "biped-contact-dynamics",
-    "foodstuff-beta-activity",
-    "freecad-platform-drawing",
-    "gsea-proteomics",
-    "ks-solver-cpp",
-    "roy-polymorph-cn",
-    "sound-change-cascade",
-    "vf2-speedup-networkx",
-)
+TASKS = tuple(PLAN["regression"])
 FIELDS = (
     "task",
     "result",

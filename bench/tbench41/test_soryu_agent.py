@@ -482,6 +482,19 @@ test "$(cat {folder}/root/results/output)" = checked"""
             with self.assertRaises(ValueError):
                 settings({name: "0"})
 
+    def test_legacy_job_without_experiment_requires_explicit_high(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            job = Path(tmp)
+            (job / "config.json").write_text('{"agents":[{"kwargs":{}}]}')
+            with self.assertRaises(ValueError):
+                configure(job)
+            os.environ["SORYU_EFFORT"] = "high"
+            configure(job)
+            self.assertEqual(SoryuAgent(logs_dir=job).experiment["effort"], "high")
+
     def test_single_track_is_an_independent_condition(self):
         self.assertEqual(settings({}), settings({"SORYU_SINGLE_TRACK": "0"}))
         single = {"SORYU_SINGLE_TRACK": "1"}

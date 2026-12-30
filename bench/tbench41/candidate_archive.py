@@ -93,8 +93,7 @@ def capture_settings(experiment):
     return values
 
 
-def solver_data(data):
-    # Why: Free-form diagnostics and generated checks can include private input.
+def public_solver_data(data):
     fields = (
         "phase",
         "candidate_id",
@@ -154,6 +153,10 @@ def candidate_records(events):
                     )
                 },
                 "gate_count": 0,
+                "checkpoint": None,
+                "disposition": "interrupted",
+                "stop_reason": "missing_end",
+                "elapsed_ms": None,
             }
         elif data["phase"] == "gate":
             records[cid]["gate_count"] += 1
@@ -176,15 +179,18 @@ async def collect(bridge, paths, directory, events, metadata):
     records = candidate_records(events)
     failures = metadata["archive_errors"] = []
     manifests = metadata["manifests"] = {}
+    if not records:
+        failures.append({"error": "missing_candidates"})
     try:
         after = await packages(bridge.environment)
         metadata["dependencies_after"] = dependency_hash(after)
     except (OSError, TypeError, ValueError, RuntimeError, TimeoutError) as error:
         after = None
         failures.append({"error": type(error).__name__})
+    metadata["dependencies_changed"] = after != bridge.baseline
     for cid, record in records.items():
         try:
-            if str(uuid.UUID(cid)) != cid:
+            if not isinstance(cid, str) or str(uuid.UUID(cid)) != cid:
                 raise ValueError("候補IDが不正です")
             key = record["checkpoint"]
             delta = bridge.changes.get(key)
@@ -203,8 +209,9 @@ async def collect(bridge, paths, directory, events, metadata):
             ).hexdigest()
             if key is None or delta is None:
                 failures.append({"candidate_id": cid, "error": "incomplete_checkpoint"})
+            elif delta["added"] or delta["removed"]:
+                metadata["dependencies_changed"] = True
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-            # Why: One lost checkpoint invalidates comparison, but not the remaining evidence.
             failures.append({"candidate_id": cid, "error": type(error).__name__})
 
 
@@ -231,6 +238,7 @@ def validate(paths):
             or str(path) != name
             or any(
                 part.startswith(".")
+                or part.lower() == "test"
                 or re.search(
                     r"(?i)(?:^|[._-])(?:private|hidden|tests|verifier|grader|credentials?|"
                     r"secrets?|tokens?|id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._-]|$)",

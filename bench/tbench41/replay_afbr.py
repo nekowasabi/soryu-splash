@@ -5,35 +5,24 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 
 from docker_exec import isolated
+from evaluation_plan import CACHE, PLAN, check_calibration, check_package
 from pi_local_agent import ROOT, Bridge
-
-CASES = {
-    "foodstuff-beta-activity__EWUyRZj": "app/results.txt",
-    "ks-solver-cpp__V57fczs": "app/solution.cpp",
-    "roy-polymorph-cn__VuBCGym": "results/TB3_Conf_Answers.csv",
-}
 
 
 def prepare(container, trial):
     task = trial.name.split("__")[0]
-    lock = json.loads((trial / "lock.json").read_text())["task"]
-    digest = lock["digest"].removeprefix("sha256:")
-    if lock["name"] != "terminal-bench/" + task or not re.fullmatch(
-        "[0-9a-f]{64}", digest
-    ):
-        raise ValueError("試行名または課題の版が不正です")
-    source = Path.home() / ".cache/harbor/tasks/packages/terminal-bench" / task / digest
+    pin = PLAN["pins"][task]
+    case = PLAN["calibration"][trial.name]
+    source = CACHE / task / pin["package_sha256"]
+    check_package(source, task, pin)
+    check_calibration(trial, case, pin, source)
     public = source / "environment"
-    inputs = [name for name in ("data", "oracle.hpp") if (public / name).exists()]
-    if not inputs:
-        raise ValueError("公開入力がありません")
     archive = subprocess.check_output(
-        ["tar", "-cf", "-", *inputs],
+        ["tar", "-cf", "-", "--", *case["inputs"]],
         cwd=public,
         env=dict(os.environ, COPYFILE_DISABLE="1"),
     )
@@ -154,11 +143,13 @@ def main():
         flush=True,
     )
     passed = []
-    for name, filename in CASES.items():
+    for name, case in PLAN["calibration"].items():
         trial = args.job.resolve() / name
         dest = output / (name + ".json")
         with isolated(image) as container:
-            passed.append(asyncio.run(replay(binary, container, trial, filename, dest)))
+            passed.append(
+                asyncio.run(replay(binary, container, trial, case["artifact"], dest))
+            )
     return 0 if all(passed) else 1
 
 

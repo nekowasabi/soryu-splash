@@ -144,13 +144,16 @@ def static_verifier(task, trial):
     ):
         return False
     artifacts = trial / "artifacts"
+    logs = artifacts / "logs/artifacts"
     manifest = json.loads((artifacts / "manifest.json").read_text())
     return (
         {entry["source"] for entry in manifest} == {*paths, "/logs/artifacts"}
         and all(
             entry["status"] == "ok" and not entry.get("service") for entry in manifest
         )
-        and not any((artifacts / "logs/artifacts").iterdir())
+        and logs.is_dir()
+        and logs.resolve() == artifacts.resolve() / "logs/artifacts"
+        and not any(logs.iterdir())
     )
 
 
@@ -223,7 +226,9 @@ def replay(trial, jobs):
     candidates = agent / "candidates"
     changed = verify_records(candidates, capture, events, ids)
     if changed and not static_verifier(task_config, trial):
-        raise ValueError("探索中に依存パッケージが変化しています")
+        raise ValueError(
+            "依存関係が変化し、独立した静的採点と空の /logs/artifacts を確認できません"
+        )
     verify_artifacts(trial, candidates / selected, paths)
     jobs.mkdir(mode=0o700, parents=True)
     rewards = {}

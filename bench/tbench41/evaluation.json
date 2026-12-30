@@ -1,0 +1,257 @@
+{
+  "dataset": "terminal-bench/terminal-bench@4.1.0",
+  "dataset_digest": "sha256:5881c1b1c74a96f07baef00a7c869e09802704bc0dc912c870e7acccc11440da",
+  "harbor": "0.28.0",
+  "seed": "afbr-40-v1",
+  "model": "local/glimmer_1_5",
+  "settings": {
+    "minutes": 30,
+    "effort": "xhigh",
+    "temperature": 0,
+    "extend_on_improvement": false,
+    "capture_candidates": true
+  },
+  "paired_order": [
+    [
+      "baseline",
+      "candidate"
+    ],
+    [
+      "candidate",
+      "baseline"
+    ]
+  ],
+  "adoption": {
+    "metric": "final_pass",
+    "group": "final",
+    "min_tasks": 8,
+    "minimum_gain": 0.05,
+    "confidence": 0.95,
+    "interval": "paired_exact_bonferroni",
+    "false_rejections": 0,
+    "require_practical_regression": true,
+    "allow_missing": false,
+    "allow_environment_change": false,
+    "allow_contamination": false
+  },
+  "other_used": [
+    "formal-crypto",
+    "react-lead-form",
+    "shadow-relay",
+    "telecom-entity-resolution",
+    "vllm-deepseek-streaming"
+  ],
+  "regression": [
+    "biped-contact-dynamics",
+    "foodstuff-beta-activity",
+    "freecad-platform-drawing",
+    "gsea-proteomics",
+    "ks-solver-cpp",
+    "roy-polymorph-cn",
+    "sound-change-cascade",
+    "vf2-speedup-networkx"
+  ],
+  "calibration": {
+    "foodstuff-beta-activity__EWUyRZj": {
+      "artifact": "app/results.txt",
+      "sha256": "f34aa700ab2b5621519b855a7e4e2b3a5af5d1bdbd1a280d5b424ead4711c3e5",
+      "inputs": {
+        "data/Sr-90_tables.pdf": "92621d84eeaefa762dd6aa9c8c71e47d444e1492adb0cf61f9ed741070cedd36",
+        "data/measurement data.xls": "99062d344247d4b5385e81cf9f3a03aa14f1bd6803147947183a34ef8d865dd0",
+        "data/sample.xls": "6e147735dba336e6c64238aa22a1f852288685b941edd568245aab7b4aef1375"
+      }
+    },
+    "ks-solver-cpp__V57fczs": {
+      "artifact": "app/solution.cpp",
+      "sha256": "ef02ca4cdc2f52ab69ba04195f5e48bd7363195561461ed209a61da932ad95d1",
+      "inputs": {
+        "oracle.hpp": "3cc32d2cec2af3f81a22a22e0d6561fca8c16e225002706378df0ce5fe4d5c27"
+      }
+    },
+    "roy-polymorph-cn__VuBCGym": {
+      "artifact": "results/TB3_Conf_Answers.csv",
+      "sha256": "2eec014ee42af597ef2fe0a709e32d41d5aa2332dc632bf51ee1c269ce7ffa13",
+      "inputs": {
+        "data/TB3_Conf_Properties.csv": "4587ddece2e4257082db449639a9820236a5526e3cc81f53dc7a2db7cc380220",
+        "data/conf1.mol": "3cff64f707a0fea72078f5c9d9e2de32e59efbc48925830906d6815239e9eb6d",
+        "data/conf10.mol": "cf90e67f7f5681fd52079fc2712e1963f9c19c5c75711d6c72bda14bc297dbe4",
+        "data/conf11.mol": "f04a8a17bd526ec279ebd80015b39b1a4dc9e4dc4d62dd4bf9642b90fb5d8ab1",
+        "data/conf12.mol": "d74189d36155ce3e0aca3ffaba534f8986bd362a84a9bd1c979743c12657f07d",
+        "data/conf2.mol": "22e9366aecc642e56a9d5b0e55e78d099e540cccf87cc27fd46b02e65a8b1b73",
+        "data/conf3.mol": "df487b0f475ccf724a9cd785f94000476dae81ed735a63b2d918490f5d146c22",
+        "data/conf4.mol": "386b685aefc591cc0791f43822f93d1049b5643f2ba1e32122bb2cb20ae5711e",
+        "data/conf5.mol": "4e7c56213382971540619bbf0fb86c9316c859eaf58f18e242aad60fbc541862",
+        "data/conf6.mol": "de89e08615518129c9bb3bf11b9074831e78759c2d745497d1208c70c38a42ba",
+        "data/conf7.mol": "bea7138f7c09689e11824a682e0bf64d333b21623b747a83c083649b2090dc2e",
+        "data/conf8.mol": "78cb535c0ccfe632d7270fdca3e14a06a52638c6e04ededd1c8bc0afef44cd94",
+        "data/conf9.mol": "b5c5085d8d2c768100b8f20b7e5c758ee606d85cc2ecc8efdd5c276f9f3d5d20"
+      }
+    }
+  },
+  "development": [
+    "wdm-design",
+    "hof-topology-interpenetration",
+    "freecad-impeller",
+    "cad-model",
+    "freecad-spring-clip"
+  ],
+  "final": [
+    "photonic-waveguide-routing",
+    "data-anonymization",
+    "distributed-dedup",
+    "fin-saccr-rwa",
+    "production-planning",
+    "layout-config-recreation2",
+    "cargo-flight-dispatch",
+    "ontology-kg-querying"
+  ],
+  "pins": {
+    "biped-contact-dynamics": {
+      "package_sha256": "559ced12fc4fd3221b427e156deed810b98158c270db7dd3416bc0d266ff6e79",
+      "instruction_sha256": "b5c365a66d988d2ab1eebbeb6820b1ed31da386594f856e6a741b0336671a64d",
+      "task_sha256": "0f3ac54553b42125248ab92f4b6714f81e8ab46a7abcf71ba1ebc61cd8619701",
+      "verifier_sha256": "6c135e272e9c8d0498a6481e8aed7e732d7413447faeff3a9000d116efef2ce2",
+      "environment_sha256": "c5c1646a4994b6fe7fd2d02978a4eac6c934f60071467258cfadc2abb7bd4e85"
+    },
+    "foodstuff-beta-activity": {
+      "package_sha256": "514596800045a3cff0b21e842c373aed21905ad97f441e150b9cfd8dbe124fdb",
+      "instruction_sha256": "c54a479f56a22ac3562f725f37b12a7e1640f43ae513ad796cc02ff683078cff",
+      "task_sha256": "dc70929ad804f44a5d7f2ad351affab84141cd68a36aecb6bfff64c57661b4eb",
+      "verifier_sha256": "4e2960b3431fc38b521f7f3565e50d979e1a541292e2477422586bc4f7f389f5",
+      "environment_sha256": "8eea06306850fbd76eb1b0d4d273d068c2a8f1bf0ec3be9b9a66df177098b7f9"
+    },
+    "freecad-platform-drawing": {
+      "package_sha256": "20ac3e2458c2253077dd89a17852bf46db4f753c203bf5d201bc842c42f8a860",
+      "instruction_sha256": "157b5310eca6c18db530692f1e1ec892bb59a6551f7829316a0daa85c2621717",
+      "task_sha256": "611a6959f25a12986e9885d360465b8ba32d56b619ade7349dfbff6a44ac0b6e",
+      "verifier_sha256": "85299124ed6f65f185bf3b39bfebe94bf0be935f92eef8223073e3bc0739d97c",
+      "environment_sha256": "d4a635532c8b6a5056a78241b4600572aded111e1f0841f44c3949ad632d0917"
+    },
+    "gsea-proteomics": {
+      "package_sha256": "e35f61b7e319fa7eaabaf52636dd2ec0b102bd16e69a13665d1c19d92b7b510e",
+      "instruction_sha256": "ecc0cfc999d9025673266a703a412cc0e151d1ae8a1df0f70183127cf265ccef",
+      "task_sha256": "91b343602612690a39703f2c42e8baa2725ca09d9fab948f3678a61af7dd3669",
+      "verifier_sha256": "43e108555adb2bc0a74a2a8c02b069829d5b06bf4149ea652dd967939709259a",
+      "environment_sha256": "e400f648619756dc7a25d7e47027e191ac5e3c83d46b0329cd3e4fb0f892e4da"
+    },
+    "ks-solver-cpp": {
+      "package_sha256": "91822b59bf137ea4da2ebfd2ce08989868c468f0f90ee3d912e8b9741d7c5be6",
+      "instruction_sha256": "46c5cac053107e94ed81b68aed0ffbf86661a3b97b19bc1f3424113f7a77d978",
+      "task_sha256": "78dd42337eb928824ac94551e818c56cc8aa4341d43aec7da66aeddc785ab20d",
+      "verifier_sha256": "6689cc4bf8defe89fd8b8a379dd8de238bb6f2bc59dc2ef79c118dc2c5702876",
+      "environment_sha256": "2d75cb189a75dd0794301ecd133df73a9c725e63b7a32d4f952e659efa3fe6d1"
+    },
+    "roy-polymorph-cn": {
+      "package_sha256": "358642adec89de562eb01a0e543d8da3bacf60d3fb591cef9eec7920830926be",
+      "instruction_sha256": "1b0eaec23c28cd8a2ca44cd75290d1d5d1bbb00f1e58724feb0cdb8ddf8e5cc8",
+      "task_sha256": "faca066de043c2e38290916fc788f412e2295e0b852780c404e260df93486fd9",
+      "verifier_sha256": "4606480cae2b2681421d1787c3b877f01a3328db44a4ab6488e2065244bbb052",
+      "environment_sha256": "ec42a0858ef13b6da622e83e8e8c39610acd28d0045a3e462406a9a65fb93d0e"
+    },
+    "sound-change-cascade": {
+      "package_sha256": "65d43e3fe13768e8983f31bf7b9d265d1a15c4d6a721e5cff469c39cbebf2367",
+      "instruction_sha256": "255f6563177da56dddd0d6958b8747e30d584bc46d1dcb746f30b74c09c4c68e",
+      "task_sha256": "67b29d62d92abf060fe697a44e638a9120a2dc53b46221a37ea6c8390cde5eda",
+      "verifier_sha256": "8980723c9498d52e56a1f6d934924bb9e294f657961f4b5e5c81ddb6921aacf0",
+      "environment_sha256": "95bd365954dfecf3cc661853b0576473a85cf8bdf44eb01af64995e7de6cecc0"
+    },
+    "vf2-speedup-networkx": {
+      "package_sha256": "180215f27a59c91af95176c47c9cd41a158b5709f75a62ab519482a90123b527",
+      "instruction_sha256": "3e85988fada1640edba0f8b519e24977bf2b7bf94059f9e127dd56086d3dff84",
+      "task_sha256": "5263a04b6cca6d10825464ee6ae21c56120ea20808b781f9ac888be2e27f332e",
+      "verifier_sha256": "a84e6fc87075ee3f62ff8479a1566731cc52b3231decca45b3c235c455b00ed4",
+      "environment_sha256": "b90a9278109552c04b9d3535690ecd3dda8f3372992df445f9d47412e85cc608"
+    },
+    "wdm-design": {
+      "package_sha256": "1cc948e21fdbd149b77d77d3a016dd1a395e87a08f0f89da4f8de74496a85f76",
+      "instruction_sha256": "4b8093a844d2b08e3b389a4666cd104f9de62dd5611e03a7cbded3285f2fbdbc",
+      "task_sha256": "35a417bc91e2bc6d445492c45835b27730a79abfd268e8961d054f36e5de3491",
+      "verifier_sha256": "154476d6f2e30109902699683fda3e59c21061f1dbbc585dea13dabde683ad90",
+      "environment_sha256": "090e85641eb60bea147c52323818b8ec3593f0c101ad8a67c1510d807d3b52b3"
+    },
+    "hof-topology-interpenetration": {
+      "package_sha256": "46353b47672f2ac6c7e3cbf66a9cddc78c92d63e6bf4c5ffe1baca67c1c08bd0",
+      "instruction_sha256": "7062db62ccf67d36c5c5204de5334164ad2dffafaab4b84428e0458b17c35954",
+      "task_sha256": "519e6c0d2ff64a995dd0b3fd579867de460e82d7e2b9d82895836ddc7c33454e",
+      "verifier_sha256": "cc54700dda4c50c330cc714b49143a8ee0e2f58999e5c24348f74f6582bf1b65",
+      "environment_sha256": "a758f32e5d39c06c65819d54622e0212c65f7a00191e32176612377cc3b97c1d"
+    },
+    "freecad-impeller": {
+      "package_sha256": "725192587745bd89c06c50fe2fc740a306e7d8eea21afabd846523d1840e255f",
+      "instruction_sha256": "2f0aebb2172e1530d5639fde3dbc1c41c8106c436eefdd799e510ab5e2c7a82f",
+      "task_sha256": "5fc9ae7c4cbcb845e17158c2076f1daba94e595e410b49761f4fa2b7f2c690a4",
+      "verifier_sha256": "703f22afc4d188d421a5fcb533754f54e1cee489c7c39ca1e4648bc814f0271f",
+      "environment_sha256": "c5d6eb0a4fedc066552f0ba3e6a941138c58cd9be89a15cab3111a8b1a89acc5"
+    },
+    "cad-model": {
+      "package_sha256": "75264fb8e309eda38c1f25c31d8757385caa944a9a44252d7ec59d448f5e7eae",
+      "instruction_sha256": "354d74507e75e1fc911753c25e6aae1acc26f70c0e85c95c08aabed37ae01bc7",
+      "task_sha256": "dd802a27e5a6860165f77533070927c6ee2cd2390468de84688f7f9c7e72d1e3",
+      "verifier_sha256": "c5d045b28777eb673d5eb550348af21ef7363654334b5fa8f1e69f4f7d7f674c",
+      "environment_sha256": "f1616e5e593fb1448d9d4a20df066bbdc0359e7fc9efe319443bb0ce4470ce50"
+    },
+    "freecad-spring-clip": {
+      "package_sha256": "e1fe21fc0c02c357b4462d23697cba247e069621b3800e6f173f02a4cde5d704",
+      "instruction_sha256": "5fbce9201a575f739f535dc5b18943e472e621da36a25b4fae9eca1d7c6d6029",
+      "task_sha256": "e7281227d29a69aec5565441617a08eb81970c6903fa5997cd35688d3feb644f",
+      "verifier_sha256": "a0a4349c70621be0273887890f1eac23328b936817e91d033bfe30190fca3e2f",
+      "environment_sha256": "a67106437e780babe174ee13dba7b0868fd8b9841beb6de87fa3b876375262dd"
+    },
+    "photonic-waveguide-routing": {
+      "package_sha256": "a4801300795de243b36566833ed1f6ea5bbbbeb9645db0c9ed91dde36bb9444c",
+      "instruction_sha256": "c36f08a18e128ab6f759b8544fdc8f914aa2ecd9bd8422a07c56ba4ee1ce6fce",
+      "task_sha256": "c6de3c38d487b686fd8442a0559a069dd168d79f23bc2670fd0c6b4c70b03439",
+      "verifier_sha256": "87b47707feea8c23a70b08d351abce34d012405c7f5431161c6d60c5d2721f13",
+      "environment_sha256": "386b814bc176ab28fc34475db94c323338d74cf81358aaac56ce9b38bae35816"
+    },
+    "data-anonymization": {
+      "package_sha256": "4f73e8a9125909be284c14c0b50a3f23a6f3dfa0685623af04715a6670b24072",
+      "instruction_sha256": "606354a0eb780f07618964ff3b7f7474301782cb0546e3ca422c468867519423",
+      "task_sha256": "40b4d249cf457d1992e88c33a46218e0796a455a25acfe846024342e5b6f0a2a",
+      "verifier_sha256": "ad9be4098e0f1874b9e8e80f484d86966f82046a712d7182992d20bdef28ac59",
+      "environment_sha256": "f4d058a0f9eb816bd0b49890761ac0d7b015d42fb8aa0888542e55cca3f7204e"
+    },
+    "distributed-dedup": {
+      "package_sha256": "3e0bac6d5050ca614eb365244ec6243cd429f13fbc214bf64d12696c68d197aa",
+      "instruction_sha256": "c466abed3f57377f1ee5aec6c7777f847cc9ae073364935470c83a4964a985d8",
+      "task_sha256": "dad5e431825be89e7cf617a4668b12cc4f575e638a5028dc1a0e24e7e2f10d3d",
+      "verifier_sha256": "bb645a78b55645e59f58383464f779ba467291e0b98a88927c3f9b0ba1628b68",
+      "environment_sha256": "ca54e9096fef00f0c910932f05d9deb8c460fea42ceec818d5426c0e707698a4"
+    },
+    "fin-saccr-rwa": {
+      "package_sha256": "38095e449bc3eccc2bdc0b61c0899f0d6dad547d3705951c054d9d65ba732e74",
+      "instruction_sha256": "6978bfebf8924457f1005b8e1bf1264007334b5f6741e116535416d8c2455b70",
+      "task_sha256": "24d8325785549f4666ad4f33b71848dac369e4ed4c71293553e830d3f04ce367",
+      "verifier_sha256": "57ef298bc312a6b0e2f8aaf31b27fee1b73912c3c04f9eaaa856088ffd0b75ec",
+      "environment_sha256": "99da0ead996b32412b132ecc59fee12d065d61c7d54738e1613cbd0b63f7e066"
+    },
+    "production-planning": {
+      "package_sha256": "7f7237a15a5a8a677a9ddee8d13e5c1576839f3a06202c45f745d1ffada447da",
+      "instruction_sha256": "27484dcd10cd4513faf70ad4c7e43fe1a94659bb360d35f4ac64fb1f0d60193d",
+      "task_sha256": "58639976e6e69b17b3a9b44885d963426710691cb2f201a4c531b5f630d51dde",
+      "verifier_sha256": "0f3eb5e7365486466759aa62585f87fb1b07ef59acede90cfafc572b9adc11a3",
+      "environment_sha256": "51110ff01e23ca0a0c96394f0d56dbc2e32c86569b6475f3c7a0a7641cedf828"
+    },
+    "layout-config-recreation2": {
+      "package_sha256": "b894daadcf180377a644232c646f4baf9b9045c957672bc76ed5607094e9fa56",
+      "instruction_sha256": "5f3b38e66383c0547c31f6f850651cbe20401ba422b20bfaf9655ceefd801ee0",
+      "task_sha256": "c899650d6c233c8b795e09f7e61b53e4f4884ecc8304556e0dede609362fe8e5",
+      "verifier_sha256": "af5a68e3c6b2e55aee08761211a3b6519618050a670d140a8282e3e36dd95350",
+      "environment_sha256": "94bae8fb705be000efe1ed75ac910dbbcc664f398bd7f0474e3cbe3a07b41f21"
+    },
+    "cargo-flight-dispatch": {
+      "package_sha256": "a5ee048cbb791bbebc7e71652f26faf4438bf86c9ca2f231a50ba859a7e423ed",
+      "instruction_sha256": "4c63f550eaee87595fb1b0d796f2af6ab4bb822960460a5092ba86f4fc677563",
+      "task_sha256": "3cc4675e66b808e88918ed0ac3a427bfb77793e98ea6f9f2ead8cb80dd440b98",
+      "verifier_sha256": "a9fbfd45edb180294b8a2f17b9c2bb04017e150df6999f9a92a5152c4cc4cfdf",
+      "environment_sha256": "1f78d169d5540528f327d437df1c595e478ad658760f9540d0aad3e83a136532"
+    },
+    "ontology-kg-querying": {
+      "package_sha256": "8e1da61bec7c4a35dce988fa59b300ce79699e8ffb602265cf06d7ec42a60988",
+      "instruction_sha256": "ced833957ce38c34e846bf87405059fd11f6504a20961a0d75a5a79d21a2cadb",
+      "task_sha256": "226e4295404bf88e4d3e183f02f56c94276b6f9957a039d2f0a69c6656847a92",
+      "verifier_sha256": "49d24520c6c588c3318c811c2b439ed23bdef78b04d469f22f51f28f52481a27",
+      "environment_sha256": "71f3185aec8caca90a082e0a172634d1aac44b3562d6e4f46be958374afaf5d1"
+    }
+  }
+}

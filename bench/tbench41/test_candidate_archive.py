@@ -127,7 +127,7 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
                 await restore(env, paths, directory)
             env.upload_file.assert_not_awaited()
 
-    async def collect_primary(self, root, checkpoint):
+    async def collect_primary(self, root, checkpoint, *, missing_end=False):
         from candidate_archive import collect, dependency_hash
 
         cid = str(uuid.uuid4())
@@ -148,6 +148,8 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             "elapsed_ms": 100,
         }
         phases = [start, {"phase": "gate"}, end] if checkpoint else [start, end]
+        if missing_end:
+            phases.pop()
         events = [
             {"kind": "solver", "data": {"candidate_id": cid, **data}} for data in phases
         ]
@@ -178,6 +180,15 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(record["checkpoint"])
             self.assertEqual(metadata["archive_errors"][0]["candidate_id"], cid)
 
+    async def test_terminated_process_does_not_lose_an_unchecked_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid, _, metadata = await self.collect_primary(root, None, missing_end=True)
+            self.assertEqual((root / cid / "0").read_bytes(), b"abc")
+            record = json.loads((root / cid / "manifest.json").read_text())
+            self.assertEqual(record["stop_reason"], "missing_end")
+            self.assertTrue(metadata["archive_errors"])
+
     async def test_replay_detects_transient_change_and_tampered_budget(self):
         from replay_candidates import verify_records
 
@@ -186,6 +197,7 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             cid, events, metadata = await self.collect_primary(root, str(uuid.uuid4()))
             self.assertFalse(metadata["archive_errors"])
             self.assertEqual(metadata["dependencies"], metadata["dependencies_after"])
+            self.assertTrue(metadata["dependencies_changed"])
             self.assertTrue(verify_records(root, metadata, events, [cid]))
             without_trial = metadata.copy()
             without_trial.pop("trial_id")
@@ -239,6 +251,9 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             }
             task = {"artifacts": ["/results/out.csv"], "verifier": verifier}
             self.assertTrue(static_verifier(task, trial))
+            published.rename(artifacts / "empty")
+            self.assertFalse(static_verifier(task, trial))
+            (artifacts / "empty").rename(published)
             self.assertFalse(
                 static_verifier(
                     task | {"verifier": verifier | {"environment_mode": "same"}}, trial

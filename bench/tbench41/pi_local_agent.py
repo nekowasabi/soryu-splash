@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 
 import candidate_archive
+from evaluation_plan import PLAN_SHA256
 from harbor.agents.base import BaseAgent
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -292,6 +293,8 @@ class SoryuAgent(BaseAgent):
     def __init__(self, *args, experiment=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.experiment = experiment or {}
+        if experiment is None and "SORYU_EFFORT" in os.environ:
+            self.experiment["effort"] = os.environ["SORYU_EFFORT"]
 
     @staticmethod
     def name():
@@ -322,6 +325,7 @@ class SoryuAgent(BaseAgent):
             bridge.baseline = await candidate_archive.packages(environment)
             metadata = {
                 "trial_id": str(self.context_id or uuid.uuid4()),
+                "evaluation_sha256": PLAN_SHA256,
                 "binary_sha256": hashlib.sha256(BINARY.read_bytes()).hexdigest(),
                 "image": image,
                 "dependencies": candidate_archive.dependency_hash(bridge.baseline),
@@ -383,8 +387,10 @@ class SoryuAgent(BaseAgent):
                             if capture:
                                 event["recorded_at"] = time.time()
                                 if event["kind"] in ("solver", "check_evidence"):
-                                    event["data"] = candidate_archive.solver_data(
-                                        event["data"]
+                                    event["data"] = (
+                                        candidate_archive.public_solver_data(
+                                            event["data"]
+                                        )
                                     )
                                 elif event["kind"] not in ("usage", "outcome"):
                                     continue
