@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import tempfile
@@ -46,6 +47,8 @@ class Bridge:
         self.used = False
         self.restoring = set()
         self.main_gate = asyncio.Lock()
+        self.baseline = None
+        self.changes = {}
 
     async def preflight(self):
         # Why: Exercise the checker's mounts without making a second copy of public inputs.
@@ -201,6 +204,23 @@ exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
                     result = await asyncio.wait_for(
                         self.environment.exec(wrap(command, limit)), limit + 6
                     )
+                if (
+                    self.baseline is not None
+                    and operation == "operation=checkpoint"
+                    and result.return_code == 0
+                ):
+                    # Why: candidate_end may arrive only after another candidate has been restored.
+                    key = body["command"].partition("\nkey=")[2].partition("\n")[0]
+                    try:
+                        current = await asyncio.wait_for(
+                            candidate_archive.packages(self.environment), 5
+                        )
+                    except (ValueError, TypeError, OSError, RuntimeError, TimeoutError):
+                        self.changes[key] = None
+                    else:
+                        self.changes[key] = candidate_archive.dependency_diff(
+                            self.baseline, current
+                        )
             finally:
                 if main:
                     self.main_gate.release()
@@ -290,18 +310,26 @@ class SoryuAgent(BaseAgent):
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         bridge = Bridge(environment)
         capture = self.experiment.get("capture_candidates", False)
-        ended = []
+        attempts = []
         if capture:
             if self.cwd != "/app":
                 raise ValueError("候補保存には /app を作業場所とする課題が必要です")
             paths = candidate_archive.artifact_paths(environment)
             candidate_archive.validate(paths)
+            image = environment.task_env_config.docker_image
+            if not re.fullmatch(r"[\w./:-]+(?:@sha256:[a-f0-9]{64})?", image or ""):
+                raise ValueError("実行イメージの識別子が不正です")
+            bridge.baseline = await candidate_archive.packages(environment)
             metadata = {
+                "trial_id": str(self.context_id or uuid.uuid4()),
                 "binary_sha256": hashlib.sha256(BINARY.read_bytes()).hexdigest(),
-                "image": environment.task_env_config.docker_image,
-                "dependencies": await candidate_archive.dependencies(environment),
+                "image": image,
+                "dependencies": candidate_archive.dependency_hash(bridge.baseline),
+                "task_sha256": hashlib.sha256(
+                    (environment.environment_dir.parent / "task.toml").read_bytes()
+                ).hexdigest(),
                 "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
-                "settings": self.experiment,
+                "settings": candidate_archive.capture_settings(self.experiment),
                 "started_at": time.time(),
             }
             (self.logs_dir / "capture.json").write_text(json.dumps(metadata))
@@ -322,7 +350,7 @@ class SoryuAgent(BaseAgent):
                     cwd=work,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=err,
+                    stderr=asyncio.subprocess.DEVNULL if capture else err,
                     limit=4 * 1024 * 1024,
                     env={
                         "SORYU_SPLASH_SOCKET": os.environ["SORYU_SPLASH_SOCKET"],
@@ -354,6 +382,12 @@ class SoryuAgent(BaseAgent):
                             event = json.loads(line)
                             if capture:
                                 event["recorded_at"] = time.time()
+                                if event["kind"] in ("solver", "check_evidence"):
+                                    event["data"] = candidate_archive.solver_data(
+                                        event["data"]
+                                    )
+                                elif event["kind"] not in ("usage", "outcome"):
+                                    continue
                             if event["kind"] == "usage":
                                 row = usage(event)
                                 calls.append(row)
@@ -368,9 +402,10 @@ class SoryuAgent(BaseAgent):
                                 if (
                                     capture
                                     and event["kind"] == "solver"
-                                    and event["data"]["phase"] == "candidate_end"
+                                    and event["data"]["phase"]
+                                    in ("candidate_start", "gate", "candidate_end")
                                 ):
-                                    ended.append(event["data"])
+                                    attempts.append(event)
                                 print(json.dumps(event), file=events, flush=True)
                     code = await proc.wait()
                     if (code, status) not in (
@@ -392,37 +427,13 @@ class SoryuAgent(BaseAgent):
                     await asyncio.gather(*pending, return_exceptions=True)
                     if capture:
                         metadata["generation_finished_at"] = time.time()
-                        failures = []
-                        for data in ended:
-                            try:
-                                cid = str(uuid.UUID(data["candidate_id"]))
-                                if not data.get("checkpoint"):
-                                    raise ValueError("no checkpoint")
-                                await candidate_archive.save(
-                                    environment,
-                                    bridge.store,
-                                    data["checkpoint"],
-                                    paths,
-                                    self.logs_dir / "candidates" / cid,
-                                )
-                            except (
-                                OSError,
-                                ValueError,
-                                RuntimeError,
-                                KeyError,
-                                TypeError,
-                            ) as error:
-                                # Why: One lost checkpoint invalidates comparison, but not the remaining evidence.
-                                failures.append(
-                                    {
-                                        "candidate_id": data.get("candidate_id"),
-                                        "error": type(error).__name__,
-                                    }
-                                )
-                        metadata[
-                            "dependencies_after"
-                        ] = await candidate_archive.dependencies(environment)
-                        metadata["archive_errors"] = failures
+                        await candidate_archive.collect(
+                            bridge,
+                            paths,
+                            self.logs_dir / "candidates",
+                            attempts,
+                            metadata,
+                        )
                         metadata["archive_finished_at"] = time.time()
                         (self.logs_dir / "capture.json").write_text(
                             json.dumps(metadata)

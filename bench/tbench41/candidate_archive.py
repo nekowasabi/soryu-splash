@@ -7,6 +7,7 @@ import re
 import shlex
 import tomllib
 import uuid
+from collections import Counter
 from pathlib import PurePosixPath
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -33,16 +34,178 @@ else:
 """
 
 
-async def dependencies(environment):
+async def packages(environment):
     command = """python3 -IB - <<'PYTHON'
-import hashlib, importlib.metadata, json
+import importlib.metadata, json
 packages = sorted((item.metadata.get('Name') or '', item.version or '') for item in importlib.metadata.distributions())
-print(hashlib.sha256(json.dumps(packages).encode()).hexdigest())
+print(json.dumps(packages))
 PYTHON"""
     result = await environment.exec(command)
-    if result.return_code or not re.fullmatch("[a-f0-9]{64}", result.stdout.strip()):
+    if result.return_code:
         raise ValueError("依存パッケージを照合できません")
-    return result.stdout.strip()
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list):
+        raise TypeError("依存パッケージの一覧が不正です")
+    for row in rows:
+        if (
+            not isinstance(row, list)
+            or len(row) != 2
+            or not all(isinstance(item, str) for item in row)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", row[0])
+            or not re.fullmatch(r"[0-9][a-zA-Z0-9_.+!-]{0,127}", row[1])
+        ):
+            raise ValueError("依存パッケージの名前または版が不正です")
+    return sorted(map(tuple, rows))
+
+
+def dependency_hash(rows):
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def dependency_diff(before, after):
+    old, new = Counter(before), Counter(after)
+    return {
+        "added": sorted((new - old).elements()),
+        "removed": sorted((old - new).elements()),
+    }
+
+
+def capture_settings(experiment):
+    fields = {
+        "minutes",
+        "temperature",
+        "extend_on_improvement",
+        "thinking_token_budget",
+        "turn_multiplier",
+        "single_track",
+        "capture_candidates",
+        "retry_unverified",
+        "deeper_summary",
+        "stagnation_wider_once",
+    }
+    values = {
+        key: value
+        for key, value in experiment.items()
+        if key in fields and (value is None or type(value) in (int, bool))
+    }
+    if experiment.get("effort") in ("high", "xhigh"):
+        values["effort"] = experiment["effort"]
+    return values
+
+
+def solver_data(data):
+    # Why: Free-form diagnostics and generated checks can include private input.
+    fields = (
+        "phase",
+        "candidate_id",
+        "parent_id",
+        "mode",
+        "checkpoint",
+        "disposition",
+        "stop_reason",
+        "status",
+        "elapsed_ms",
+        "max_turns",
+        "remaining_ms",
+        "max_tokens",
+        "thinking_token_budget",
+        "hard_failures",
+        "verified",
+        "warm",
+        "deterministic",
+        "v0_tokens",
+        "cached_tokens",
+        "prompt_ms",
+        "episode_turn",
+        "turns_left",
+        "seconds_left",
+        "conclusive",
+    )
+    record = {key: data[key] for key in fields if key in data}
+    if "verdict" in data:
+        record["verdict"] = {
+            "checks": [
+                {"inconclusive": check.get("inconclusive"), "code": check.get("code")}
+                for check in data["verdict"].get("checks", [])
+            ]
+        }
+    return record
+
+
+def candidate_records(events):
+    records = {}
+    for event in events:
+        if event["kind"] != "solver":
+            continue
+        data = event["data"]
+        cid = data.get("candidate_id")
+        if data["phase"] == "candidate_start":
+            records[cid] = {
+                "candidate_id": cid,
+                "parent_id": data["parent_id"],
+                "mode": data["mode"],
+                "budget": {
+                    key: data[key]
+                    for key in (
+                        "max_turns",
+                        "remaining_ms",
+                        "max_tokens",
+                        "thinking_token_budget",
+                    )
+                },
+                "gate_count": 0,
+            }
+        elif data["phase"] == "gate":
+            records[cid]["gate_count"] += 1
+        elif data["phase"] == "candidate_end":
+            records[cid].update(
+                {
+                    key: data[key]
+                    for key in (
+                        "checkpoint",
+                        "stop_reason",
+                        "elapsed_ms",
+                        "disposition",
+                    )
+                }
+            )
+    return records
+
+
+async def collect(bridge, paths, directory, events, metadata):
+    records = candidate_records(events)
+    failures = metadata["archive_errors"] = []
+    manifests = metadata["manifests"] = {}
+    try:
+        after = await packages(bridge.environment)
+        metadata["dependencies_after"] = dependency_hash(after)
+    except (OSError, TypeError, ValueError, RuntimeError, TimeoutError) as error:
+        after = None
+        failures.append({"error": type(error).__name__})
+    for cid, record in records.items():
+        try:
+            if str(uuid.UUID(cid)) != cid:
+                raise ValueError("候補IDが不正です")
+            key = record["checkpoint"]
+            delta = bridge.changes.get(key)
+            if key is None:
+                if len(records) != 1:
+                    raise ValueError("分岐後の作業場所は復元元に使えません")
+                if after is not None:
+                    delta = dependency_diff(bridge.baseline, after)
+            record.update(trial_id=metadata["trial_id"], dependency_diff=delta)
+            dest = directory / cid
+            await save(
+                bridge.environment, bridge.store, key, paths, dest, record=record
+            )
+            manifests[cid] = hashlib.sha256(
+                (dest / "manifest.json").read_bytes()
+            ).hexdigest()
+            if key is None or delta is None:
+                failures.append({"candidate_id": cid, "error": "incomplete_checkpoint"})
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            # Why: One lost checkpoint invalidates comparison, but not the remaining evidence.
+            failures.append({"candidate_id": cid, "error": type(error).__name__})
 
 
 def artifact_paths(environment):
@@ -52,7 +215,12 @@ def artifact_paths(environment):
 
 
 def validate(paths):
-    if not isinstance(paths, list) or not paths or len(set(paths)) != len(paths):
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or not all(isinstance(name, str) for name in paths)
+        or len(set(paths)) != len(paths)
+    ):
         raise ValueError("提出ファイルの一覧が不正です")
     for name in paths:
         path = PurePosixPath(name)
@@ -61,28 +229,49 @@ def validate(paths):
             or path.parts[0] != "/"
             or path.parts[1] not in ("app", "results")
             or str(path) != name
-            or any(part.startswith(".") for part in path.parts)
-            or path.suffix in (".key", ".pem")
-            or path.name in ("id_rsa", "id_ed25519", "credentials")
+            or any(
+                part.startswith(".")
+                or re.search(
+                    r"(?i)(?:^|[._-])(?:private|hidden|tests?|verifier|grader|credentials?|"
+                    r"secrets?|tokens?|id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._-]|$)",
+                    part,
+                )
+                for part in path.parts
+            )
+            or path.suffix.lower() in (".key", ".pem", ".p12", ".pfx")
+            or not name.isprintable()
         ):
             raise ValueError("保存対象は公開された提出ファイルに限ります")
 
 
-async def save(environment, store, checkpoint, paths, directory):
+async def save(environment, store, checkpoint, paths, directory, *, record=None):
     validate(paths)
     root = PurePosixPath("/tmp/.soryu-ws") / str(uuid.UUID(PurePosixPath(store).name))
     if str(root) != store:
         raise ValueError("保存領域が不正です")
-    root /= str(uuid.UUID(checkpoint))
-    ready = await environment.exec(f"test -f {root}/ready && test -d {root}/work")
-    if ready.return_code:
-        raise ValueError("チェックポイントが完成していません")
+    if checkpoint is None:
+        if (
+            not record
+            or record["mode"] != "Primary"
+            or record["gate_count"]
+            or record["disposition"] not in ("unverified", "interrupted")
+        ):
+            raise ValueError("保存状態がありません")
+    else:
+        root /= str(uuid.UUID(checkpoint))
+        ready = await environment.exec(f"test -f {root}/ready && test -d {root}/work")
+        if ready.return_code:
+            raise ValueError("チェックポイントが完成していません")
     directory.mkdir(mode=0o700, parents=True)
     entries = {}
     remaining = MAX_BYTES
     for i, name in enumerate(paths):
         _, prefix, *parts = PurePosixPath(name).parts
-        source = root.joinpath("work" if prefix == "app" else "results", *parts)
+        source = (
+            name
+            if checkpoint is None
+            else root.joinpath("work" if prefix == "app" else "results", *parts)
+        )
         command = shlex.join(
             ["python3", "-ISB", "-c", COLLECT, str(source), str(remaining)]
         )
@@ -99,6 +288,13 @@ async def save(environment, store, checkpoint, paths, directory):
         if not re.fullmatch("[0-7]{3}", mode):
             raise ValueError("提出物の権限が不正です")
         data = base64.b64decode(payload, validate=True)
+        if re.search(
+            rb"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+            rb"\bBearer[ \t]+[a-z0-9._~+/=-]+|"
+            rb"""(?:access_token|api[_-]?key|password|client_secret|\btoken|\bsecret)["']?\s*[:=]\s*["']?[^\s"']+""",
+            data,
+        ):
+            raise ValueError("提出物に認証情報が含まれる可能性があります")
         remaining -= len(data)
         if remaining < 0:
             raise ValueError("提出物の容量上限を超えました")
@@ -109,7 +305,7 @@ async def save(environment, store, checkpoint, paths, directory):
             "size": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         }
-    manifest = {"checkpoint": checkpoint, "files": entries}
+    manifest = {**(record or {}), "checkpoint": checkpoint, "files": entries}
     (directory / "manifest.json").write_text(json.dumps(manifest))
     return manifest
 
