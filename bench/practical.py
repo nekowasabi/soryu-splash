@@ -34,7 +34,7 @@ def options(argv=None, *, probe=False):
     target.add_argument("--port", type=int)
     parser.add_argument("--model", default="glimmer_1_5")
     parser.add_argument(
-        "--effort", choices=["low", "medium", "high", "xhigh"], default="high"
+        "--effort", choices=["low", "medium", "high", "xhigh"], default="xhigh"
     )
     parser.add_argument("--stream", action="store_true")
     parser.add_argument(

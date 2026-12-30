@@ -191,7 +191,7 @@ fn trial_settings_keep_the_baseline_and_control_only_the_requested_factors() -> 
     let trial: Trial = serde_json::from_value(data.clone())?;
     let (minutes, sampling) = trial.settings()?;
     assert_eq!(minutes, 30);
-    assert_eq!(trial.effort, Effort::High);
+    assert_eq!(trial.effort, Effort::XHigh);
     assert!(!trial.extend_on_improvement);
     assert_eq!(
         serde_json::to_value(sampling)?,

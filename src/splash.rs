@@ -1,6 +1,6 @@
 use crate::{
     stream_guard::{InvalidRequestError, Reply, StreamGuard, Trip},
-    types::TurnEnvelope,
+    types::{Effort, TurnEnvelope},
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
@@ -312,7 +312,8 @@ fn prepare(body: &mut Value, turn: &TurnEnvelope) -> Result<()> {
     body["stream_options"] = json!({"include_usage":true});
     let obj = body.as_object_mut().context("expected request")?;
     obj.entry("model").or_insert(json!("glimmer_1_5"));
-    obj.entry("reasoning_effort").or_insert(json!("high"));
+    obj.entry("reasoning_effort")
+        .or_insert_with(|| json!(Effort::default()));
     obj.entry("temperature").or_insert(json!(0));
     let max = obj
         .entry("max_tokens")

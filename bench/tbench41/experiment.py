@@ -17,7 +17,7 @@ def settings(env):
     turns = choice("SORYU_TURN_MULTIPLIER", ("1", "2"), "1")
     trial = {
         "minutes": int(minutes) if minutes else None,
-        "effort": choice("SORYU_EFFORT", ("high", "xhigh"), "high"),
+        "effort": choice("SORYU_EFFORT", ("high", "xhigh"), "xhigh"),
         "temperature": int(float(temperature)) if temperature else None,
         "extend_on_improvement": choice("SORYU_EXTEND", ("0", "1"), "0") == "1",
     }

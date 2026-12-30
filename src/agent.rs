@@ -66,7 +66,7 @@ impl History {
             salt,
             messages,
             version: HistoryVersion(0),
-            effort: Effort::High,
+            effort: Effort::default(),
             priority: Priority::Normal,
             reasoning: ReasoningPolicy::default(),
             require_verification: true,

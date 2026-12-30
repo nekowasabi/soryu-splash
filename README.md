@@ -144,7 +144,7 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 
 `require_verification=true` を明示すると、読み取り専用の依頼にも検証を要求する。検証成功後に回答を確定する直前にも作業ツリーの変化を調べる追加照合を行う。通常の CLI では、他の依頼の独立した変更を妨げないため、この追加照合は行わない。
 
-`--effort` は `low`、`medium`、`high`（既定）、`xhigh`。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
+`--effort` は `low`、`medium`、`high`、`xhigh`（既定）。`--reasoning` は `keep_recent_reasoning`（既定）または `lean`。同じリポジトリの許可された作業ツリーでは共通先頭を再利用できる。推論は1レーン。子・ツールを待つ間は他のターンに譲る。
 
 `--priority` は `foreground`、`normal`、`background` から選ぶ。新しい通常の対話では `foreground` が既定で、実行中の `background` の推論に一度だけ割り込める。先行処理を待たせたくないときは `soryu --priority normal` を使う。`-p`、`--mode json`、標準入力からの一括実行と API の既定は `normal`。`--resume` では作成時の優先度を維持する。
 
@@ -154,7 +154,7 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 
 履歴は 190,000 トークン以上、または 64,000 トークン以上かつ直近8ターンの入力処理時間の割合が25%を超えたときに再構成する。その前に引き継ぎ要約（結論・変更ファイル・棄却した仮説・記録番号）を作り、作れなければ要約なしで再構成して前回のメモを残す。`--mode json` の `memory_rebuild` イベントで `reason` と `handoff` の結果を確認できる。
 
-[旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `high` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
+[旧中継の測定](docs/evidence/stage1.md#実務-14-問)で使った `xhigh`・思考上限 24,576 は [#7](https://github.com/nekowasabi/soryu-splash/pull/7) 当時の設定。Rust 版の既定は `xhigh` で、出力枠 16,384 のうち思考には最大 12,288 を使う。
 
 ## スキルと子タスク
 
@@ -202,7 +202,7 @@ SORYU_EFFORT=xhigh SORYU_TEMPERATURE=1.0 SORYU_TRIAL_MINUTES=60 SORYU_EXTEND=1 \
 
 | 環境変数 | 指定できる値 | 省略時 |
 |---|---|---|
-| `SORYU_EFFORT` | `high`、`xhigh` | `high` |
+| `SORYU_EFFORT` | `high`、`xhigh` | `xhigh` |
 | `SORYU_TEMPERATURE` | `0`、`1`、`1.0`。指定時は両条件で `top_p=0.95`、`top_k=64` | 温度0、`top_p=1`、`top_k=0` |
 | `SORYU_TRIAL_MINUTES` | `15`、`30`、`60`、`120` | soryu は30分枠。Harbor は課題の既定期限を使用 |
 | `SORYU_THINKING_BUDGET` | `12288`、`24576`。回答用に4,096を加えた総出力枠を確保 | `12288` |
@@ -214,7 +214,7 @@ SORYU_EFFORT=xhigh SORYU_TEMPERATURE=1.0 SORYU_TRIAL_MINUTES=60 SORYU_EXTEND=1 \
 | `SORYU_DEEPER_SUMMARY` | `1` で `Deeper` に親の確認結果と提出状況を渡す | `0` |
 | `SORYU_STAGNATION_WIDER_ONCE` | `1` で、計画消費後に実測値が停滞して時間が残っていれば `Wider` を1回追加する | `0` |
 
-推論強度と温度は主候補と分岐候補に適用する。計画生成は `high`、温度1、反証器は `high`、温度0で固定する。再開時は同じ条件を指定する。条件を変えるときはジョブ名も変える。
+推論強度は主候補・分岐候補・計画生成・反証器に共通で適用する。温度は主候補と分岐候補に適用し、計画生成は1、反証器は0で固定する。再開時は同じ条件を指定する。条件を変えるときはジョブ名も変える。
 
 思考予算とターン数の効果は別々のジョブで比べる。いずれも計画生成と反証器には適用しない。`bench/tbench41/report.py JOB --cuts` の `candidate_thinking_capped / candidate_requests` は候補生成の思考上限到達率を示す。`candidate_turn_limits / candidate_stops_recorded` は終了理由が記録された候補のうちターン上限で止まった割合を示す。分母が0なら判定できない。
 

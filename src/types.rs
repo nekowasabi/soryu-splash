@@ -59,8 +59,8 @@ impl Sampling {
 pub enum Effort {
     Low,
     Medium,
-    #[default]
     High,
+    #[default]
     XHigh,
 }
 
@@ -195,6 +195,6 @@ mod tests {
             [q.pop(), q.pop(), q.pop()],
             [Some(Foreground), Some(Normal), Some(Background)]
         );
-        assert_eq!(Effort::default(), Effort::High);
+        assert_eq!(Effort::default(), Effort::XHigh);
     }
 }

@@ -800,7 +800,7 @@ async fn completion(
     .to_string();
     body["cache_salt"] = salt.clone().into();
     if body["reasoning_effort"].is_null() {
-        body["reasoning_effort"] = "high".into();
+        body["reasoning_effort"] = json!(Effort::default());
     }
     let priority = if body["priority"].is_null() {
         Priority::Normal

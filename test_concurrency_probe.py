@@ -34,6 +34,7 @@ class ProbeTest(unittest.TestCase):
             "--max-cache-disk": "0",
             "--kv-format": "bf16",
             "--verify-rows": "all",
+            "--default-reasoning-effort": "xhigh",
             "--served-model-name": "glimmer_1_5",
         }.items():
             self.assertEqual(argv[argv.index(flag) + 1], value)

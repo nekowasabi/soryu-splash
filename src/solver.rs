@@ -2,7 +2,7 @@ use crate::{
     agent::{Agent, Episode, Outcome, Session, Snapshot, Status},
     splash::{InferenceBackend, Observer, emit},
     tools::{self, ToolExecutor, ToolOutput, TransactionalWorkspace, WsCheckpointId},
-    types::{Effort, Sampling, SessionId, TurnEnvelope},
+    types::{Sampling, SessionId, TurnEnvelope},
     vcm,
 };
 use anyhow::{Context, Result, ensure};
@@ -359,7 +359,6 @@ fn fork(snapshot: &Snapshot, review: Option<Review>) -> Result<Session> {
     child.history.require_verification = review.is_none();
     if let Some(role) = review {
         let plan = role == Review::Plan;
-        child.history.effort = Effort::High;
         child.history.sampling = Sampling {
             temperature: Some(if plan { 1. } else { 0. }),
             top_p: Some(if plan { 0.95 } else { 1. }),

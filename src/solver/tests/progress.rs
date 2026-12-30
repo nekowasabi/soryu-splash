@@ -227,8 +227,8 @@ async fn missing_output_continues_once_when_the_planner_returns_invalid_json() -
         settings,
         [
             json!(["xhigh", 1., 0.95, 64, 24576, 28672]),
-            json!(["high", 0., 1., 0, 1536, 4096]),
-            json!(["high", 1., 0.95, 64, 1536, 4096]),
+            json!(["xhigh", 0., 1., 0, 1536, 4096]),
+            json!(["xhigh", 1., 0.95, 64, 1536, 4096]),
             json!(["xhigh", 1., 0.95, 64, 24576, 28672]),
         ]
     );
