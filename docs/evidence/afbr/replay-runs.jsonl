@@ -1,0 +1,24 @@
+{"run": 1, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 1888, "v0": 1906, "prompt_ms": 258.591, "gate_rejected": true, "error": null, "validated_counterexample": false}
+{"run": 1, "trial": "ks-solver-cpp__V57fczs", "cached": null, "v0": null, "prompt_ms": null, "gate_rejected": null, "error": 101, "validated_counterexample": false}
+{"run": 1, "trial": "roy-polymorph-cn__VuBCGym", "cached": null, "v0": null, "prompt_ms": null, "gate_rejected": null, "error": 101, "validated_counterexample": false}
+{"run": 2, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 1888, "v0": 1906, "prompt_ms": 127.709, "gate_rejected": null, "error": "incomplete review", "validated_counterexample": false}
+{"run": 2, "trial": "ks-solver-cpp__V57fczs", "cached": 2528, "v0": 2560, "prompt_ms": 146.075, "gate_rejected": null, "error": "trailing characters at line 1 column 17559", "validated_counterexample": false}
+{"run": 2, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2016, "v0": 2025, "prompt_ms": 118.464, "gate_rejected": null, "error": "incomplete review", "validated_counterexample": false}
+{"run": 3, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 2144, "v0": 2154, "prompt_ms": 59.742, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 3, "trial": "ks-solver-cpp__V57fczs", "cached": 2784, "v0": 2808, "prompt_ms": 73.377, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 3, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2240, "v0": 2273, "prompt_ms": 89.594, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 4, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 2336, "v0": 2358, "prompt_ms": 73.689, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 4, "trial": "ks-solver-cpp__V57fczs", "cached": 3072, "v0": 3087, "prompt_ms": 72.392, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 4, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2432, "v0": 2465, "prompt_ms": 91.427, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 5, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 2464, "v0": 2492, "prompt_ms": 74.087, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 5, "trial": "ks-solver-cpp__V57fczs", "cached": 3200, "v0": 3221, "prompt_ms": 73.526, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 5, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2592, "v0": 2599, "prompt_ms": 60.078, "gate_rejected": false, "error": null, "validated_counterexample": false}
+{"run": 6, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 2560, "v0": 2569, "prompt_ms": 58.929, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 6, "trial": "ks-solver-cpp__V57fczs", "cached": 3296, "v0": 3298, "prompt_ms": 59.512, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 6, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2656, "v0": 2676, "prompt_ms": 72.707, "gate_rejected": false, "conclusive": true, "error": null, "validated_counterexample": false}
+{"run": 7, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 2560, "v0": 2569, "prompt_ms": 59.824, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 7, "trial": "ks-solver-cpp__V57fczs", "cached": 3296, "v0": 3298, "prompt_ms": 59.548, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 7, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2656, "v0": 2676, "prompt_ms": 74.019, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 8, "trial": "foodstuff-beta-activity__EWUyRZj", "cached": 2560, "v0": 2569, "prompt_ms": 59.676, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 8, "trial": "ks-solver-cpp__V57fczs", "cached": 3296, "v0": 3298, "prompt_ms": 58.978, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}
+{"run": 8, "trial": "roy-polymorph-cn__VuBCGym", "cached": 2656, "v0": 2676, "prompt_ms": 73.478, "gate_rejected": false, "conclusive": false, "error": null, "validated_counterexample": false}

@@ -506,7 +506,10 @@ async fn drive(
     }
     let first = h.messages.len() == 1;
     let project = if first || req.content.trim_start().starts_with('/') {
-        e.tools.local.catalog().await?
+        tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+            catalog = e.tools.local.catalog() => catalog?,
+        }
     } else {
         Catalog::default()
     };
@@ -540,11 +543,10 @@ async fn drive(
         }),
         _ => Cow::Borrowed(&req.content),
     };
-    let expanded = e
-        .tools
-        .local
-        .prompt(&s.global, &project, &prompt_content)
-        .await?;
+    let expanded = tokio::select! {
+        _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+        prompt = e.tools.local.prompt(&s.global, &project, &prompt_content) => prompt?,
+    };
     let text = if first {
         format!(
             "Working directory: {}\nProject skills:\n{}\n{}",
@@ -567,11 +569,7 @@ async fn drive(
         pending: AsyncMutex::new(Default::default()),
     };
     let result = match kind {
-        DriveKind::Arena(sampling, task) => {
-            workers
-                .group_with_override("arena", &task, Some(sampling))
-                .await
-        }
+        DriveKind::Arena(sampling, task) => workers.arena(&task, sampling).await,
         DriveKind::Interrogate(task) => workers.group("interrogate", &task).await,
         DriveKind::Normal => {
             s.agent

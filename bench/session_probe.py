@@ -139,7 +139,7 @@ def groups(root):
         ),
         (
             "arena",
-            3,
+            1,
             "Write candidate.py containing def score(x): return 2*x+1 and verify score(0)==1 with Python. Keep all existing files intact.",
         ),
     ]:
@@ -159,23 +159,32 @@ def groups(root):
                 assert (child / "candidate.py").is_file()
                 assert "単一ベンダー" in events[-1]["data"]["text"]
         assert state() == original and not (root / "candidate.py").exists()
-        firsts = [
-            next(
-                e["data"]["usage"]
+        if name == "arena":
+            fork = next(
+                e["data"]
                 for e in events
-                if e["type"] == "usage" and e["id"] == child["id"]
+                if e["type"] == "solver" and e["data"]["phase"] == "falsifier_usage"
             )
-            for child in starts
-        ]
-        assert all(c["prompt_tokens_details"]["cached_tokens"] > 0 for c in firsts)
+            first_input = [fork["v0_tokens"]]
+            first_cached = [fork["cached_tokens"]]
+        else:
+            firsts = [
+                next(
+                    e["data"]["usage"]
+                    for e in events
+                    if e["type"] == "usage" and e["id"] == child["id"]
+                )
+                for child in starts
+            ]
+            first_input = [c["prompt_tokens"] for c in firsts]
+            first_cached = [c["prompt_tokens_details"]["cached_tokens"] for c in firsts]
+        assert all(n > 0 for n in first_cached)
         print(
             json.dumps(
                 {
                     "group": name,
-                    "child_first_input": [c["prompt_tokens"] for c in firsts],
-                    "child_first_cached": [
-                        c["prompt_tokens_details"]["cached_tokens"] for c in firsts
-                    ],
+                    "first_input": first_input,
+                    "first_cached": first_cached,
                     "copied": count,
                     "complete": len(finished),
                     "parent_unchanged": True,

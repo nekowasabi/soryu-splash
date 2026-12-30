@@ -1,4 +1,7 @@
-use crate::tools::{CAP, ToolExecutor, ToolOutput, arg, bash_script, edited, lines, seconds};
+use crate::tools::{
+    CAP, ToolExecutor, ToolOutput, TransactionalWorkspace, WsCheckpointId, arg, bash_script,
+    edited, lines, seconds, workspace,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -13,6 +16,7 @@ pub struct HarborBridgeExecutor {
     port: u16,
     token: String,
     gate: Mutex<()>,
+    isolated: Option<uuid::Uuid>,
 }
 
 fn quote(s: &str) -> String {
@@ -31,9 +35,13 @@ impl HarborBridgeExecutor {
             port,
             token,
             gate: Mutex::new(()),
+            isolated: None,
         })
     }
     async fn remote(&self, command: &str, limit: u64) -> Result<ToolOutput> {
+        self.request(command, limit, false).await
+    }
+    async fn request(&self, command: &str, limit: u64, transaction: bool) -> Result<ToolOutput> {
         let io = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
             .await
             .context("Harbor bridge unavailable")?;
@@ -41,7 +49,7 @@ impl HarborBridgeExecutor {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let body = json!({"command":command,"bash":true,"timeout":limit});
+        let body = json!({"command":command,"bash":true,"timeout":limit, "transaction":transaction,"isolated":self.isolated.map(|id|id.to_string())});
         let request = Request::post("/tool")
             .header("Host", "127.0.0.1")
             .header("Connection", "close")
@@ -129,6 +137,20 @@ impl HarborBridgeExecutor {
     }
 }
 
+impl Drop for HarborBridgeExecutor {
+    fn drop(&mut self) {
+        if let Some(id) = self.isolated
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Ok(bridge) = Self::new(self.port, self.token.clone())
+        {
+            runtime.spawn(async move {
+                let cleanup = format!(r#"rm -rf -- "$store/iso-{id}""#);
+                let _ = timeout(Duration::from_secs(15), bridge.request(&cleanup, 10, true)).await;
+            });
+        }
+    }
+}
+
 impl ToolExecutor for HarborBridgeExecutor {
     async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         let _guard = self.gate.lock().await;
@@ -139,6 +161,94 @@ impl ToolExecutor for HarborBridgeExecutor {
     }
 }
 
+impl HarborBridgeExecutor {
+    async fn transaction(
+        &self,
+        operation: &str,
+        id: &WsCheckpointId,
+        parameters: &str,
+    ) -> Result<String> {
+        let command = format!(
+            "operation={operation}\nkey={}\n{parameters}\n{}",
+            id.key()?,
+            workspace::TRANSACTION
+        );
+        let out = timeout(Duration::from_secs(128), self.request(&command, 120, true)).await??;
+        ensure!(
+            out.code == 0,
+            "workspace {operation} failed: {} {}",
+            out.stderr,
+            out.stdout
+        );
+        Ok(out.stdout)
+    }
+}
+
+impl TransactionalWorkspace for HarborBridgeExecutor {
+    type Isolated = Self;
+    async fn checkpoint(&self) -> Result<WsCheckpointId> {
+        let _guard = self.gate.lock().await;
+        let id = WsCheckpointId::new();
+        self.transaction("checkpoint", &id, "").await?;
+        Ok(id)
+    }
+    async fn restore(&self, id: &WsCheckpointId) -> Result<()> {
+        let _guard = self.gate.lock().await;
+        self.transaction("restore", id, "").await?;
+        Ok(())
+    }
+    async fn spawn_isolated(&self, id: &WsCheckpointId) -> Result<Self> {
+        let isolated = uuid::Uuid::new_v4();
+        self.transaction(
+            "spawn",
+            id,
+            &format!("dest=$store/iso-{isolated}\nmkdir -p \"$dest/root/tmp\" || exit 1"),
+        )
+        .await?;
+        let mut clone = Self::new(self.port, self.token.clone())?;
+        clone.isolated = Some(isolated);
+        Ok(clone)
+    }
+    async fn diff_stats(
+        &self,
+        base: &WsCheckpointId,
+        target: &WsCheckpointId,
+    ) -> Result<workspace::DiffStats> {
+        const CHUNK: usize = 1024 * 1024;
+        let file = format!("$store/patch-{}", uuid::Uuid::new_v4());
+        let params = format!("other={}\ndest={file}", target.key()?);
+        let size = self
+            .transaction("stats", base, &params)
+            .await?
+            .trim()
+            .parse::<usize>()?;
+        let mut stats = workspace::PatchStats::new()?;
+        for index in 0..size.div_ceil(CHUNK) {
+            let cmd = format!(
+                "set -o pipefail; dd if={file} bs={CHUNK} skip={index} count=1 2>/dev/null | base64 | tr -d '\\n'"
+            );
+            let out = timeout(Duration::from_secs(30), self.request(&cmd, 22, true)).await??;
+            ensure!(out.code == 0, "reading patch failed: {}", out.stderr);
+            let data = STANDARD.decode(out.stdout.trim())?;
+            ensure!(
+                data.len() == CHUNK.min(size - index * CHUNK),
+                "short workspace patch"
+            );
+            stats.push(&data)?;
+        }
+        let cleanup = format!("rm -f -- {file}");
+        let _ = timeout(Duration::from_secs(10), self.request(&cleanup, 2, true)).await;
+        stats.finish()
+    }
+    async fn diff_text(&self, base: &WsCheckpointId, target: &WsCheckpointId) -> Result<String> {
+        workspace::normalize(
+            self.transaction("diff", base, &format!("other={}", target.key()?))
+                .await?,
+            base,
+            target,
+        )
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

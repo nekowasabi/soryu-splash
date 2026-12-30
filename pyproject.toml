@@ -1,2 +1,6 @@
 [tool.ruff]
 target-version = "py313"
+
+# Why: Rust appends these fragments to compare.py and injects the task-specific bindings.
+[tool.ruff.lint.per-file-ignores]
+"src/solver/{contact_dynamics,freecad,gsea,ks_probe,sound_pairs,sound_rules,trajectory,vf2_compare}.py" = ["F821"]

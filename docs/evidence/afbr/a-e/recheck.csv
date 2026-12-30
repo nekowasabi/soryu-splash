@@ -1,0 +1,4 @@
+task,result,reward,v0_prefix_hit_ratio,first_falsifier_prompt_ms,falsifier_count,gate_check_records,hard_failure_records,rewind_count,fixed_suite,comparison_completed,deeper_count,continue_count,wider_count
+biped-contact-dynamics,unsolved,0.0,,,1,8,0,3,True,True,1,0,2
+foodstuff-beta-activity,unsolved,0.0,0.9955555555555555,70.45,1,4,0,3,False,False,0,1,2
+ks-solver-cpp,unsolved,0.0,,,1,8,0,3,True,True,1,0,2

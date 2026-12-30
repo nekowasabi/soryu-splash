@@ -171,3 +171,33 @@ async fn invalid_arena_option_leaves_history_unchanged() -> Result<()> {
     assert_eq!(after["history_version"], json!(version));
     Ok(())
 }
+
+#[tokio::test]
+async fn arena_keeps_approval_handoff_with_the_isolated_candidate() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new()?;
+    let dir = f.work.join(".agents/skills/arena");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: arena\ndescription: test\n---\n",
+    )?;
+    let hook = f._tmp.path().join("hook.sh");
+    fs::write(&hook, "#!/bin/sh\ncat >/dev/null\nexit 2\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+    f.upstream()?;
+    f.start().await?;
+    let out = f.client(&["-p", "/arena require approval"]).await?;
+    let reply = String::from_utf8(out.stdout)?;
+    assert_eq!(out.status.code(), Some(2), "{reply}");
+    let path = reply
+        .lines()
+        .find_map(|line| line.strip_prefix("作業ディレクトリ "))
+        .context("missing candidate path")?;
+    let candidate = Path::new(path);
+    assert_ne!(candidate, f.work);
+    assert!(candidate.join(".audit/handoff.json").is_file());
+    assert!(!candidate.join("unexpected").exists());
+    assert!(!f.work.join(".audit/handoff.json").exists());
+    Ok(())
+}

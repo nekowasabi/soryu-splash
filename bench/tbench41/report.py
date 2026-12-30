@@ -66,7 +66,8 @@ def note(meta, last):
 def row(path):
     trial = json.loads(path.read_text())
     log = path.parent / "agent/requests.jsonl"
-    last = json.loads(log.read_text().splitlines()[-1]) if log.exists() else {}
+    lines = log.read_text().splitlines() if log.exists() else []
+    last = json.loads(lines[-1]) if lines else {}
     reward = ((trial.get("verifier_result") or {}).get("rewards") or {}).get("reward")
     agent = trial.get("agent_result") or {}
     meta = agent.get("metadata") or {}
