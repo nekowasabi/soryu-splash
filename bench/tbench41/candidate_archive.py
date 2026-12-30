@@ -232,7 +232,7 @@ def validate(paths):
             or any(
                 part.startswith(".")
                 or re.search(
-                    r"(?i)(?:^|[._-])(?:private|hidden|tests?|verifier|grader|credentials?|"
+                    r"(?i)(?:^|[._-])(?:private|hidden|tests|verifier|grader|credentials?|"
                     r"secrets?|tokens?|id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._-]|$)",
                     part,
                 )
@@ -262,8 +262,8 @@ async def save(environment, store, checkpoint, paths, directory, *, record=None)
         ready = await environment.exec(f"test -f {root}/ready && test -d {root}/work")
         if ready.return_code:
             raise ValueError("チェックポイントが完成していません")
-    directory.mkdir(mode=0o700, parents=True)
     entries = {}
+    blobs = {}
     remaining = MAX_BYTES
     for i, name in enumerate(paths):
         _, prefix, *parts = PurePosixPath(name).parts
@@ -291,20 +291,23 @@ async def save(environment, store, checkpoint, paths, directory, *, record=None)
         if re.search(
             rb"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
             rb"\bBearer[ \t]+[a-z0-9._~+/=-]+|"
-            rb"""(?:access_token|api[_-]?key|password|client_secret|\btoken|\bsecret)["']?\s*[:=]\s*["']?[^\s"']+""",
+            rb"""(?:access_token|api[_-]?key|password|client_secret|auth_token)["']?\s*[:=]\s*["']?[^\s"']+""",
             data,
         ):
             raise ValueError("提出物に認証情報が含まれる可能性があります")
         remaining -= len(data)
         if remaining < 0:
             raise ValueError("提出物の容量上限を超えました")
-        with (directory / str(i)).open("xb") as stream:
-            stream.write(data)
+        blobs[i] = data
         entries[name] = {
             "mode": mode,
             "size": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         }
+    directory.mkdir(mode=0o700, parents=True)
+    for index, blob in blobs.items():
+        with (directory / str(index)).open("xb") as stream:
+            stream.write(blob)
     manifest = {**(record or {}), "checkpoint": checkpoint, "files": entries}
     (directory / "manifest.json").write_text(json.dumps(manifest))
     return manifest

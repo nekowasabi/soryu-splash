@@ -53,6 +53,7 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
     async def test_secrets_are_not_written_as_public_artifacts(self):
         import base64
 
+        validate(["/app/test_output.txt"])
         for data in (
             b"-----BEGIN PRIVATE KEY-----",
             b"access_token=not-a-real-secret",
@@ -62,6 +63,7 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             env = AsyncMock()
             env.exec.side_effect = [
                 SimpleNamespace(return_code=0),
+                SimpleNamespace(return_code=0, stdout="file:640:YWJj"),
                 SimpleNamespace(
                     return_code=0,
                     stdout="file:600:" + base64.b64encode(data).decode(),
@@ -74,10 +76,10 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
                         env,
                         f"/tmp/.soryu-ws/{uuid.uuid4()}",
                         str(uuid.uuid4()),
-                        ["/app/answer"],
+                        ["/app/test_output.txt", "/app/answer"],
                         directory,
                     )
-                self.assertFalse((directory / "0").exists())
+                self.assertFalse(directory.exists())
 
     async def test_only_package_names_and_versions_cross_the_boundary(self):
         from candidate_archive import dependency_diff, packages
@@ -185,6 +187,10 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(metadata["archive_errors"])
             self.assertEqual(metadata["dependencies"], metadata["dependencies_after"])
             self.assertTrue(verify_records(root, metadata, events, [cid]))
+            without_trial = metadata.copy()
+            without_trial.pop("trial_id")
+            with self.assertRaises(ValueError):
+                verify_records(root, without_trial, events, [cid])
             events[0]["data"]["max_turns"] = 99
             with self.assertRaises(ValueError):
                 verify_records(root, metadata, events, [cid])

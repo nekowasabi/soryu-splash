@@ -170,19 +170,20 @@ def verify_records(candidates, capture, events, ids):
             raise ValueError("復元元のリンクは禁止です")
         content = path.read_bytes()
         manifest = json.loads(content)
-        if manifest["checkpoint"] != data["checkpoint"] or ("trial_id" in manifest) != (
-            "trial_id" in capture
-        ):
+        if manifest["checkpoint"] != data["checkpoint"]:
             raise ValueError("保存状態と候補IDの対応が不正です")
-        if records is not None:
-            if (
-                manifest["trial_id"] != capture["trial_id"]
-                or hashlib.sha256(content).hexdigest() != capture["manifests"][cid]
-                or any(manifest[key] != value for key, value in records[cid].items())
-            ):
-                raise ValueError("保存した候補と試行記録が一致しません")
-            diff = manifest["dependency_diff"]
-            changed |= bool(diff["added"] or diff["removed"])
+        if records is None:
+            if set(manifest) != {"checkpoint", "files"} or "manifests" in capture:
+                raise ValueError("候補の試行IDが欠けています")
+            continue
+        if (
+            manifest.get("trial_id") != capture["trial_id"]
+            or hashlib.sha256(content).hexdigest() != capture["manifests"][cid]
+            or any(manifest[key] != value for key, value in records[cid].items())
+        ):
+            raise ValueError("保存した候補と試行記録が一致しません")
+        diff = manifest["dependency_diff"]
+        changed |= bool(diff["added"] or diff["removed"])
     return changed
 
 
