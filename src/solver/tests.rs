@@ -39,6 +39,9 @@ impl InferenceBackend for Script {
         if answer == "stall" {
             return std::future::pending().await;
         }
+        if answer == "generation failure" {
+            anyhow::bail!("private backend diagnostic");
+        }
         if answer.contains("bad-checker") && answer.contains("distinguish") {
             let prompt = request["messages"].to_string();
             assert!(prompt.contains("public parse error"));

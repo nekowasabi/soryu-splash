@@ -12,7 +12,7 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
     ) -> Result<Candidate> {
         let start = parent.map_or(self.base, |c| &c.id);
         let tools = self.workspace.spawn_isolated(start).await?;
-        let attempt = Attempt::start(
+        let mut attempt = Attempt::start(
             self.solver.attempts.as_ref(),
             parent,
             &plan.family_id,
@@ -75,7 +75,8 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 &mut track_verification(observer, &mut verified, attempt.as_ref()),
                 Some((episode, |_| async { Ok(()) })),
             )
-            .await?;
+            .await;
+        let result = Attempt::generated(&mut attempt, &tools, result, self.cancel).await?;
         let mut candidate = Candidate::capture(
             &tools,
             self.base,

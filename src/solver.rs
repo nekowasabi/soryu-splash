@@ -187,10 +187,6 @@ impl Candidate {
         family: String,
         mut attempt: Option<Attempt>,
     ) -> Result<Self> {
-        if let Some(a) = &mut attempt {
-            a.stop_reason = outcome.stop_reason;
-            a.disposition = Disposition::Unverified;
-        }
         let id = workspace.checkpoint().await?;
         if let Some(a) = &mut attempt {
             a.checkpoint = Some(id.clone());
@@ -470,7 +466,7 @@ impl<'a, B: InferenceBackend> SearchOrchestrator<'a, B> {
         let mut attempt =
             Attempt::start(self.attempts.as_ref(), None, "primary", "Primary", primary);
         let mut verified = false;
-        let outcome = {
+        let result = {
             let mut observe = track_verification(observer, &mut verified, attempt.as_ref());
             let run = self.agent.run_episode(
                 session,
@@ -485,17 +481,18 @@ impl<'a, B: InferenceBackend> SearchOrchestrator<'a, B> {
             );
             if let Some(end) = deadline.filter(|_| self.config.max_branches == 1) {
                 match tokio::time::timeout_at(end, run).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        session
-                            .snapshot()
-                            .outcome(Status::Partial, "deadline", "deadline reached")
-                    }
+                    Ok(result) => result,
+                    Err(_) => Ok(session.snapshot().outcome(
+                        Status::Partial,
+                        "deadline",
+                        "deadline reached",
+                    )),
                 }
             } else {
-                run.await?
+                run.await
             }
         };
+        let outcome = Attempt::generated(&mut attempt, workspace, result, cancel).await?;
         let (v0, base) = match anchor {
             Some(pair) => pair,
             None if outcome.status == Status::Partial
@@ -515,8 +512,6 @@ impl<'a, B: InferenceBackend> SearchOrchestrator<'a, B> {
             }
             None => {
                 if let Some(a) = &mut attempt {
-                    a.stop_reason = outcome.stop_reason;
-                    a.disposition = Disposition::Unverified;
                     a.checkpoint = Some(workspace.checkpoint().await?);
                 }
                 return Ok(outcome);
