@@ -22,4 +22,4 @@ jobs:
       - run: lean -DwarningAsError=true GpuAllocation.lean
         working-directory: formal
       - run: cargo test --all-targets
-      - run: ruff check && ruff format --check && python -m unittest -v && python -m unittest discover -s bench/tbench41 -p test_report.py
+      - run: ruff check && ruff format --check && python -m unittest -v && python -m unittest discover -s bench/tbench41 -p 'test_*report.py'

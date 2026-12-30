@@ -1,0 +1,44 @@
+task,mode,family,status,check,tier,code,reason,inconclusive,expected,actual,unit,score
+biped-contact-dynamics,Primary,primary,partial,contact-dynamics,GeneralizationProbe,1,checker execution failed,True,,,,
+biped-contact-dynamics,Primary,primary,partial,trajectory-limits,HardInvariant,1,checker execution failed,True,,,,
+biped-contact-dynamics,Continue,analytic_kinematics_inverse_dynamics,complete,contact-dynamics,GeneralizationProbe,42,,False,0,6,violations,0.0
+biped-contact-dynamics,Continue,analytic_kinematics_inverse_dynamics,complete,trajectory-limits,HardInvariant,0,,False,3,3,matches,1.0
+biped-contact-dynamics,Deeper,collocation_trajectory_optimization,partial,contact-dynamics,GeneralizationProbe,42,,False,0,5,violations,0.0
+biped-contact-dynamics,Deeper,collocation_trajectory_optimization,partial,trajectory-limits,HardInvariant,0,,False,3,3,matches,1.0
+biped-contact-dynamics,Wider,forward_simulation_feedback_refinement,partial,contact-dynamics,GeneralizationProbe,42,,False,0,6,violations,0.0
+biped-contact-dynamics,Wider,forward_simulation_feedback_refinement,partial,trajectory-limits,HardInvariant,0,,False,3,3,matches,1.0
+freecad-platform-drawing,Primary,primary,complete,part-design,HardInvariant,0,,False,3,3,matches,1.0
+gsea-proteomics,Primary,primary,partial,correlations,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Primary,primary,partial,intersection,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Primary,primary,partial,statistics,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Continue,direct_cli_canonical,partial,correlations,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Continue,direct_cli_canonical,partial,intersection,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Continue,direct_cli_canonical,partial,statistics,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Wider,de_first_two_stage_audit,partial,correlations,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Wider,de_first_two_stage_audit,partial,intersection,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Wider,de_first_two_stage_audit,partial,statistics,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Wider,leading_edge_tool_crosscheck,partial,correlations,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Wider,leading_edge_tool_crosscheck,partial,intersection,HardInvariant,2,checker execution failed,True,,,,
+gsea-proteomics,Wider,leading_edge_tool_crosscheck,partial,statistics,HardInvariant,2,checker execution failed,True,,,,
+ks-solver-cpp,Primary,primary,partial,link-library,HardInvariant,0,,False,,,,1.0
+ks-solver-cpp,Primary,primary,partial,manufactured-pde,GeneralizationProbe,42,,False,1e-07,3.81659705688e-05,1,0.0
+ks-solver-cpp,Wider,polar_finite_difference_time_marching,partial,link-library,HardInvariant,0,,False,,,,1.0
+ks-solver-cpp,Wider,polar_finite_difference_time_marching,partial,manufactured-pde,GeneralizationProbe,2,checker execution failed,True,,,,
+ks-solver-cpp,Wider,spectral_galerkin_collocation,partial,link-library,HardInvariant,0,,False,,,,1.0
+ks-solver-cpp,Wider,spectral_galerkin_collocation,partial,manufactured-pde,GeneralizationProbe,2,checker execution failed,True,,,,
+ks-solver-cpp,Wider,global_basis_data_reconstruction,complete,link-library,HardInvariant,0,,False,,,,1.0
+ks-solver-cpp,Wider,global_basis_data_reconstruction,complete,manufactured-pde,GeneralizationProbe,42,,False,1e-07,0.148934831022,1,0.0
+roy-polymorph-cn,Primary,primary,complete,all_answers,HardInvariant,1,public reference failed; compute a finite expected value before reading any submission,True,,,,
+roy-polymorph-cn,Primary,primary,complete,all_answers,HardInvariant,1,public reference failed; compute a finite expected value before reading any submission,True,,,,
+sound-change-cascade,Primary,primary,partial,exact-pairs,GeneralizationProbe,42,,False,780,597,matches,0.7653846153846153
+sound-change-cascade,Primary,primary,partial,rule-format,HardInvariant,0,,False,,,,1.0
+sound-change-cascade,Deeper,alignment-induction,complete,exact-pairs,GeneralizationProbe,42,,False,780,617,matches,0.791025641025641
+sound-change-cascade,Deeper,alignment-induction,complete,rule-format,HardInvariant,0,,False,,,,1.0
+sound-change-cascade,Deeper,automated-search-optimization,complete,exact-pairs,GeneralizationProbe,42,,False,780,705,matches,0.9038461538461539
+sound-change-cascade,Deeper,automated-search-optimization,complete,rule-format,HardInvariant,0,,False,,,,1.0
+sound-change-cascade,Deeper,context-partition-decision-tree,partial,exact-pairs,GeneralizationProbe,42,,False,780,709,matches,0.908974358974359
+sound-change-cascade,Deeper,context-partition-decision-tree,partial,rule-format,HardInvariant,0,,False,,,,1.0
+vf2-speedup-networkx,Primary,primary,complete,graph-mappings,HardInvariant,42,,False,9,8,matches,0.8888888888888888
+vf2-speedup-networkx,Deeper,compiled-c-vf2pp-extension,complete,graph-mappings,HardInvariant,42,,False,9,8,matches,0.8888888888888888
+vf2-speedup-networkx,Wider,rust-vf2pp-extension,partial,graph-mappings,HardInvariant,42,,False,9,6,matches,0.6666666666666666
+vf2-speedup-networkx,Wider,python-color-refinement-individualization-search,partial,graph-mappings,HardInvariant,42,,False,9,8,matches,0.8888888888888888

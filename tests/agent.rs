@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use soryu::{
-    agent::{Agent, History, Session, Status},
+    agent::{Agent, Episode, History, Session, Status},
     scheduler::TurnScheduler,
     splash::{Event, InferenceBackend, Observer, RepeatedGeneration},
     stream_guard::{Reply, ToolCall},
@@ -1542,7 +1542,7 @@ async fn digest_tolerates_an_unreadable_file_in_the_parallel_path() -> Result<()
 }
 
 #[tokio::test]
-async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() -> Result<()> {
+async fn turn_limit_applies_with_and_without_deadline() -> Result<()> {
     for timed in [false, true] {
         let trial = tempfile::tempdir()?;
         let (mut a, t, h) = setup(&["verify", "done"]);
@@ -1557,14 +1557,109 @@ async fn a_timed_trial_can_use_its_remaining_time_after_the_interactive_limit() 
                 &mut |_| {},
             )
             .await?;
-        assert_eq!(
-            r.status,
-            if timed {
-                Status::Complete
-            } else {
-                Status::Partial
-            }
-        );
+        assert_eq!(r.status, Status::Partial);
+        assert_eq!(r.text, "turn limit reached");
+        assert_eq!(a.backend.sent.lock().unwrap().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn episode_forks_the_complete_read_prefix_before_a_mixed_batch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (agent, tools, mut history) = setup(&["read grep", "ls write", "verify", "done"]);
+    history.effort = soryu::types::Effort::Low;
+    let session = Session::new(history, root.path())?;
+    let mut anchor = None;
+    let slot = &mut anchor;
+    let calls = &tools.calls;
+    let cancel = CancellationToken::new();
+    let result = agent
+        .run_episode(
+            &session,
+            &tools,
+            Some("fix it".into()),
+            &cancel,
+            &mut |_| {},
+            Some((Episode::default(), move |snapshot| async move {
+                assert_eq!(*calls.lock().unwrap(), ["read", "bash"]);
+                *slot = Some(snapshot);
+                Ok(())
+            })),
+        )
+        .await?;
+    assert_eq!(result.status, Status::Complete);
+    let base = anchor.unwrap();
+    assert_eq!(base.memory.refs().len(), 2);
+    assert_eq!(base.history.messages[2]["content"], "fix it");
+    let mut branch = base.fork(SessionId("branch".into()), base.history.version)?;
+    branch.history.require_verification = false;
+    let fork = Session::restore(branch);
+    let short = Episode {
+        max_tokens: 1024,
+        thinking_token_budget: 512,
+        ..Episode::default()
+    };
+    agent
+        .run_episode(
+            &fork,
+            &tools,
+            Some("plan".into()),
+            &cancel,
+            &mut |_| {},
+            Some((short, |_| async { anyhow::bail!("unexpected mutation") })),
+        )
+        .await?;
+    session.adopt(fork.snapshot()).await?;
+    let winner = session.snapshot();
+    assert_eq!(winner.history.id, SessionId("test".into()));
+    assert_eq!(winner.memory.refs().len(), 2);
+    assert!(winner.history.version > result.version);
+    let sent = agent.backend.sent.lock().unwrap();
+    assert_eq!(sent.len(), 5);
+    let plan = &sent[4];
+    assert_eq!(plan["max_tokens"], 1024);
+    assert_eq!(plan["thinking_token_budget"], 512);
+    assert_eq!(plan["reasoning_effort"], "high");
+    for key in ["cache_salt", "reasoning_effort", "tools"] {
+        assert_eq!(plan[key], sent[1][key]);
+    }
+    let messages = plan["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["content"], "plan");
+    assert_eq!(
+        &messages[..messages.len() - 1],
+        sent[1]["messages"].as_array().unwrap()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_anchor_prevents_first_mutation() -> Result<()> {
+    for first in ["write", "editA", "change"] {
+        let root = tempfile::tempdir()?;
+        let (agent, tools, history) = setup(&[first]);
+        let session = Session::new(history, root.path())?;
+        let result = agent
+            .run_episode(
+                &session,
+                &tools,
+                Some("fix it".into()),
+                &CancellationToken::new(),
+                &mut |_| {},
+                Some((
+                    Episode::default(),
+                    |snapshot: soryu::agent::Snapshot| async move {
+                        assert_eq!(
+                            snapshot.history.messages.last().unwrap()["content"],
+                            "fix it"
+                        );
+                        anyhow::bail!("checkpoint failed")
+                    },
+                )),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(tools.calls.lock().unwrap().is_empty());
     }
     Ok(())
 }

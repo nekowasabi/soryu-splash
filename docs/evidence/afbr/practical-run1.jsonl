@@ -1,0 +1,6 @@
+{"task": "p01_cron_next", "grader": "ok", "status": "partial", "wall_s": 137.38059529098973, "v0": 7438, "cached": 1952, "prompt_ms": 128.425, "errors": ["invalid suite size"]}
+{"task": "p02_token_bucket", "grader": "ok", "status": "complete", "wall_s": 83.91587183400407, "v0": 2047, "cached": 2016, "prompt_ms": 145.35, "errors": []}
+{"task": "p03_dag_scheduler", "grader": "ok", "status": "partial", "wall_s": 90.50339754098968, "v0": 4513, "cached": 1984, "prompt_ms": 128.714, "errors": ["invalid suite size"]}
+{"task": "p04_json_patch_rfc6902", "grader": "ok", "status": "partial", "wall_s": 134.8248218749941, "v0": 7579, "cached": 2016, "prompt_ms": 128.868, "errors": ["invalid suite size"]}
+{"task": "p05_incident_windows", "grader": "ok", "status": "complete", "wall_s": 66.51205658300023, "v0": 3510, "cached": 2080, "prompt_ms": 117.654, "errors": []}
+{"task": "p06_bugfix_lru_ttl", "grader": "ok", "status": "partial", "wall_s": 61.064057750001666, "v0": 2326, "cached": 2112, "prompt_ms": 146.237, "errors": ["incomplete review"]}

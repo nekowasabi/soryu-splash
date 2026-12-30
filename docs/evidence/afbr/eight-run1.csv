@@ -1,0 +1,9 @@
+task,result,reward,v0_prefix_hit_ratio,first_falsifier_prompt_ms,falsifier_count,gate_check_records,hard_failure_records,rewind_count
+biped-contact-dynamics,unsolved,0.0,0.995397555943501,85.621,1,2,0,1
+foodstuff-beta-activity,unsolved,0.0,0.9852744310575636,100.928,1,8,0,3
+freecad-platform-drawing,unsolved,0.0,0.9848558866634098,83.585,1,12,0,3
+gsea-proteomics,unsolved,0.0,0.9962640099626401,70.842,1,12,0,3
+ks-solver-cpp,unsolved,0.0,0.9908735332464146,86.111,1,8,2,3
+roy-polymorph-cn,unsolved,0.0,0.9910350448247759,84.503,1,12,0,3
+sound-change-cascade,unsolved,0.0,0.9908581539368918,85.436,1,8,0,3
+vf2-speedup-networkx,unsolved,0.0,0.9903805938937683,86.062,1,12,0,3

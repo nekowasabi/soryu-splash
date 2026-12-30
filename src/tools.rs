@@ -635,3 +635,6 @@ mod tests {
         Ok(())
     }
 }
+
+pub(crate) mod workspace;
+pub use workspace::{DiffStats, TransactionalWorkspace, WsCheckpointId};

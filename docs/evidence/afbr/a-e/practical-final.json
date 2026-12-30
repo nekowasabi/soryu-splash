@@ -1,0 +1,111 @@
+{
+  "binary_sha256": "c6f84c4702d2c7257cd5448038ee514bf93c54eeab3748c3c529423b6d24d5f3",
+  "suite_sha256": "e1220bee10fa7a70b6d41aae3148a49b279527d8db7d1a8b968c37be7dd50239",
+  "tasks": [
+    "p01_cron_next",
+    "p02_token_bucket",
+    "p03_dag_scheduler",
+    "p04_json_patch_rfc6902",
+    "p05_incident_windows",
+    "p06_bugfix_lru_ttl"
+  ],
+  "image": "sha256:73ce01a58cb09182925e02fa89c0b10ee6a4bac732ea7207e09b882cd970cdc3",
+  "before_s": 256.59079483299865,
+  "after_s": 282.6525094579847,
+  "increase_pct": 10.156917219866845,
+  "time_target_met": true,
+  "cache_target_met": true,
+  "accepted": true,
+  "comparison": [
+    {
+      "task": "p01_cron_next",
+      "passed": true,
+      "gate_finished": true,
+      "gate_conclusive": true,
+      "falsifier": {
+        "v0_tokens": 2778,
+        "cached_tokens": 2752,
+        "v0_reuse_pct": 99.06407487401007,
+        "prompt_ms": 73.61,
+        "target_met": true
+      },
+      "before_s": 64.60476250000647,
+      "after_s": 59.53380254100193
+    },
+    {
+      "task": "p02_token_bucket",
+      "passed": true,
+      "gate_finished": true,
+      "gate_conclusive": true,
+      "falsifier": {
+        "v0_tokens": 2872,
+        "cached_tokens": 2848,
+        "v0_reuse_pct": 99.16434540389972,
+        "prompt_ms": 73.464,
+        "target_met": true
+      },
+      "before_s": 32.41175829099666,
+      "after_s": 58.597097749996465
+    },
+    {
+      "task": "p03_dag_scheduler",
+      "passed": true,
+      "gate_finished": true,
+      "gate_conclusive": true,
+      "falsifier": {
+        "v0_tokens": 2833,
+        "cached_tokens": 2816,
+        "v0_reuse_pct": 99.39992940345923,
+        "prompt_ms": 73.394,
+        "target_met": true
+      },
+      "before_s": 35.394959083991125,
+      "after_s": 30.562640749994898
+    },
+    {
+      "task": "p04_json_patch_rfc6902",
+      "passed": true,
+      "gate_finished": true,
+      "gate_conclusive": true,
+      "falsifier": {
+        "v0_tokens": 2863,
+        "cached_tokens": 2848,
+        "v0_reuse_pct": 99.47607404820118,
+        "prompt_ms": 72.432,
+        "target_met": true
+      },
+      "before_s": 67.16863929199462,
+      "after_s": 64.90016791698872
+    },
+    {
+      "task": "p05_incident_windows",
+      "passed": true,
+      "gate_finished": true,
+      "gate_conclusive": true,
+      "falsifier": {
+        "v0_tokens": 2908,
+        "cached_tokens": 2880,
+        "v0_reuse_pct": 99.03713892709766,
+        "prompt_ms": 73.616,
+        "target_met": true
+      },
+      "before_s": 26.081692833002307,
+      "after_s": 27.44198908301769
+    },
+    {
+      "task": "p06_bugfix_lru_ttl",
+      "passed": true,
+      "gate_finished": true,
+      "gate_conclusive": true,
+      "falsifier": {
+        "v0_tokens": 2972,
+        "cached_tokens": 2944,
+        "v0_reuse_pct": 99.0578734858681,
+        "prompt_ms": 73.559,
+        "target_met": true
+      },
+      "before_s": 30.928982833007467,
+      "after_s": 41.616811416985
+    }
+  ]
+}

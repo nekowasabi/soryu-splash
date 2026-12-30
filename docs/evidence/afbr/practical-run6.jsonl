@@ -1,0 +1,6 @@
+{"task": "p01_cron_next", "grader": "ok", "status": "complete", "wall_s": 50.68624537499272, "cached": 2656, "v0": 2672, "prompt_ms": 72.18, "conclusive": true}
+{"task": "p02_token_bucket", "grader": "ok", "status": "complete", "wall_s": 46.904691333998926, "cached": 2752, "v0": 2766, "prompt_ms": 72.23, "conclusive": true}
+{"task": "p03_dag_scheduler", "grader": "ok", "status": "complete", "wall_s": 27.257120166003006, "cached": 2720, "v0": 2727, "prompt_ms": 59.949, "conclusive": true}
+{"task": "p04_json_patch_rfc6902", "grader": "ok", "status": "complete", "wall_s": 55.92859037499875, "cached": 2752, "v0": 2757, "prompt_ms": 59.413, "conclusive": true}
+{"task": "p05_incident_windows", "grader": "ok", "status": "complete", "wall_s": 67.60982225000043, "cached": 2720, "v0": 2747, "prompt_ms": 73.25, "conclusive": true}
+{"task": "p06_bugfix_lru_ttl", "grader": "ok", "status": "complete", "wall_s": 55.48468337500526, "cached": 2848, "v0": 2866, "prompt_ms": 72.943, "conclusive": true}

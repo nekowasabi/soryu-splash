@@ -9,6 +9,7 @@ pub mod harbor_bridge;
 pub mod sandbox;
 pub mod scheduler;
 pub mod skills;
+pub mod solver;
 pub mod splash;
 pub mod stream_guard;
 pub mod tasks;

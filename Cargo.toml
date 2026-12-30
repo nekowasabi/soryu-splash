@@ -29,6 +29,7 @@ tokio-stream = "0.1"
 uuid = { version = "1", features = ["v4"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 unicode-width = "0.2"
+zstd = "0.13"
 
 [dev-dependencies]
 nix = { version = "0.31", default-features = false, features = ["term", "poll"] }

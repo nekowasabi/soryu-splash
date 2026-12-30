@@ -3,10 +3,12 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import secrets
 import shlex
 import tempfile
+import uuid
 from pathlib import Path
 
 from harbor.agents.base import BaseAgent
@@ -14,12 +16,17 @@ from harbor.agents.base import BaseAgent
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "target/release/soryu"
 
+PREFLIGHT = Path(__file__).with_name("preflight.sh").read_text()
+
 
 def wrap(command, limit):
     return f"""f=$(mktemp /tmp/soryu-out.XXXXXXXX) || exit 1
-timeout -k 3 {limit} bash -c {shlex.quote(command)} </dev/null >"$f" 2>&1
+err=$(mktemp /tmp/soryu-err.XXXXXXXX) || exit 1
+timeout -k 3 {limit} bash -c {shlex.quote(command)} </dev/null >"$f" 2>"$err"
 code=$?
 head -c 67108864 "$f"
+head -c 67108864 "$err" >&2
+rm -f "$err"
 if [ "$(wc -c < "$f")" -gt 67108864 ]; then
   printf '\\n[Output truncated: %s]\\n' "$f"
 else
@@ -33,11 +40,109 @@ class Bridge:
         self.environment = environment
         self.token = secrets.token_urlsafe(32)
         self.pending = set()
+        self.store = f"/tmp/.soryu-ws/{uuid.uuid4()}"
+        self.used = False
+        self.restoring = set()
+        self.main_gate = asyncio.Lock()
+
+    async def preflight(self):
+        # Why: Exercise the checker's mounts without making a second copy of public inputs.
+        clone = str(uuid.uuid4())
+        folder = f"{self.store}/iso-{clone}"
+        check = self.command(
+            {"isolated": clone, "command": "set -- checker\n" + PREFLIGHT}
+        )
+        self.used = True
+        command = f"""[[ ! -L /tmp/.soryu-ws ]] || exit 1
+umask 077
+{PREFLIGHT}
+mkdir -p {folder}/work {folder}/root/tmp && {check}
+"""
+        try:
+            result = await asyncio.wait_for(
+                self.environment.exec(wrap(command, 15)), 21
+            )
+        except (TimeoutError, OSError):
+            return "Environment probe unavailable"
+        main, mounted, checker = (result.stdout or "").partition("soryu-mounted:")
+        if result.return_code or not mounted:
+            checker = "unavailable"
+        elif checker.strip() == main.partition("Main:")[2].strip():
+            checker = "same runtimes as main"
+        return f"{main[:1500]}Checker (empty workspace): {checker[:1000]}"
+
+    def command(self, body):
+        command = body["command"]
+        clone = body.get("isolated")
+        if clone:
+            clone = f"{self.store}/iso-{uuid.UUID(clone)}"
+        if body.get("transaction"):
+            self.used = True
+            prefix = f"""set -e
+umask 077
+[[ "$PWD" != / && "$PWD" != /tmp && ! -L /tmp/.soryu-ws ]]
+store={self.store}
+mkdir -p "$store"
+results=/results
+"""
+            if clone:
+                prefix += f"cd {clone}/work\nresults={clone}/root/results\n"
+            return prefix + command
+        if not clone:
+            return command
+        # Why: Mounting the container root would expose graders and other clones via /proc.
+        setup = f"""set -e
+root={clone}/root
+# Why: uv virtual environments link to a Python runtime outside /opt.
+for path in /bin /sbin /lib /lib64 /etc /usr /opt /root/.local/share/uv/python; do
+    if [[ -L "$path" ]]; then
+        [[ -L "$root$path" ]] || cp -P "$path" "$root/"
+    elif [[ -d "$path" ]]; then
+        [[ ! -L "$root$path" ]]
+        mkdir -p "$root$path"
+        mount --rbind "$path" "$root$path"
+        mount -o remount,bind,ro "$root$path"
+    fi
+done
+[[ ! -L "$root/dev" && ! -L "$root$PWD" ]]
+mkdir -p "$root/dev/shm" "$root$PWD"
+for path in /dev/null /dev/zero /dev/random /dev/urandom; do
+    [[ ! -L "$root$path" ]]
+    touch "$root$path"
+    mount --bind "$path" "$root$path"
+done
+# Why: Rosetta needs the real /proc/self for each executable.
+if grep -q /run/rosetta/ /proc/self/maps; then
+    [[ ! -L "$root/proc" ]]
+    mkdir -p "$root/proc"
+    mount --rbind /proc "$root/proc"
+    while read -r key pid rest; do
+        if [[ "$key" == NSpid: ]]; then current=$pid; break; fi
+    done < /proc/self/status
+    for path in /proc/[0-9]*; do
+        [[ "$path" == "/proc/$current" ]] && continue
+        # Why: Older setpriv reads /proc/1/status for its PID inside the namespace.
+        if [[ "$path" == /proc/1 ]]; then
+            mount --bind "/proc/$current" "$root$path"
+        else
+            mount --bind "$root/tmp" "$root$path" || [[ ! -d "$path" ]]
+        fi
+    done
+fi
+mount --bind {clone}/work "$root$PWD"
+exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
+    bash -c 'cd "$1" && exec bash -c "$2"' bash "$PWD" "$1"
+"""
+        command = "printf soryu-mounted:\n" + command
+        return (
+            f"unshare -Umprf bash -c {shlex.quote(setup)} bash {shlex.quote(command)}"
+        )
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
         self.pending.add(task)
         code = 403
+        failure = "request"
         data = {}
         try:
             async with asyncio.timeout(12):
@@ -56,13 +161,46 @@ class Bridge:
                     raise ValueError("invalid size")
                 body = json.loads(await reader.readexactly(size))
             limit = max(1, min(int(body["timeout"]), 600))
-            result = await asyncio.wait_for(
-                self.environment.exec(wrap(body["command"], limit)), limit + 6
+            command = self.command(body)
+            transaction = body.get("transaction")
+            operation = body["command"].split("\n", 1)[0] if transaction else ""
+            restoring = operation == "operation=restore"
+            if restoring:
+                self.restoring.add(task)
+            # Why: A cancelled Rust request can leave its shell running in Harbor.
+            main = not body.get("isolated") and (
+                not transaction or restoring or operation == "operation=checkpoint"
             )
+            failure = "execution"
+            if main:
+                await self.main_gate.acquire()
+            try:
+                if restoring:
+                    result = await self.environment.exec(
+                        "bash -c " + shlex.quote(command)
+                    )
+                else:
+                    result = await asyncio.wait_for(
+                        self.environment.exec(wrap(command, limit)), limit + 6
+                    )
+            finally:
+                if main:
+                    self.main_gate.release()
+            stdout = result.stdout or ""
+            if body.get("isolated") and not transaction:
+                if not stdout.startswith("soryu-mounted:"):
+                    failure = "isolation"
+                    for tool in ("unshare", "mount", "chroot", "setpriv"):
+                        if (result.stderr or "").startswith(tool + ":"):
+                            failure = tool
+                            break
+                    data = {"exit": result.return_code}
+                    raise ValueError("workspace isolation failed")
+                stdout = stdout.removeprefix("soryu-mounted:")
             code = 200
             data = {
                 "code": result.return_code,
-                "stdout": result.stdout or "",
+                "stdout": stdout,
                 "stderr": result.stderr or "",
             }
         except (
@@ -72,9 +210,14 @@ class Bridge:
             OSError,
             TimeoutError,
             asyncio.IncompleteReadError,
-        ):
+        ) as error:
             code = 502
+            data["failure"] = "timeout" if isinstance(error, TimeoutError) else failure
+            logging.getLogger(__name__).warning(
+                "Harbor HTTP 502 stage=%s exit=%s", data["failure"], data.get("exit")
+            )
         finally:
+            self.restoring.discard(task)
             self.pending.discard(task)
             payload = json.dumps(data, ensure_ascii=False).encode()
             headers = f"HTTP/1.1 {code} Tool\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
@@ -145,6 +288,7 @@ class SoryuAgent(BaseAgent):
                     },
                 )
                 try:
+                    capabilities = await bridge.preflight()
                     proc.stdin.write(
                         json.dumps(
                             {
@@ -152,6 +296,7 @@ class SoryuAgent(BaseAgent):
                                 "token": bridge.token,
                                 "cwd": self.cwd,
                                 "instruction": instruction,
+                                "capabilities": capabilities,
                             }
                         ).encode()
                     )
@@ -160,6 +305,7 @@ class SoryuAgent(BaseAgent):
                     with (
                         (self.logs_dir / "requests.jsonl").open("a") as requests,
                         (self.logs_dir / "events.jsonl").open("a") as events,
+                        (self.logs_dir / "checks.jsonl").open("a") as checks,
                     ):
                         async for line in proc.stdout:
                             event = json.loads(line)
@@ -167,6 +313,10 @@ class SoryuAgent(BaseAgent):
                                 row = usage(event)
                                 calls.append(row)
                                 print(json.dumps(row), file=requests, flush=True)
+                            elif event["kind"] == "check_evidence":
+                                print(
+                                    json.dumps(event["data"]), file=checks, flush=True
+                                )
                             elif event["kind"] == "outcome":
                                 status = event["data"]["status"]
                             else:
@@ -184,10 +334,15 @@ class SoryuAgent(BaseAgent):
                     if proc.returncode is None:
                         proc.kill()
                         await proc.wait()
+                    await asyncio.gather(*bridge.restoring, return_exceptions=True)
                     pending = list(bridge.pending)
                     for task in pending:
                         task.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
+                    if bridge.used:
+                        await environment.exec(
+                            f"test ! -d {bridge.store}/stage.*/old && rm -rf -- {bridge.store}"
+                        )
                     context.n_input_tokens = sum(r["prompt_tokens"] for r in calls)
                     context.n_output_tokens = sum(r["completion_tokens"] for r in calls)
                     context.metadata = {

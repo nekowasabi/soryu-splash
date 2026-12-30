@@ -166,7 +166,7 @@ Unix ソケット上の HTTP。すべての要求に `Authorization: Bearer <tok
 
 - `/poteto-mode` は `worker.md` を先頭に置き、絶対パス付きで展開する。
 - `/interrogate` は未コミット変更を含む2つの検証用作業ツリーで読み取り専用の検証を行う。
-- `/arena` は独立した3つの作業ツリーで候補を作る。異ベンダー審査を省略したことを明示し、同じモデルで候補の結果を比較する。選択した内容を親へ自動適用しない。先頭の `temperature=<値>`・`top_p=<値>`・`top_k=<値>`（順不同、重複・不正はエラー）は候補専用で、単独 `--` で解析を終了し以降をそのままタスク本文として扱う。`/arena temperature=1.0 top_p=0.95 top_k=64 <タスク本文>` のように指定する。親セッションと最終比較推論には適用しない。
+- `/arena` は隔離した作業ディレクトリで Harbor と同じ探索を行う。盲検検査と候補選別を経た成果物の場所を表示する。親の作業ツリーには自動適用しない。Git リポジトリでは作業ツリーを作成し、それ以外では一時ディレクトリに成果物を残す。先頭の `temperature=<値>`・`top_p=<値>`・`top_k=<値>` は候補のサンプリングを指定する。単独の `--` 以降はタスク本文になる。
 - `task` は子に `effort` を指定できる。`run_in_background=true` で開始し、別の呼び出しで `wait=true` を指定して回収する。`wait=true` は待機専用で、回収対象がなければエラーを返す。`copy_changes` は未追跡ファイルを含む変更の複製、`read_only` は書き込みの禁止を指定する。`temperature`、`top_p`、`top_k` は親設定へ子の指定を上書きし、不正値はツール失敗として返す。開始前の失敗（`prompt` の欠落・空、`count` の超過、変更の取得失敗など）はツール失敗として返し、依頼は続く。Approval と cancel は従来どおり中断する。
 
 子の作業ツリーは `git wt` で作り、レビューのため残す。子の検証は子の作業ツリーが対象で、親に変更があれば親でも検証する。API の通常の `fork` は作業ツリーを複製しない。
@@ -189,5 +189,21 @@ scripts/start-splash-soryu.sh --context 262144 -- python3 -B bench/session_probe
 出力が 16,384 トークンで切れたとき、Splash が `metrics.continuation` を返せば、同じ要求を最大2回（合計 49,152 トークン）自動で続ける。パッチの無い Splash や、反復の介入後、窓に収まらないときは、従来どおり分割の指示に落ちる。[Splash 1.9.3 continuation](patches/splash-1.9.3-continuation/README.md) のパッチを当てた Splash が前提である。既定の専用ビルド（1.9.3）には適用済みである。
 
 Terminal-Bench は `scripts/start-splash-soryu.sh` を通して `bench/tbench41/run.sh` に新しいジョブ名と対象課題を渡す。Harbor は試行ごとに異なる認証トークンを持つ。ツールは課題コンテナに転送し、接続に失敗したときは実行を停止する。
+
+盲検反証と巻き戻しの検証条件、実務6問の所要時間、未解決8問の公式採点は [Issue #40 の検証記録](docs/evidence/afbr/README.md) にまとめた。
+
+### 反証器の助言を校正する
+
+保存済みの Python 検査を、同じ課題・同じ版の複数の提出物に適用できる。校正に使った提出物と未使用の提出物は、別々の出力先で評価する。検査用イメージは `docker build -t soryu-falsifier-probe:local - < bench/tbench41/Probe.Dockerfile` で用意する。
+
+```sh
+python3 bench/tbench41/run_probe.py "$PROBE" "$NEW_ARCHIVE" "$TRIAL" \
+  --data "$PUBLIC_DATA" --requirement "$REQUIREMENT" --expected "$EXPECTED"
+python3 bench/tbench41/advice.py "$NEW_ARCHIVE" "$TBENCH_JOBS_DIR"
+```
+
+`TRIAL` は Harbor の試行ディレクトリで、複数指定できる。`--data` は課題で公開された入力を `/app/data` に置く場合に指定する。検査には保存済みの `artifacts/app` と `artifacts/results` を読み取り専用で渡す。公式採点・ソルバ履歴は渡さない。新規ディレクトリに検査コード、対象要件、期待値、実行コマンド、観測ログと終了値を残す。実行済みアーカイブの校正だけなら2番目のコマンドを使う。
+
+校正結果は公式成績別の JSON。終了値42と反例の報告は反証器の**棄却主張**として数える。終了値0で比較結果を報告した場合は「検査範囲内で反例なし」、根拠不足や観察のみは「証拠不足」、例外や時間切れは「検査エラー」として扱う。公式成績は Harbor の `result.json` から読む。初期の実験形式では同一課題内の記録順をログ番号と対応付ける。
 
 [計画](docs/requirements/monocoque-soryu-plan.md) ・ [旧中継の測定](docs/evidence/stage1.md) ・ [窓とメモリ](docs/evidence/pr1/README.md) ・ [ストリーム監視](docs/evidence/pr2/README.md) ・ [隔離とスキル](docs/evidence/pr3/README.md) ・ [VCM と反復](docs/evidence/pr4/README.md) ・ [最終評価](docs/evidence/pr5/README.md)

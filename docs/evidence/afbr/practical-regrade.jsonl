@@ -1,0 +1,6 @@
+{"case": "p01_cron_next", "mode": "0o600", "bytes": 6123, "sha256": "77434764c703686af6544116fb8b4f5dd5f992d84873a5923e1633ca296db328", "grade": "ok"}
+{"case": "p02_token_bucket", "mode": "0o600", "bytes": 2450, "sha256": "1833bd5d95b721290816226bed540ca2a655e5399e6d4de44361679cbfab67a6", "grade": "ok"}
+{"case": "p03_dag_scheduler", "mode": "0o600", "bytes": 3547, "sha256": "5ff533a1914ba76f3ebe5082e8f538f7e239ce69c04f72c25669b69b4914acf4", "grade": "ok"}
+{"case": "p04_json_patch_rfc6902", "mode": "0o600", "bytes": 7630, "sha256": "d44edd43bddb17cb6003b07500d1e96a5c4e1327bc062ae9c5a9c93be3f34bcd", "grade": "ok"}
+{"case": "p05_incident_windows", "mode": "0o600", "bytes": 2819, "sha256": "ece0c37a340e0684b31019aee2b51d95ef1d2d9e932788c1a012f0fa308c376d", "grade": "ok"}
+{"case": "p06_bugfix_lru_ttl", "mode": "0o600", "bytes": 2160, "sha256": "dbb9a99c82c360c21a30b3c7c4d58a4dd336694402da3723f2e458c17beaaa75", "grade": "ok"}

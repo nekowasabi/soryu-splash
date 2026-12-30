@@ -1,7 +1,10 @@
 use crate::{
     commands::{Config, read_only_inspection},
     skills::{Catalog, expand},
-    tools::{CAP, ToolExecutor, ToolOutput, arg, captured, seconds},
+    tools::{
+        CAP, ToolExecutor, ToolOutput, TransactionalWorkspace, WsCheckpointId, arg, captured,
+        seconds, workspace,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -15,7 +18,11 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
-use tokio::{process::Command, sync::Mutex as AsyncMutex, time::timeout};
+use tokio::{
+    process::Command,
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock},
+    time::timeout,
+};
 
 #[cfg(target_os = "macos")]
 const PATH: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
@@ -123,16 +130,28 @@ struct Access<'a> {
     git: Option<Vec<String>>,
 }
 
-type Locks = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
+#[derive(Default)]
+pub(crate) struct WorkspaceGate {
+    mutations: Arc<AsyncMutex<()>>,
+    readers: Arc<RwLock<()>>,
+}
+
+impl WorkspaceGate {
+    pub(crate) async fn lock(&self) -> OwnedMutexGuard<()> {
+        self.mutations.clone().lock_owned().await
+    }
+}
+
+type Locks = HashMap<PathBuf, Weak<WorkspaceGate>>;
 static MUTATIONS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
 
-pub(crate) fn queue(root: &Path) -> Arc<AsyncMutex<()>> {
+pub(crate) fn queue(root: &Path) -> Arc<WorkspaceGate> {
     let mut queues = MUTATIONS.lock().unwrap();
     queues.retain(|_, v| v.strong_count() > 0);
     if let Some(lock) = queues.get(root).and_then(Weak::upgrade) {
         return lock;
     }
-    let lock = Arc::new(AsyncMutex::new(()));
+    let lock = Arc::new(WorkspaceGate::default());
     queues.insert(root.to_owned(), Arc::downgrade(&lock));
     lock
 }
@@ -208,10 +227,12 @@ fn metadata(work: &Path) -> Result<Vec<PathBuf>> {
 #[derive(Clone)]
 pub struct LocalSandboxExecutor {
     work: PathBuf,
+    snapshots: Arc<tokio::sync::OnceCell<tempfile::TempDir>>,
+    isolated: Option<Arc<tempfile::TempDir>>,
     pub(crate) exe: PathBuf,
     pub(crate) frozen: Vec<PathBuf>,
     skills: Vec<PathBuf>,
-    pub(crate) gate: Arc<AsyncMutex<()>>,
+    pub(crate) gate: Arc<WorkspaceGate>,
     read_only: bool,
     cargo_home: Option<Arc<tempfile::TempDir>>,
 }
@@ -231,6 +252,8 @@ impl LocalSandboxExecutor {
             .transpose()?;
         Ok(Self {
             work,
+            snapshots: Default::default(),
+            isolated: None,
             exe: exe.canonicalize()?,
             frozen,
             skills: global.roots(),
@@ -256,10 +279,12 @@ impl LocalSandboxExecutor {
     pub(crate) fn dummy() -> Self {
         Self {
             work: PathBuf::from("/"),
+            snapshots: Default::default(),
+            isolated: None,
             exe: PathBuf::from("/"),
             frozen: Vec::new(),
             skills: Vec::new(),
-            gate: Arc::new(AsyncMutex::new(())),
+            gate: Default::default(),
             read_only: false,
             cargo_home: None,
         }
@@ -637,11 +662,135 @@ impl Drop for Group {
 
 impl ToolExecutor for LocalSandboxExecutor {
     async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
-        let _guard = if matches!(name, "write" | "edit" | "bash") {
-            Some(self.gate.lock().await)
+        if matches!(name, "write" | "edit" | "bash") {
+            let _guard = self.gate.lock().await;
+            self.run(name, args).await
+        } else {
+            let _guard = self.gate.readers.read().await;
+            self.run(name, args).await
+        }
+    }
+}
+
+impl LocalSandboxExecutor {
+    pub fn persist_isolated(&mut self) -> Result<PathBuf> {
+        let dir = self.isolated.take().context("not an isolated workspace")?;
+        match Arc::try_unwrap(dir) {
+            Ok(dir) => {
+                let _ = dir.keep();
+                Ok(self.work.clone())
+            }
+            Err(dir) => {
+                self.isolated = Some(dir);
+                anyhow::bail!("workspace is still shared")
+            }
+        }
+    }
+
+    async fn transaction(
+        &self,
+        operation: &'static str,
+        id: &WsCheckpointId,
+        other: Option<&WsCheckpointId>,
+        dest: Option<&Path>,
+    ) -> Result<String> {
+        let store = self
+            .snapshots
+            .get_or_try_init(|| async { tempfile::tempdir() })
+            .await?;
+        let mut command = std::process::Command::new("/bin/bash");
+        command
+            .current_dir(&self.work)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("operation", operation)
+            .env("store", store.path().canonicalize()?)
+            .env("key", id.key()?.to_string())
+            .env("results", "")
+            .args(["-c", workspace::TRANSACTION]);
+        if let Some(other) = other {
+            command.env("other", other.key()?.to_string());
+        }
+        if let Some(dest) = dest {
+            command.env("dest", dest);
+        }
+        let guard = if matches!(operation, "checkpoint" | "restore") {
+            // Why: Waiting for a long mutation must not block other sessions' catalog reads.
+            let mutation = self.gate.lock().await;
+            let readers = self.gate.readers.clone().write_owned().await;
+            Some((mutation, readers))
         } else {
             None
         };
-        self.run(name, args).await
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            ensure!(owner.work.canonicalize()? == owner.work, "workspace moved");
+            let result = command.output()?;
+            ensure!(
+                result.status.success(),
+                "workspace {operation} failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+        })
+        .await?
+    }
+}
+
+impl TransactionalWorkspace for LocalSandboxExecutor {
+    type Isolated = Self;
+    async fn checkpoint(&self) -> Result<WsCheckpointId> {
+        let id = WsCheckpointId::new();
+        self.transaction("checkpoint", &id, None, None).await?;
+        Ok(id)
+    }
+    async fn restore(&self, id: &WsCheckpointId) -> Result<()> {
+        ensure!(!self.read_only, "read-only workspace");
+        self.transaction("restore", id, None, None).await?;
+        Ok(())
+    }
+    async fn spawn_isolated(&self, id: &WsCheckpointId) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        self.transaction("spawn", id, None, Some(dir.path()))
+            .await?;
+        let work = allowed(&dir.path().join("work"))?;
+        Ok(Self {
+            gate: queue(&work),
+            work,
+            isolated: Some(Arc::new(dir)),
+            frozen: vec![],
+            ..self.clone()
+        })
+    }
+    async fn diff_stats(
+        &self,
+        base: &WsCheckpointId,
+        target: &WsCheckpointId,
+    ) -> Result<workspace::DiffStats> {
+        let patch = tempfile::NamedTempFile::new()?;
+        self.transaction("stats", base, Some(target), Some(patch.path()))
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut input = patch.reopen()?;
+            let mut stats = workspace::PatchStats::new()?;
+            let mut buf = vec![0; 1024 * 1024];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    return stats.finish();
+                }
+                stats.push(&buf[..n])?;
+            }
+        })
+        .await?
+    }
+    async fn diff_text(&self, base: &WsCheckpointId, target: &WsCheckpointId) -> Result<String> {
+        workspace::normalize(
+            self.transaction("diff", base, Some(target), None).await?,
+            base,
+            target,
+        )
     }
 }

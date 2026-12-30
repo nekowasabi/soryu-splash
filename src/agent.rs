@@ -24,6 +24,7 @@ mod inspections;
 use inspections::{REPEAT_INSTRUCTION, compact_repeat};
 // Why: Reserve headroom so a summary request can be appended to the counted body without overflowing the window.
 const HANDOFF_HEADROOM: u32 = 4096;
+const THINKING_BUDGET: u32 = 12288;
 const SUMMARY_MAX_TOKENS: u32 = 2048;
 const SUMMARY_THINKING_BUDGET: u32 = 1024;
 // Why: Prompt-heavy turns predict little, so rebuild early before the window fills.
@@ -76,18 +77,65 @@ impl History {
             recent_timings: Vec::new(),
         }
     }
-    fn request(&self, defs: &[Value], penalty: bool) -> Value {
+    pub(crate) fn set_roles(&mut self, roles: &str) {
+        if let Some(task) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m["role"] == "user" && m["internal"] != true)
+        {
+            task["numbered_task"] = json!(true);
+        }
+        if let Some(system) = self.messages.first_mut().filter(|m| m["role"] == "system") {
+            let content = system["content"].as_str().unwrap_or_default();
+            if !content.ends_with(roles) {
+                system["content"] = json!(format!("{content}\n{roles}"));
+            }
+        } else {
+            self.messages
+                .insert(0, json!({"role":"system","content":roles}));
+        }
+    }
+    pub(crate) fn requirement_line(&self, line: usize) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m["numbered_task"] == true)?["content"]
+            .as_str()?
+            .lines()
+            .nth(line.checked_sub(1)?)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn request(&self, defs: &[Value], penalty: bool) -> Value {
         // Why: Many short repeated messages make input counting slow, so aggregate only old identical repeats and keep recent ones intact.
         let mut messages = compact_repeat(&self.messages);
         for m in &mut messages {
             if let Some(obj) = m.as_object_mut() {
+                // Why: Number the shared request only on the wire. Stored text remains the source for exact citations.
+                if obj.remove("numbered_task") == Some(Value::Bool(true))
+                    && let Some(text) = obj["content"].as_str()
+                {
+                    let numbered: String = text
+                        .split_inclusive('\n')
+                        .enumerate()
+                        .map(|(i, line)| {
+                            if line.trim().is_empty() {
+                                line.to_owned()
+                            } else {
+                                format!("[L{}] {line}", i + 1)
+                            }
+                        })
+                        .collect();
+                    obj.insert("content".into(), Value::String(numbered));
+                }
                 obj.remove("internal");
                 obj.remove("tool_notes");
                 obj.remove("handoff_note");
             }
         }
         let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
-            "reasoning_effort":self.effort,"priority":self.priority,"max_tokens":OUTPUT,"thinking_token_budget":12288,"temperature":0});
+            "reasoning_effort":self.effort,"priority":self.priority,"max_tokens":OUTPUT,"thinking_token_budget":THINKING_BUDGET,"temperature":0});
         self.sampling.apply(&mut body);
         if penalty {
             body["repetition_penalty"] = json!(1.08)
@@ -215,6 +263,18 @@ impl Session {
     pub fn snapshot(&self) -> Snapshot {
         self.committed.read().unwrap().clone()
     }
+    pub async fn adopt(&self, snapshot: Snapshot) -> Result<()> {
+        let _lock = self.serial.lock().await;
+        let (id, version) = {
+            let parent = self.committed.read().unwrap();
+            (parent.history.id.clone(), parent.history.version)
+        };
+        let mut winner = snapshot.fork(id, snapshot.history.version)?;
+        winner.history.version = winner.history.version.max(version);
+        self.next.fetch_max(winner.history.turn, Ordering::Relaxed);
+        self.commit(&mut winner);
+        Ok(())
+    }
     pub(crate) async fn append(&self, role: &str, content: String) {
         let _lock = self.serial.lock().await;
         let mut s = self.snapshot();
@@ -260,6 +320,42 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Episode {
+    pub max_turns: usize,
+    pub deadline: Option<tokio::time::Instant>,
+    pub max_tokens: u32,
+    pub thinking_token_budget: u32,
+    pub shared_roles: Option<&'static str>,
+    pub final_instruction: Option<&'static str>,
+}
+
+impl Default for Episode {
+    fn default() -> Self {
+        Self {
+            max_turns: 256,
+            deadline: None,
+            max_tokens: OUTPUT,
+            thinking_token_budget: THINKING_BUDGET,
+            shared_roles: None,
+            final_instruction: None,
+        }
+    }
+}
+
+fn may_mutate(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        "write" | "edit" => true,
+        "bash" => !crate::commands::read_only_inspection(
+            call.arguments["command"]
+                .as_str()
+                .unwrap_or_default()
+                .trim(),
+        ),
+        _ => false,
+    }
+}
+
 pub struct Agent<B> {
     pub backend: B,
     pub scheduler: Arc<TurnScheduler>,
@@ -271,7 +367,7 @@ impl<B: InferenceBackend> Agent<B> {
         Self {
             backend,
             scheduler: Arc::new(TurnScheduler::default()),
-            max_turns: 256,
+            max_turns: Episode::default().max_turns,
             deadline: None,
         }
     }
@@ -354,12 +450,12 @@ impl<B: InferenceBackend> Agent<B> {
         &self,
         h: &mut History,
         defs: &[Value],
-        penalty: bool,
+        progress: &Progress,
         cancel: &CancellationToken,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
     ) -> Result<(Value, u32)> {
-        let mut body = h.request(defs, penalty);
+        let mut body = h.request(defs, progress.penalty);
         let mut tokens = self.count_with_cancel(&body, cancel).await?;
         // Why: High water takes priority over the early prompt-ratio trigger.
         let reason = if tokens >= HIGH_WATER {
@@ -371,18 +467,25 @@ impl<B: InferenceBackend> Agent<B> {
         };
         if let Some(reason) = reason {
             if h.messages.len() > 2 {
-                let (handoff, usage, timings, handoff_reason, error) =
-                    if u64::from(tokens) + u64::from(HANDOFF_HEADROOM) <= u64::from(WINDOW) {
-                        self.try_handoff(h, &body, tokens, cancel, turn).await?
-                    } else {
-                        (
-                            None,
-                            Value::Null,
-                            Value::Null,
-                            "window".to_owned(),
-                            Value::Null,
-                        )
-                    };
+                let (handoff, usage, timings, handoff_reason, error) = if !progress
+                    .public_observations
+                    && u64::from(tokens) + u64::from(HANDOFF_HEADROOM) <= u64::from(WINDOW)
+                {
+                    self.try_handoff(h, &body, tokens, cancel, turn).await?
+                } else {
+                    (
+                        None,
+                        Value::Null,
+                        Value::Null,
+                        if progress.public_observations {
+                            "public observations"
+                        } else {
+                            "window"
+                        }
+                        .to_owned(),
+                        Value::Null,
+                    )
+                };
                 h.clear_timings();
                 WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, handoff.as_deref());
                 emit(
@@ -392,12 +495,12 @@ impl<B: InferenceBackend> Agent<B> {
                     json!({"reason": reason, "handoff": handoff_reason, "usage": usage, "timings": timings, "error": error}),
                 );
             }
-            body = h.request(defs, penalty);
+            body = h.request(defs, progress.penalty);
             tokens = self.count_with_cancel(&body, cancel).await?;
             if tokens > WINDOW - OUTPUT && h.messages.len() > 4 {
                 // Why: Only intervening requests are optional between the system/goal and latest request/summary.
                 h.messages.drain(2..h.messages.len() - 2);
-                body = h.request(defs, penalty);
+                body = h.request(defs, progress.penalty);
                 tokens = self.count_with_cancel(&body, cancel).await?;
             }
         }
@@ -438,6 +541,49 @@ impl<B: InferenceBackend> Agent<B> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<Outcome> {
+        type NoHook = fn(Snapshot) -> std::future::Ready<Result<()>>;
+        self.run_episode(
+            session,
+            tools,
+            prompt,
+            cancel,
+            observer,
+            None::<(Episode, NoHook)>,
+        )
+        .await
+    }
+
+    pub async fn run_episode<E, F, Fut>(
+        &self,
+        session: &Session,
+        tools: &E,
+        prompt: Option<String>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+        search: Option<(Episode, F)>,
+    ) -> Result<Outcome>
+    where
+        E: ToolExecutor,
+        F: FnOnce(Snapshot) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        let uniform = search.is_some();
+        let (episode, mut anchor) = match search {
+            Some((episode, hook)) => (episode, Some(hook)),
+            None => (
+                Episode {
+                    max_turns: self.max_turns,
+                    deadline: self.deadline,
+                    ..Episode::default()
+                },
+                None,
+            ),
+        };
+        ensure!(
+            (1..=OUTPUT).contains(&episode.max_tokens)
+                && episode.thinking_token_budget <= episode.max_tokens,
+            "invalid episode token budget"
+        );
         let _serial = tokio::select! {
             _=cancel.cancelled()=>bail!("cancelled"),
             guard=session.serial.lock()=>guard
@@ -447,21 +593,27 @@ impl<B: InferenceBackend> Agent<B> {
         if let Some(text) = prompt {
             s.history.append("user", text);
         }
+        if let Some(roles) = episode.shared_roles {
+            s.history.set_roles(roles);
+        }
         let mut defs = tools::definitions();
         defs.extend(vcm::definitions());
-        defs.extend(tools.extra_tools());
+        if uniform {
+            s.history.effort = Effort::High;
+        } else {
+            defs.extend(tools.extra_tools());
+        }
         let mut progress = Progress::default();
         let mut turns = 0;
         loop {
-            // Why: Instead of imposing both limits, use the trial deadline when given so quick turns can consume the available time.
-            if self.deadline.is_none() && turns >= self.max_turns {
+            if turns >= episode.max_turns {
                 return Ok(s.outcome(Status::Partial, "turn limit reached"));
             }
             turns += 1;
             let h = &mut s.history;
             h.turn = session.next_turn();
             let mut turn = TurnEnvelope::new(h.id.clone(), h.version, h.turn, h.salt.clone());
-            if let Some(deadline) = self.deadline {
+            if let Some(deadline) = episode.deadline {
                 let seconds = deadline
                     .saturating_duration_since(tokio::time::Instant::now())
                     .as_secs();
@@ -480,14 +632,32 @@ impl<B: InferenceBackend> Agent<B> {
                     h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
                 }
             }
-            let prepared = self
-                .prepare(h, &defs, progress.penalty, cancel, &mut turn, observer)
+            let remaining = episode.max_turns - turns + 1;
+            if uniform
+                && episode.final_instruction.is_none()
+                && (remaining == episode.max_turns / 2 || remaining == 4)
+            {
+                h.instruct(&format!("{remaining} turns left including this one. Stop exploring. Produce every requested file now from the actual inputs, then verify the saved files. Never fabricate missing results."));
+            }
+            let final_instruction = episode
+                .final_instruction
+                .filter(|_| turns == episode.max_turns);
+            if let Some(instruction) = final_instruction {
+                h.instruct(instruction);
+            }
+            progress.public_observations = episode.shared_roles.is_some() && anchor.is_some();
+            let mut prepared = self
+                .prepare(h, &defs, &progress, cancel, &mut turn, observer)
                 .await?;
+            if uniform {
+                prepared.0["max_tokens"] = json!(episode.max_tokens);
+                prepared.0["thinking_token_budget"] = json!(episode.thinking_token_budget);
+            }
             let reply = self
                 .infer_turn(
                     cancel,
                     h.priority,
-                    OUTPUT,
+                    episode.max_tokens,
                     &mut turn,
                     observer,
                     async move { Ok::<_, anyhow::Error>(prepared) },
@@ -525,6 +695,11 @@ impl<B: InferenceBackend> Agent<B> {
                 } else {
                     let error = reply.message["content"].as_str().unwrap_or("bad call");
                     emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
+                    let error = if progress.public_observations {
+                        "invalid tool call"
+                    } else {
+                        error
+                    };
                     h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
                 }
                 progress.penalty = true;
@@ -546,6 +721,9 @@ impl<B: InferenceBackend> Agent<B> {
                 }
                 continue;
             }
+            if final_instruction.is_some() && !reply.calls.is_empty() {
+                return Ok(s.outcome(Status::Partial, "tool call on answer-only turn"));
+            }
             let mut message = reply.message;
             if h.reasoning == ReasoningPolicy::Lean {
                 message
@@ -553,8 +731,30 @@ impl<B: InferenceBackend> Agent<B> {
                     .context("invalid message")?
                     .remove("reasoning_content");
             }
+            // Why: Capture before the entire assistant message so mixed batches cannot leak a proposed edit or dangling tool calls.
+            if anchor.is_some()
+                && reply.calls.iter().any(may_mutate)
+                && let Some(capture) = anchor.take()
+            {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => bail!("cancelled"),
+                    result = capture(s.clone()) => result?,
+                }
+            }
+            let h = &mut s.history;
+            progress.public_observations &= anchor.is_some();
+            let mut calls = reply.calls;
+            if progress.public_observations && !calls.is_empty() {
+                // Why: Commit the same public prefix the primary will actually use next. Never share model-authored ids, arguments, plans or reasoning.
+                let observations: Vec<_> = calls.iter_mut().enumerate().map(|(index,call)| {
+                    call.id=format!("observation-{}-{index}", h.turn);
+                    json!({"id":call.id, "type":"function", "function":{"name":call.name,"arguments":"{}"}})
+                }).collect();
+                message = json!({"role":"assistant","content":"","tool_calls":observations});
+            }
             h.messages.push(message);
-            if reply.calls.is_empty() {
+            if calls.is_empty() {
                 // Why: Independent writes in a shared worktree must not invalidate other clients' verification at final answer.
                 if h.require_verification
                     && let Some(verified) = &progress.verified_tree
@@ -573,6 +773,9 @@ impl<B: InferenceBackend> Agent<B> {
                         && progress.verified_tree.is_none();
                 if unverified && progress.unverified < 2 {
                     progress.unverified += 1;
+                    if progress.public_observations {
+                        h.messages.pop();
+                    }
                     h.instruct(
                         "Before finishing, respect all user constraints. Never repeat a one-shot command. \
                          If the user forbids additional tools, commands, or verification, call no additional tools and return the final answer immediately from the results already observed, even if unverified, preserving the specified format. \
@@ -606,7 +809,7 @@ impl<B: InferenceBackend> Agent<B> {
             let mut error = None;
             let mut read_tree = None;
             progress.executed = false;
-            for call in &reply.calls {
+            for call in &calls {
                 let result = if error.is_some() {
                     Ok("Skipped after tool failure.".to_owned())
                 } else {
@@ -629,10 +832,12 @@ impl<B: InferenceBackend> Agent<B> {
                 progress.cuts = 0;
             }
             if progress.penalty {
-                s.history.effort = match s.history.effort {
-                    Effort::Low | Effort::Medium => Effort::High,
-                    _ => Effort::XHigh,
-                };
+                if !uniform {
+                    s.history.effort = match s.history.effort {
+                        Effort::Low | Effort::Medium => Effort::High,
+                        _ => Effort::XHigh,
+                    };
+                }
                 s.history.instruct("Switch strategy. Do not repeat blocked operations. Make progress using a different hypothesis, change, or test.");
             }
             session.commit(&mut s);
@@ -644,7 +849,8 @@ impl<B: InferenceBackend> Agent<B> {
 }
 
 #[derive(Default)]
-struct Progress {
+pub(crate) struct Progress {
+    public_observations: bool,
     verified_tree: Option<String>,
     changed: bool,
     task_failed: bool,
@@ -734,11 +940,20 @@ impl Progress {
         })?;
         self.executed = true;
         self.observe(name, args, &output, digest, executor).await?;
-        if name == "todolist" && output.code == 0 {
+        if !self.public_observations && name == "todolist" && output.code == 0 {
             h.todos = args["todos"].clone()
         }
         let code = output.code;
-        let data = output.content();
+        // Why: The blind fork can also call mem_read, so hiding private data only in the preview is insufficient.
+        let data = if !self.public_observations {
+            output.content()
+        } else if read && code == 0 {
+            output.stdout
+        } else if name == "todolist" {
+            "Continue implementation without repeating the plan.".into()
+        } else {
+            "No public observation. Use read, ls, grep or glob for input data.".into()
+        };
         let (_, preview) = s
             .memory
             .save(HistoryVersion(h.version.0 + 1), data.as_bytes())?;
@@ -774,7 +989,7 @@ impl Progress {
         if name == "bash" {
             let cmd = args["command"].as_str().unwrap_or_default().trim();
             let check = args["verify"] == true && crate::commands::has_check(cmd);
-            if output.read_only && output.code == 0 && !check {
+            if output.read_only && !check {
                 return Ok(());
             }
             self.changed = true;
