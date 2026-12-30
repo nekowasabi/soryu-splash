@@ -304,14 +304,22 @@ pub enum Status {
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Outcome {
+    #[serde(skip)]
+    pub stop_reason: &'static str,
     pub session_id: SessionId,
     pub version: HistoryVersion,
     pub status: Status,
     pub text: String,
 }
 impl Snapshot {
-    fn outcome(&self, status: Status, text: impl Into<String>) -> Outcome {
+    pub(crate) fn outcome(
+        &self,
+        status: Status,
+        stop_reason: &'static str,
+        text: impl Into<String>,
+    ) -> Outcome {
         Outcome {
+            stop_reason,
             session_id: self.history.id.clone(),
             version: self.history.version,
             status,
@@ -455,7 +463,14 @@ impl<B: InferenceBackend> Agent<B> {
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
     ) -> Result<(Value, u32)> {
-        let mut body = h.request(defs, progress.penalty);
+        let request = |h: &History| {
+            let mut body = h.request(defs, progress.penalty);
+            body["max_tokens"] = json!(progress.episode.max_tokens);
+            body["thinking_token_budget"] = json!(progress.episode.thinking_token_budget);
+            body
+        };
+        let available = WINDOW - OUTPUT.max(progress.episode.max_tokens);
+        let mut body = request(h);
         let mut tokens = self.count_with_cancel(&body, cancel).await?;
         // Why: High water takes priority over the early prompt-ratio trigger.
         let reason = if tokens >= HIGH_WATER {
@@ -495,17 +510,17 @@ impl<B: InferenceBackend> Agent<B> {
                     json!({"reason": reason, "handoff": handoff_reason, "usage": usage, "timings": timings, "error": error}),
                 );
             }
-            body = h.request(defs, progress.penalty);
+            body = request(h);
             tokens = self.count_with_cancel(&body, cancel).await?;
-            if tokens > WINDOW - OUTPUT && h.messages.len() > 4 {
+            if tokens > available && h.messages.len() > 4 {
                 // Why: Only intervening requests are optional between the system/goal and latest request/summary.
                 h.messages.drain(2..h.messages.len() - 2);
-                body = h.request(defs, progress.penalty);
+                body = request(h);
                 tokens = self.count_with_cancel(&body, cancel).await?;
             }
         }
         ensure!(
-            tokens <= WINDOW - OUTPUT,
+            tokens <= available,
             "prompt plus reserved output exceeds window"
         );
         Ok((body, tokens))
@@ -580,7 +595,7 @@ impl<B: InferenceBackend> Agent<B> {
             ),
         };
         ensure!(
-            (1..=OUTPUT).contains(&episode.max_tokens)
+            (1..=vcm::MAX_OUTPUT).contains(&episode.max_tokens)
                 && episode.thinking_token_budget <= episode.max_tokens,
             "invalid episode token budget"
         );
@@ -598,16 +613,17 @@ impl<B: InferenceBackend> Agent<B> {
         }
         let mut defs = tools::definitions();
         defs.extend(vcm::definitions());
-        if uniform {
-            s.history.effort = Effort::High;
-        } else {
+        if !uniform {
             defs.extend(tools.extra_tools());
         }
-        let mut progress = Progress::default();
+        let mut progress = Progress {
+            episode,
+            ..Default::default()
+        };
         let mut turns = 0;
         loop {
             if turns >= episode.max_turns {
-                return Ok(s.outcome(Status::Partial, "turn limit reached"));
+                return Ok(s.outcome(Status::Partial, "turn_limit", "turn limit reached"));
             }
             turns += 1;
             let h = &mut s.history;
@@ -618,7 +634,7 @@ impl<B: InferenceBackend> Agent<B> {
                     .saturating_duration_since(tokio::time::Instant::now())
                     .as_secs();
                 if seconds == 0 {
-                    return Ok(s.outcome(Status::Partial, "deadline reached"));
+                    return Ok(s.outcome(Status::Partial, "deadline", "deadline reached"));
                 }
                 let stage = if seconds <= 180 {
                     2
@@ -629,6 +645,14 @@ impl<B: InferenceBackend> Agent<B> {
                 };
                 if stage > progress.warning {
                     progress.warning = stage;
+                    if uniform {
+                        emit(
+                            &mut turn,
+                            observer,
+                            "solver",
+                            json!({"phase":"time_warning","episode_turn":turns,"seconds_left":seconds}),
+                        );
+                    }
                     h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
                 }
             }
@@ -637,6 +661,12 @@ impl<B: InferenceBackend> Agent<B> {
                 && episode.final_instruction.is_none()
                 && (remaining == episode.max_turns / 2 || remaining == 4)
             {
+                emit(
+                    &mut turn,
+                    observer,
+                    "solver",
+                    json!({"phase":"turn_warning","episode_turn":turns,"turns_left":remaining}),
+                );
                 h.instruct(&format!("{remaining} turns left including this one. Stop exploring. Produce every requested file now from the actual inputs, then verify the saved files. Never fabricate missing results."));
             }
             let final_instruction = episode
@@ -646,13 +676,9 @@ impl<B: InferenceBackend> Agent<B> {
                 h.instruct(instruction);
             }
             progress.public_observations = episode.shared_roles.is_some() && anchor.is_some();
-            let mut prepared = self
+            let prepared = self
                 .prepare(h, &defs, &progress, cancel, &mut turn, observer)
                 .await?;
-            if uniform {
-                prepared.0["max_tokens"] = json!(episode.max_tokens);
-                prepared.0["thinking_token_budget"] = json!(episode.thinking_token_budget);
-            }
             let reply = self
                 .infer_turn(
                     cancel,
@@ -717,12 +743,16 @@ impl<B: InferenceBackend> Agent<B> {
                 progress.penalty = true;
                 session.commit(&mut s);
                 if progress.cuts >= 2 {
-                    return Ok(s.outcome(Status::Partial, "output limit reached"));
+                    return Ok(s.outcome(Status::Partial, "output_limit", "output limit reached"));
                 }
                 continue;
             }
             if final_instruction.is_some() && !reply.calls.is_empty() {
-                return Ok(s.outcome(Status::Partial, "tool call on answer-only turn"));
+                return Ok(s.outcome(
+                    Status::Partial,
+                    "answer_only_tool_call",
+                    "tool call on answer-only turn",
+                ));
             }
             let mut message = reply.message;
             if h.reasoning == ReasoningPolicy::Lean {
@@ -804,7 +834,11 @@ impl<B: InferenceBackend> Agent<B> {
                     }
                 };
                 session.commit(&mut s);
-                return Ok(s.outcome(status, text));
+                return Ok(s.outcome(
+                    status,
+                    if unverified { "unverified" } else { "answer" },
+                    text,
+                ));
             }
             let mut error = None;
             let mut read_tree = None;
@@ -850,6 +884,7 @@ impl<B: InferenceBackend> Agent<B> {
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    episode: Episode,
     public_observations: bool,
     verified_tree: Option<String>,
     changed: bool,

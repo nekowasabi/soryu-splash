@@ -96,6 +96,9 @@ pub(super) fn suite(task: &str) -> Option<FalsifierSuite> {
                     &format!("{schema}\n{}", include_str!("sound_pairs.py")),
                 ),
             ],
+            unverified: vec![
+                "generalization beyond training pairs using public inputs only".into(),
+            ],
             outputs: vec![rules.into(), ordering.into()],
             ..Default::default()
         });
@@ -114,6 +117,7 @@ pub(super) fn suite(task: &str) -> Option<FalsifierSuite> {
     ]) {
         let cases = include_str!("vf2_cases.py");
         return Some(FalsifierSuite {
+            unverified: vec!["VF2 speed after correctness checks".into()],
             checks: vec![check(
                 "graph-mappings",
                 HardInvariant,
@@ -170,6 +174,10 @@ mod tests {
     #[test]
     fn ordered_rules_distinguish_format_from_public_fit() -> anyhow::Result<()> {
         let suite = suite("/app/rules.json /app/ordering.txt /app/engine/apply.py /app/data/train.tsv proto_form modern_reflex Each pair must match exactly All five fields best partial solution").unwrap();
+        assert_eq!(
+            suite.unverified,
+            ["generalization beyond training pairs using public inputs only"]
+        );
         let root = tempfile::tempdir()?;
         let dir = root.path();
         fs::create_dir(dir.join("engine"))?;
@@ -209,6 +217,7 @@ def apply_cascade(word, rules):
     #[ignore = "requires NetworkX 3.4.2 in python3"]
     fn compare_with_networkx_and_isolated_mutations() -> anyhow::Result<()> {
         let suite = suite("import fast_networkx as fnx fnx.Graph fnx.DiGraph NetworkX 3.4.2 fnx.vf2pp_is_isomorphic fnx.vf2pp_isomorphism fnx.vf2pp_all_graph_isomorphisms node_label default_label /app").unwrap();
+        assert_eq!(suite.unverified, ["VF2 speed after correctness checks"]);
         let root = tempfile::tempdir()?;
         let good = r#"
 import networkx as nx

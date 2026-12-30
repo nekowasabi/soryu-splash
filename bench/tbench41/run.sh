@@ -12,6 +12,7 @@ export PYTHONPATH="$here" PATH="$HOME/.local/opt/apple-container/bin:$PATH"
 export LITELLM_LOCAL_MODEL_COST_MAP=True
 
 mkdir -p "$jobs"
+python3 "$here/experiment.py" "$jobs/$job"
 
 progress() {
   seen=
@@ -34,6 +35,6 @@ else
   set -f
   # shellcheck disable=SC2046 # one word per task name
   caffeinate -i sh "$here/../../scripts/tbench.sh" run -n 1 -y --job-name "$job" \
-    -a pi_local_agent:SoryuAgent -m local/glimmer_1_5 \
+    --config "$jobs/$job.agent.json" \
     $(python3 "$here/report.py" --exclude-args) "$@"
 fi

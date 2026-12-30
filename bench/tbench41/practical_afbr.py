@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pi_local_agent
 from docker_exec import isolated
-from practical_report import compare, falsifier_metrics, gate_finished
+from practical_report import CASES, compare, falsifier_metrics, gate_finished
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from practical import HUB
@@ -26,14 +26,6 @@ from practical import HUB
 sys.path.insert(0, str(HUB / "bench/enpitsu-noprose"))
 from bench_noprose import PROBLEMS, grade_python_isolated
 
-CASES = (
-    "p01_cron_next",
-    "p02_token_bucket",
-    "p03_dag_scheduler",
-    "p04_json_patch_rfc6902",
-    "p05_incident_windows",
-    "p06_bugfix_lru_ttl",
-)
 DELIVERY = """
 提出方法は次の指示で置き換えてください。コードを作業ディレクトリの solution.py に保存してください。
 公開仕様から選んだテストを bash の verify=true で実行し、結果を確認してから完了してください。

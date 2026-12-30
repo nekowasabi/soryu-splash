@@ -16,6 +16,7 @@ use std::{
 
 pub const WINDOW: u32 = 262144;
 pub const OUTPUT: u32 = 16384;
+pub const MAX_OUTPUT: u32 = 28672;
 pub const HIGH_WATER: u32 = 190000;
 const CHARS: usize = 6000;
 

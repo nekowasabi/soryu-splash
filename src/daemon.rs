@@ -498,6 +498,7 @@ async fn drive(
         )
         .await?;
         return Ok(Outcome {
+            stop_reason: "command",
             session_id: h.id,
             version: h.version,
             status,
@@ -596,6 +597,7 @@ async fn drive(
     s.save(&e)?;
     match result {
         Err(err) if err.is::<Approval>() => Ok(Outcome {
+            stop_reason: "command",
             status: Status::Blocked,
             session_id: h.id,
             version: e.session.snapshot().history.version,

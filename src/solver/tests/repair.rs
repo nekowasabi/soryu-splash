@@ -152,6 +152,7 @@ async fn missing_submission_import_does_not_disable_later_candidates() -> Result
         suite.validate(&snapshot)?;
         suite.controls(&workspace, &base).await?;
         let outcome = Outcome {
+            stop_reason: "fixture",
             session_id: id.clone(),
             version: snapshot.history.version,
             status,

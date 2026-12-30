@@ -178,6 +178,7 @@ expected=cur"#;
         checks.controls(&workspace, &base).await?;
         *workspace.answer.lock().unwrap() = observed.into();
         let outcome = Outcome {
+            stop_reason: "fixture",
             session_id: id.clone(),
             version: snapshot.history.version,
             status: Status::Complete,
@@ -315,6 +316,7 @@ async fn nested_token_bucket_trace_is_exact_but_a_measurement_needs_units() -> R
         checks.controls(&workspace, &base).await?;
         *workspace.answer.lock().unwrap() = observed.to_string();
         let outcome = Outcome {
+            stop_reason: "fixture",
             session_id: id.clone(),
             version: snapshot.history.version,
             status: Status::Complete,
@@ -461,6 +463,7 @@ expected = {**doc, key: ops[0]['value']}"#;
     );
     *workspace.answer.lock().unwrap() = expected.to_string();
     let outcome = Outcome {
+        stop_reason: "fixture",
         session_id,
         status: Status::Complete,
         version: snapshot.history.version,
@@ -504,5 +507,34 @@ raise RuntimeError("Do not execute")"#;
         serde_json::from_str::<Value>(&output.stdout)?,
         json!({"ops":[{"op":"add"}]})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_generated_checks_are_unmeasured_and_do_not_reach_repair() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let snapshot = Session::new(
+        History::new(
+            SessionId("oversize".into()),
+            "salt".into(),
+            vec![json!({"role":"user","content":"produce answer"})],
+        ),
+        root.path(),
+    )?
+    .snapshot();
+    let workspace = Workspace::default();
+    let base = workspace.checkpoint().await?;
+    for reference in [
+        "expected='z' * 70000".into(),
+        "expected=chr(39) * 5000".into(),
+        format!("expected=42\n#{}", "z".repeat(70000)),
+    ] {
+        let mut suite: FalsifierSuite = serde_json::from_str(&program(&reference))?;
+        suite.validate(&snapshot)?;
+        suite.controls(&workspace, &base).await?;
+        assert!(suite.checks.is_empty());
+        assert_eq!(suite.skipped, ["measure"]);
+        assert!(serde_json::to_string(&suite)?.len() < 200);
+    }
     Ok(())
 }

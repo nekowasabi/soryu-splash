@@ -8,9 +8,11 @@ import os
 import secrets
 import shlex
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
+import candidate_archive
 from harbor.agents.base import BaseAgent
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,6 +89,22 @@ results=/results
 """
             if clone:
                 prefix += f"cd {clone}/work\nresults={clone}/root/results\n"
+            # Why: Dropping capabilities removes root's search access to public 0444 directories.
+            if not clone and command.startswith("operation=spawn\n"):
+                command += """
+if [[ "$PWD" == /app && -d "$dest/work/data" && ! -L "$dest/work/data" &&
+      $(stat -c %u:%a "$dest/work/data") == 0:444 ]]; then
+    mkdir "$dest/.data-x"
+    chmod u+x "$dest/work/data"
+fi
+"""
+            elif clone and command.startswith("operation=checkpoint\n"):
+                command += """
+if [[ -d ../.data-x && -d "$src/work/data" && ! -L "$src/work/data" &&
+      $(stat -c %u:%a "$src/work/data") == 0:544 ]]; then
+    chmod 0444 "$src/work/data"
+fi
+"""
             return prefix + command
         if not clone:
             return command
@@ -231,12 +249,16 @@ def usage(event):
     u = d["usage"]
     t = d["timings"]
     return {
+        "candidate_id": d.get("candidate_id"),
         "prompt_tokens": u["prompt_tokens"],
         "completion_tokens": u["completion_tokens"],
         "cached_tokens": u["prompt_tokens_details"]["cached_tokens"],
         "reasoning_tokens": u["completion_tokens_details"]["reasoning_tokens"],
         "finish": d["finish_reason"],
         "effort": d["effort"],
+        "temperature": d.get("temperature"),
+        "top_p": d.get("top_p"),
+        "top_k": d.get("top_k"),
         "max_tokens": d["max_tokens"],
         "thinking_token_budget": d["thinking_token_budget"],
         "prompt_ms": t["prompt_ms"],
@@ -247,6 +269,10 @@ def usage(event):
 
 
 class SoryuAgent(BaseAgent):
+    def __init__(self, *args, experiment=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.experiment = experiment or {}
+
     @staticmethod
     def name():
         return "soryu"
@@ -263,6 +289,22 @@ class SoryuAgent(BaseAgent):
     async def run(self, instruction, environment, context):
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         bridge = Bridge(environment)
+        capture = self.experiment.get("capture_candidates", False)
+        ended = []
+        if capture:
+            if self.cwd != "/app":
+                raise ValueError("候補保存には /app を作業場所とする課題が必要です")
+            paths = candidate_archive.artifact_paths(environment)
+            candidate_archive.validate(paths)
+            metadata = {
+                "binary_sha256": hashlib.sha256(BINARY.read_bytes()).hexdigest(),
+                "image": environment.task_env_config.docker_image,
+                "dependencies": await candidate_archive.dependencies(environment),
+                "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
+                "settings": self.experiment,
+                "started_at": time.time(),
+            }
+            (self.logs_dir / "capture.json").write_text(json.dumps(metadata))
         calls = []
         status = "error"
         server = await asyncio.start_server(bridge.handle, "127.0.0.1", 0)
@@ -292,6 +334,7 @@ class SoryuAgent(BaseAgent):
                     proc.stdin.write(
                         json.dumps(
                             {
+                                **self.experiment,
                                 "port": port,
                                 "token": bridge.token,
                                 "cwd": self.cwd,
@@ -309,6 +352,8 @@ class SoryuAgent(BaseAgent):
                     ):
                         async for line in proc.stdout:
                             event = json.loads(line)
+                            if capture:
+                                event["recorded_at"] = time.time()
                             if event["kind"] == "usage":
                                 row = usage(event)
                                 calls.append(row)
@@ -320,6 +365,12 @@ class SoryuAgent(BaseAgent):
                             elif event["kind"] == "outcome":
                                 status = event["data"]["status"]
                             else:
+                                if (
+                                    capture
+                                    and event["kind"] == "solver"
+                                    and event["data"]["phase"] == "candidate_end"
+                                ):
+                                    ended.append(event["data"])
                                 print(json.dumps(event), file=events, flush=True)
                     code = await proc.wait()
                     if (code, status) not in (
@@ -339,6 +390,43 @@ class SoryuAgent(BaseAgent):
                     for task in pending:
                         task.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
+                    if capture:
+                        metadata["generation_finished_at"] = time.time()
+                        failures = []
+                        for data in ended:
+                            try:
+                                cid = str(uuid.UUID(data["candidate_id"]))
+                                if not data.get("checkpoint"):
+                                    raise ValueError("no checkpoint")
+                                await candidate_archive.save(
+                                    environment,
+                                    bridge.store,
+                                    data["checkpoint"],
+                                    paths,
+                                    self.logs_dir / "candidates" / cid,
+                                )
+                            except (
+                                OSError,
+                                ValueError,
+                                RuntimeError,
+                                KeyError,
+                                TypeError,
+                            ) as error:
+                                # Why: One lost checkpoint invalidates comparison, but not the remaining evidence.
+                                failures.append(
+                                    {
+                                        "candidate_id": data.get("candidate_id"),
+                                        "error": type(error).__name__,
+                                    }
+                                )
+                        metadata[
+                            "dependencies_after"
+                        ] = await candidate_archive.dependencies(environment)
+                        metadata["archive_errors"] = failures
+                        metadata["archive_finished_at"] = time.time()
+                        (self.logs_dir / "capture.json").write_text(
+                            json.dumps(metadata)
+                        )
                     if bridge.used:
                         await environment.exec(
                             f"test ! -d {bridge.store}/stage.*/old && rm -rf -- {bridge.store}"

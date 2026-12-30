@@ -41,14 +41,20 @@ class ProbeTest(unittest.TestCase):
         self.assertNotIn("--port", argv)
 
     def test_gpu_wait_and_hold_limits(self):
-        for flags, wait, hold in [
-            ([], 3600, 1800),
-            (["--resident"], 2400, float("inf")),
+        for flags, minutes, wait, hold in [
+            ([], None, 3600, 1800),
+            ([], "120", 3600, 7500),
+            (["--resident"], None, 2400, float("inf")),
         ]:
             guard = Mock(return_value=nullcontext(42))
             output = io.StringIO()
             with (
                 patch.dict(sys.modules, gpu_guard=SimpleNamespace(reserve_gpu=guard)),
+                patch.dict(
+                    os.environ,
+                    {"SORYU_TRIAL_MINUTES": minutes} if minutes else {},
+                    clear=True,
+                ),
                 patch.object(sys, "argv", ["launcher", *flags, "--", "work"]),
                 patch.object(sys, "stderr", output),
                 patch.object(sys, "path", sys.path.copy()),

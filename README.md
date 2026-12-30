@@ -32,7 +32,7 @@ soryu
 
 ローカルツールには macOS の `sandbox-exec` または Linux の `bwrap` が必須。検索に `rg`、子作業ツリーに `git wt` を用いる。
 
-専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.3-muse-affine/splash`（公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットで起動する。soryu が自動起動する Splash は、状態ディレクトリの `splash-cache`（`0700`、それ以外なら起動を拒否）に KV を暗号化して残し、停止やアイドル解放の後も続きから使える。上限は Splash の `auto`（空きの4分の1、最大 32 GiB）。鍵は `~/models/muse-glimmer-home/Library/Application Support/Splash/thinking.key` にあり、同じユーザーのプログラムからは両方読める。消すには `soryu stop` の後で `splash-cache` を削除すること。`bench` から `start-splash-soryu.sh` を直接使う場合はキャッシュなしのままである。ジョブとして起動する場合の GPU 待機上限は60分、取得後の占有上限は起動時間を含めて30分。配分の仕様と検証手順は [GPU 割り振りの検証](docs/requirements/gpu-allocation-verification.md) を参照。測定記録は [persistent-cache](docs/evidence/persistent-cache/README.md) にある。
+専用 Splash の起動には `uv` と `~/repos/local-llm-hub/bench/gpu_guard.py` を使用する。ハブの場所は `LOCAL_LLM_HUB_DIR` で変更できる。既定の専用ビルドは `~/opt/splash-1.9.3-muse-affine/splash`（公式の 1.9.3 には、この構成が使う `SPLASH_MUSE_DRAFT_MAP` と 32 行検証が無い）、重み・草稿・語彙表は `~/models/muse-glimmer-1.5-{mixed,assistant}` を参照する。ハブと同じロックを保持し、一時 Unix ソケットで起動する。soryu が自動起動する Splash は、状態ディレクトリの `splash-cache`（`0700`、それ以外なら起動を拒否）に KV を暗号化して残し、停止やアイドル解放の後も続きから使える。上限は Splash の `auto`（空きの4分の1、最大 32 GiB）。鍵は `~/models/muse-glimmer-home/Library/Application Support/Splash/thinking.key` にあり、同じユーザーのプログラムからは両方読める。消すには `soryu stop` の後で `splash-cache` を削除すること。`bench` から `start-splash-soryu.sh` を直接使う場合はキャッシュなしのままである。ジョブとして起動する場合の GPU 待機上限は60分、取得後の占有上限は既定で起動時間を含めて30分。配分の仕様と検証手順は [GPU 割り振りの検証](docs/requirements/gpu-allocation-verification.md) を参照。測定記録は [persistent-cache](docs/evidence/persistent-cache/README.md) にある。
 
 手動で起動するには `soryu serve --root DIR` を使う。既に管理している Splash があれば `SORYU_SPLASH_SOCKET` または `soryu serve --splash-socket PATH --root DIR` で指定できる。外部から指定した Splash は `soryu stop` でも停止しない。
 
@@ -189,6 +189,40 @@ scripts/start-splash-soryu.sh --context 262144 -- python3 -B bench/session_probe
 出力が 16,384 トークンで切れたとき、Splash が `metrics.continuation` を返せば、同じ要求を最大2回（合計 49,152 トークン）自動で続ける。パッチの無い Splash や、反復の介入後、窓に収まらないときは、従来どおり分割の指示に落ちる。[Splash 1.9.3 continuation](patches/splash-1.9.3-continuation/README.md) のパッチを当てた Splash が前提である。既定の専用ビルド（1.9.3）には適用済みである。
 
 Terminal-Bench は `scripts/start-splash-soryu.sh` を通して `bench/tbench41/run.sh` に新しいジョブ名と対象課題を渡す。Harbor は試行ごとに異なる認証トークンを持つ。ツールは課題コンテナに転送し、接続に失敗したときは実行を停止する。
+
+### Terminal-Bench の実験条件を指定する
+
+リリース版をビルドし、1回の起動につき1課題を指定する。次の例は60分枠で、改善が続く間だけ候補を追加する。
+
+```sh
+cargo build --release --locked
+SORYU_EFFORT=xhigh SORYU_TEMPERATURE=1.0 SORYU_TRIAL_MINUTES=60 SORYU_EXTEND=1 \
+  scripts/start-splash-soryu.sh -- sh bench/tbench41/run.sh phase4-run1 -i terminal-bench/sound-change-cascade
+```
+
+| 環境変数 | 指定できる値 | 省略時 |
+|---|---|---|
+| `SORYU_EFFORT` | `high`、`xhigh` | `high` |
+| `SORYU_TEMPERATURE` | `0`、`1`、`1.0`。指定時は両条件で `top_p=0.95`、`top_k=64` | 温度0、`top_p=1`、`top_k=0` |
+| `SORYU_TRIAL_MINUTES` | `15`、`30`、`60`、`120` | soryu は30分枠。Harbor は課題の既定期限を使用 |
+| `SORYU_THINKING_BUDGET` | `12288`、`24576`。回答用に4,096を加えた総出力枠を確保 | `12288` |
+| `SORYU_TURN_MULTIPLIER` | `1`、`2`。主候補32、分岐24、後続のある `Wider` 12の各上限に掛ける | `1` |
+| `SORYU_EXTEND` | `1` で計画消費後も、直前の変更が過去最高の実測値を更新した間だけ `Deeper` を追加。満点、停滞、比較不能、探索期限で終了 | `0`。主候補を含め最大4候補 |
+| `SORYU_SINGLE_TRACK` | `1` で条件B。主候補だけを最大256ターン探索し、探索凍結前に最終ターン180秒と検査240秒を暫定で確保する。ターン倍増、改善延長、分岐実験とは併用不可 | `0` |
+| `SORYU_CAPTURE_CANDIDATES` | `1` で選択後に全候補の提出ファイルを回収する。`SORYU_TRIAL_MINUTES` の指定が必要。Harbor の期限だけに60秒を加える | `0` |
+| `SORYU_RETRY_UNVERIFIED` | `1` で、公開検査で未確認の要件が残ったまま完了する場合に別案を1回試す | `0` |
+| `SORYU_DEEPER_SUMMARY` | `1` で `Deeper` に親の確認結果と提出状況を渡す | `0` |
+| `SORYU_STAGNATION_WIDER_ONCE` | `1` で、計画消費後に実測値が停滞して時間が残っていれば `Wider` を1回追加する | `0` |
+
+推論強度と温度は主候補と分岐候補に適用する。計画生成は `high`、温度1、反証器は `high`、温度0で固定する。再開時は同じ条件を指定する。条件を変えるときはジョブ名も変える。
+
+思考予算とターン数の効果は別々のジョブで比べる。いずれも計画生成と反証器には適用しない。`bench/tbench41/report.py JOB --cuts` の `candidate_thinking_capped / candidate_requests` は候補生成の思考上限到達率を示す。`candidate_turn_limits / candidate_stops_recorded` は終了理由が記録された候補のうちターン上限で止まった割合を示す。分母が0なら判定できない。
+
+時間を指定すると、モデルへの指示と Harbor のエージェント実行期限の基準がその時間になる。soryu は終了処理に20秒、その内側で成果物の復元などに180秒を残す。非常駐 Splash の GPU 占有上限は起動・準備用の5分を加えたジョブ全体の時間で、準備が長引くと試行時間が短くなる。
+
+試行ごとの `agent/requests.jsonl` に推論設定とトークン使用量が残る。`agent/events.jsonl` の `candidate_start` と `candidate_end` は生成ごとに1組、`gate` は再検査ごとに同じ `candidate_id` で記録する。`remaining_ms` は生成開始時には候補の期限、検査時と探索終了時には試行の期限までの残り時間を示す。
+
+[候補の保存・復元と比較の停止条件](docs/requirements/afbr-candidate-replay.md) に従って、実験版の固定と独立採点を行う。
 
 盲検反証と巻き戻しの検証条件、実務6問の所要時間、未解決8問の公式採点は [Issue #40 の検証記録](docs/evidence/afbr/README.md) にまとめた。
 

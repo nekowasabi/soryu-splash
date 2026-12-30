@@ -1,5 +1,14 @@
 """既存の実務課題で回帰を判定する。"""
 
+CASES = (
+    "p01_cron_next",
+    "p02_token_bucket",
+    "p03_dag_scheduler",
+    "p04_json_patch_rfc6902",
+    "p05_incident_windows",
+    "p06_bugfix_lru_ttl",
+)
+
 
 def gate_finished(events):
     phases = {event["phase"] for event in events}
@@ -43,6 +52,8 @@ def falsifier_metrics(events):
 
 
 def compare(before, after):
+    if [r["task"] for r in before] != [r["task"] for r in after]:
+        raise ValueError("変更前後で実務6問の課題と順序をそろえてください")
     by_task = [
         {
             "task": old["task"],
@@ -61,6 +72,8 @@ def compare(before, after):
 
 
 def summarize_regression(by_task):
+    if tuple(row["task"] for row in by_task) != CASES:
+        raise ValueError("実務6問を CASES の順に各1件指定してください")
     before_s = sum(row["before_s"] for row in by_task)
     after_s = sum(row["after_s"] for row in by_task)
     time_target_met = after_s <= before_s * 1.25

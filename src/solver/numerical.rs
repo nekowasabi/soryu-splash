@@ -38,6 +38,9 @@ pub(super) fn suite(task: &str) -> Option<FalsifierSuite> {
         accuracy.timeout_secs = 180;
         return Some(FalsifierSuite {
             checks: vec![link, accuracy],
+            unverified: vec![
+                "accuracy on the original equation beyond manufactured solutions".into(),
+            ],
             outputs: vec![cpp.into()],
             ..Default::default()
         });
@@ -86,6 +89,7 @@ pub(super) fn suite(task: &str) -> Option<FalsifierSuite> {
                     &format!("{schema}\n{}", include_str!("contact_dynamics.py")),
                 ),
             ],
+            unverified: vec!["robustness to perturbations of the public configuration".into()],
             outputs: outputs.map(String::from).into(),
             ..Default::default()
         });
@@ -130,6 +134,10 @@ mod tests {
     #[ignore = "requires NumPy in python3"]
     fn torque_limit_is_inclusive() {
         let suite = suite("PyDrake /app/results/walk.npz /app/results/jump.npz /app/results/run.npz /app/submission/solve.py /app/configs/visible.json contact_forces all entries must stay within ±500 both the floating-base and full inverse-dynamics residuals must remain below `30` 0.005 100 N 8000 N/s 3500 N·m/s 25 or more samples 12 or more samples").unwrap();
+        assert_eq!(
+            suite.unverified,
+            ["robustness to perturbations of the public configuration"]
+        );
         let fixture = r#"
 import numpy as np
 os.mkdir('configs')
@@ -157,6 +165,10 @@ for gait, mode in modes.items():
     )]
     fn zero_solution_links_but_fails_manufactured_probe() {
         let suite = suite(r"Kuramoto-Sivashinsky unit disk /app/solution.cpp /app/oracle.hpp oracle_hessian_u void u_hat(const double* xs, int n, double* out); g++ -O3 -std=c++17 -DKS_SOLVER_LIBRARY -I/app relative MSE at hidden evaluation points must be at most $ 10^{-7} $").unwrap();
+        assert_eq!(
+            suite.unverified,
+            ["accuracy on the original equation beyond manufactured solutions"]
+        );
         let fixture = r#"
 open("oracle.hpp", "w").close()
 open("solution.cpp", "w").write('extern "C" void u_hat(const double*,int n,double* out){while(n--) *out++=0;}')

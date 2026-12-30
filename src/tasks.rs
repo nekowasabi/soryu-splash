@@ -483,6 +483,7 @@ impl Workers {
         let text = format!("{SKIP}\n作業ディレクトリ {}\n{}", path.display(), answer);
         self.parent.append("assistant", text.clone()).await;
         Ok(Outcome {
+            stop_reason: "command",
             session_id: snapshot.history.id,
             version: self.parent.snapshot().history.version,
             status,
@@ -541,6 +542,7 @@ impl Workers {
         );
         self.parent.append("assistant", text.clone()).await;
         Ok(Outcome {
+            stop_reason: "command",
             session_id: h.id.clone(),
             version: self.parent.snapshot().history.version,
             status: Status::Complete,
