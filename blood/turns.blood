@@ -1,0 +1,498 @@
+/// Runs a session: one request after another until the model gives a verified answer.
+namespace soryu.agent
+
+/// Leaves room for a summary request on top of the counted one.
+const HANDOFF_HEADROOM: u64 = 4096
+const SUMMARY_TOKENS: u32 = 2048
+const SUMMARY_THINKING: u64 = 1024
+const LOOK_NS: u64 = 3_000_000
+
+const SUMMARY: str = "Summarize the current work as a handoff note for the next turn. Do not call any tools and do not answer the unfinished request. Write only these four items concisely: (1) confirmed facts and current work state; (2) changed files and their intent; (3) hypotheses tried and discarded and the reason for failure, so they are not retried; (4) tool result numbers (#N) to consult and the next step. If a previous handoff note exists, include any of its content that is still valid."
+const BEFORE_FINISHING: str = "Before finishing, respect all user constraints. Never repeat a one-shot command. If the user forbids additional tools, commands, or verification, call no additional tools and return the final answer immediately from the results already observed, even if unverified, preserving the specified format. Otherwise, use bash with verify=true for an independent check. To report an observed result, corroborate the recorded exit status by inspecting the script, logs or artifacts without rerunning it. For changes, test actual behavior and edge cases against the requirements and fix failures. Unrelated search is not verification. A printed claim or a build alone is insufficient. The previous answer was not delivered to the user. After verification, give a self-contained answer including all requested details and failures."
+
+/// The tools of one session, and the workspace behind them.
+pub service soryu.Tools {
+    fn execute(name: str, args: std.json.Value, stop: std.tasks.CancelToken) -> soryu.tools.Ran fails { soryu.Failure }
+    /// Whether the session may start workers.
+    fn delegates() -> bool
+    fn checkpoint(stop: std.tasks.CancelToken) -> str fails { soryu.Failure }
+}
+
+pub struct Snapshot {
+    pub history: soryu.history.History
+    pub memory: soryu.memory.Store
+}
+
+pub fn Snapshot.fork(s: Snapshot, id: str, version: u64) -> Snapshot needs { std.sys.Fs } fails { soryu.Failure } {
+    if s.history.version != version { fail soryu.failure("stale history version") }
+    let history = s.history.clone()
+    history.id = id.clone()
+    history.guard = soryu.action.Guard.new()
+    history.clear_timings()
+    Snapshot { history, memory: s.memory.fork(id, version)? }
+}
+
+/// A conversation. Readers always see the last committed state, never one being worked on.
+pub struct Session {
+    priv busy: std.sync.Atomic<bool>
+    priv committed: std.sync.Mutex<Snapshot>
+    priv next: std.sync.Atomic<u64>
+    priv dirty: std.sync.Atomic<bool>
+}
+
+pub fn restore(s: Snapshot) -> Session {
+    Session {
+        busy: std.sync.Atomic.new(false), next: std.sync.Atomic.new(s.history.turn),
+        committed: std.sync.Mutex.new(s.clone()), dirty: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn Session.close(move s: Session) {
+    let Session { busy: _, committed, next: _, dirty: _ } = move s
+    let _ = std.sync.Mutex.into_inner(move committed)
+}
+
+/// Waits until no other request works on the session. False when `stop` came first.
+pub fn Session.lock(s: Session, stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    loop {
+        if s.busy.compare_exchange(false, true, .AcqRel, .Acquire).1 { return true }
+        if stop.wait_timeout(LOOK_NS) { return false }
+    }
+}
+
+pub fn Session.unlock(s: Session) { s.busy.store(false, .Release) }
+pub fn Session.next_turn(s: Session) -> u64 { s.next.fetch_add(1, .Relaxed) + 1 }
+pub fn Session.snapshot(s: Session) -> Snapshot { s.committed.with { mut c => c.clone() } }
+pub fn Session.version(s: Session) -> u64 { s.committed.with { mut c => c.history.version } }
+pub fn Session.is_dirty(s: Session) -> bool { s.dirty.load(.Relaxed) }
+pub fn Session.mark_saved(s: Session) { s.dirty.store(false, .Relaxed) }
+
+/// Makes `now` the session's state. The caller holds the lock.
+pub fn Session.commit(s: Session, mut now: Snapshot) {
+    now.history.turn = s.next.load(.Relaxed)
+    now.history.version += 1
+    s.committed.with { mut c => c = now.clone() }
+    s.dirty.store(true, .Relaxed)
+}
+
+/// Replaces the session's history by the one of `winner`.
+pub fn Session.adopt(s: Session, winner: Snapshot, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks } fails { soryu.Failure } {
+    if !s.lock(stop) { fail soryu.failure("cancelled") }
+    defer s.unlock()
+    let (id, version) = s.committed.with { mut c => (c.history.id.clone(), c.history.version) }
+    let now = winner.fork(id, winner.history.version)?
+    now.history.version = std.num.max(now.history.version, version)
+    if s.next.load(.Relaxed) < now.history.turn { s.next.store(now.history.turn, .Relaxed) }
+    s.commit(mut now)
+}
+
+pub fn Session.append(s: Session, role: str, text: str, stop: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { soryu.Failure } {
+    if !s.lock(stop) { fail soryu.failure("cancelled") }
+    defer s.unlock()
+    let now = s.snapshot()
+    now.history.append(role, text)
+    s.commit(mut now)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status { Complete, Partial, Blocked }
+
+pub fn Status.wire(s: Status) -> str { match s { .Complete => "complete", .Partial => "partial", .Blocked => "blocked" } }
+
+pub struct Outcome {
+    pub session: str
+    pub version: u64
+    pub status: Status
+    pub text: str
+}
+
+pub fn Outcome.to_json(o: Outcome) -> std.json.Value {
+    soryu.json.object([
+        ("session_id", soryu.json.str(o.session)), ("version", soryu.json.num(o.version)), ("status", soryu.json.str(o.status.wire())), ("text", soryu.json.str(o.text)),
+    ])
+}
+
+priv fn Snapshot.outcome(s: Snapshot, status: Status, text: str) -> Outcome {
+    Outcome { session: s.history.id.clone(), version: s.history.version, status, text: text.clone() }
+}
+
+/// The limits of one request.
+pub struct Episode {
+    pub max_turns: u64
+    /// On the monotonic clock.
+    pub deadline: Option<u64>
+    pub max_tokens: u32
+    pub thinking: u32
+    pub roles: Option<str>
+    pub final_instruction: Option<str>
+    /// One candidate of a search: every candidate gets the same tools, effort and budget.
+    pub uniform: bool
+    /// Records the state just before the first change.
+    pub anchored: bool
+}
+
+pub fn Episode.default() -> Episode {
+    Episode {
+        max_turns: 256, deadline: .None, max_tokens: soryu.memory.OUTPUT, thinking: soryu.history.THINKING_BUDGET,
+        roles: .None, final_instruction: .None, uniform: false, anchored: false,
+    }
+}
+
+/// The history before the first change, and the workspace checkpoint that goes with it.
+pub struct Anchor {
+    pub before: Snapshot
+    pub checkpoint: str
+}
+
+pub struct Progress {
+    /// Other candidates will share these results, so nothing private may enter them.
+    priv shared: bool
+    priv verified: Option<str>
+    priv changed: bool
+    priv task_failed: bool
+    priv penalty: bool
+    priv cuts: u32
+    priv unverified: u32
+    priv invalid: u32
+    priv warning: u32
+    priv rebuilt: bool
+    priv executed: bool
+}
+
+pub fn Progress.new() -> Progress {
+    Progress {
+        shared: false, verified: .None, changed: false, task_failed: false, penalty: false, cuts: 0, unverified: 0,
+        invalid: 0, warning: 0, rebuilt: false, executed: false,
+    }
+}
+
+priv fn may_mutate(call: soryu.stream.ToolCall) -> bool {
+    match call.name {
+        "write" | "edit" => true,
+        "bash" => !soryu.commands.read_only_inspection(soryu.text.trim(soryu.json.text(call.arguments, "command") ?? "")),
+        _ => false,
+    }
+}
+
+/// Waits for the model and asks it for one reply.
+pub fn infer(core: soryu.Core, priority: soryu.Priority, body: std.json.Value, tokens: u32, output: u32, mut turn: soryu.Turn, stop: std.tasks.CancelToken) -> soryu.stream.Reply
+    needs { soryu.Machine, soryu.Observe } fails { soryu.Failure } {
+    let lane = core.scheduler.admit(priority, tokens, output, stop)? ?? fail soryu.failure("cancelled")
+    defer core.scheduler.release(lane)
+    core.splash.infer(body, mut turn, stop)?
+}
+
+struct Handoff { note: Option<str>, usage: std.json.Value, timings: std.json.Value, reason: str, error: std.json.Value }
+
+priv fn hand_off(core: soryu.Core, h: soryu.history.History, body: std.json.Value, tokens: u32, turn: soryu.Turn, stop: std.tasks.CancelToken) -> Handoff
+    needs { soryu.Machine } fails { soryu.Failure } {
+    let messages = h.messages.clone()
+    let sent = soryu.json.field(body, "messages")
+    messages.clear()
+    for i in 0..sent.len() { if sent.at_view(i) is .Some(m) { messages.push(m.to_owned()) } }
+    messages.push(soryu.json.object([("role", soryu.json.str("user")), ("content", soryu.json.str(SUMMARY))]))
+    let ask = soryu.json.with(body, "messages", .Some(soryu.json.list(messages)))
+    ask = soryu.json.with(ask, "max_tokens", .Some(soryu.json.num(SUMMARY_TOKENS.to_u64())))
+    ask = soryu.json.with(ask, "thinking_token_budget", .Some(soryu.json.num(SUMMARY_THINKING)))
+    let own = soryu.Turn.new(h.id, h.version, turn.id, h.salt)
+    let got = provide { soryu.Observe.Quiet } { try infer(core, h.priority, ask, tokens, SUMMARY_TOKENS, mut own, stop) }
+    match got {
+        .Ok(reply) => {
+            let text = soryu.json.text(reply.message, "content") ?? ""
+            let good = reply.finish_reason == "stop" && reply.calls.is_empty() && !soryu.text.blank(text)
+            Handoff {
+                note: if good { .Some(text) } else { .None }, usage: reply.usage.clone(), timings: reply.timings.clone(),
+                reason: if good { "ok" } else { reply.finish_reason.clone() }, error: .Null,
+            }
+        },
+        .Err(e) => {
+            if stop.is_cancelled() { fail e.clone() }
+            Handoff { note: .None, usage: .Null, timings: .Null, reason: "error", error: soryu.json.str(e.message) }
+        },
+    }
+}
+
+/// The next request and its size. A history that grew too large is first cut to a summary.
+pub fn prepare(core: soryu.Core, mut h: soryu.history.History, defs: std.json.Value, progress: Progress, mut turn: soryu.Turn, stop: std.tasks.CancelToken) -> (std.json.Value, u32)
+    needs { soryu.Machine, soryu.Observe } fails { soryu.Failure } {
+    let room = soryu.memory.WINDOW - soryu.memory.OUTPUT
+    let body = h.request(defs, progress.penalty)
+    let tokens = core.splash.count(body, stop)?
+    let why = if tokens >= soryu.memory.HIGH_WATER { "high_water" } else if h.prompt_heavy(tokens) { "prompt_ratio" } else { "" }
+    if !why.is_empty() {
+        if h.messages.len() > 2 {
+            let fits = tokens.to_u64() + HANDOFF_HEADROOM <= soryu.memory.WINDOW.to_u64()
+            let made = if !progress.shared && fits { hand_off(core, h, body, tokens, turn, stop)? } else {
+                Handoff { note: .None, usage: .Null, timings: .Null, reason: if progress.shared { "public observations" } else { "window" }, error: .Null }
+            }
+            h.clear_timings()
+            soryu.memory.rebuild(mut h.messages, h.todos, made.note)
+            turn.emit("memory_rebuild", soryu.json.object([
+                ("reason", soryu.json.str(why)), ("handoff", soryu.json.str(made.reason)), ("usage", made.usage.clone()), ("timings", made.timings.clone()), ("error", made.error.clone()),
+            ]))
+        }
+        body = h.request(defs, progress.penalty)
+        tokens = core.splash.count(body, stop)?
+        let n = h.messages.len()
+        if tokens > room && n > 4 {
+            // Only the requests between the first one and the newest one with its note are optional.
+            h.messages = [h.messages[0].clone(), h.messages[1].clone(), h.messages[n - 2].clone(), h.messages[n - 1].clone()]
+            body = h.request(defs, progress.penalty)
+            tokens = core.splash.count(body, stop)?
+        }
+    }
+    if tokens > room { fail soryu.failure("prompt plus reserved output exceeds window") }
+    (body, tokens)
+}
+
+priv fn digest(stop: std.tasks.CancelToken) -> str needs { soryu.Tools } fails { soryu.Failure } {
+    let scan = soryu.Tools.execute("_digest", .Null, stop)?
+    let text = soryu.text.trim(scan.stdout)
+    if scan.code != 0 || text.is_empty() { fail soryu.failure("workspace digest failed: ${scan.stderr}") }
+    text
+}
+
+/// Answers `prompt`, or goes on with the session when there is none.
+pub fn run(core: soryu.Core, session: Session, prompt: Option<str>, episode: Episode, mut anchor: Option<Anchor>, stop: std.tasks.CancelToken) -> Outcome
+    needs { soryu.Machine, soryu.Observe, soryu.Tools } fails { soryu.Failure } {
+    if episode.max_tokens == 0 || episode.max_tokens > soryu.memory.OUTPUT || episode.thinking > episode.max_tokens { fail soryu.failure("invalid episode token budget") }
+    if !session.lock(stop) { fail soryu.failure("cancelled") }
+    defer session.unlock()
+    let s = session.snapshot()
+    s.history.guard.begin_request()
+    if prompt is .Some(text) { s.history.append("user", text) }
+    if episode.roles is .Some(roles) { s.history.set_roles(roles) }
+    if episode.uniform { s.history.effort = .High }
+    let defs = soryu.definitions.all(!episode.uniform && soryu.Tools.delegates())
+    let progress = Progress.new()
+    let turns: u64 = 0
+    loop {
+        if turns >= episode.max_turns { return s.outcome(.Partial, "turn limit reached") }
+        turns += 1
+        s.history.turn = session.next_turn()
+        let turn = soryu.Turn.new(s.history.id, s.history.version, s.history.turn, s.history.salt)
+        if episode.deadline is .Some(deadline) {
+            let now = std.sys.Clock.now()
+            let seconds = if deadline > now { (deadline - now) / 1_000_000_000 } else { 0 }
+            if seconds == 0 { return s.outcome(.Partial, "deadline reached") }
+            let stage: u32 = if seconds <= 180 { 2 } else if seconds <= 600 { 1 } else { 0 }
+            if stage > progress.warning {
+                progress.warning = stage
+                s.history.instruct("Only $seconds seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs.")
+            }
+        }
+        let remaining = episode.max_turns - turns + 1
+        if episode.uniform && episode.final_instruction.is_none() && (remaining == episode.max_turns / 2 || remaining == 4) {
+            s.history.instruct("$remaining turns left including this one. Stop exploring. Produce every requested file now from the actual inputs, then verify the saved files. Never fabricate missing results.")
+        }
+        let last_word = turns == episode.max_turns && episode.final_instruction.is_some()
+        if last_word { if episode.final_instruction is .Some(text) { s.history.instruct(text) } }
+        progress.shared = episode.roles.is_some() && episode.anchored && anchor.is_none()
+        let (body, tokens) = prepare(core, mut s.history, defs, progress, mut turn, stop)?
+        if episode.uniform {
+            body = soryu.json.with(body, "max_tokens", .Some(soryu.json.num(episode.max_tokens.to_u64())))
+            body = soryu.json.with(body, "thinking_token_budget", .Some(soryu.json.num(episode.thinking.to_u64())))
+        }
+        let got = try infer(core, s.history.priority, body, tokens, episode.max_tokens, mut turn, stop)
+        if got is .Err(e) {
+            if !(e.kind is .RepeatedGeneration) || progress.rebuilt || s.history.messages.len() <= 2 { fail e.clone() }
+            progress.rebuilt = true
+            progress.penalty = true
+            soryu.memory.rebuild(mut s.history.messages, s.history.todos, .None)
+            s.history.clear_timings()
+            s.history.instruct("Do not reproduce long sequences. Inspect the workspace and use a program to derive the answer. No interrupted tool call was executed.")
+            turn.emit("memory_rebuild", soryu.json.object([("reason", soryu.json.str("repetition"))]))
+            session.commit(mut s)
+            continue
+        }
+        let reply = got?
+        s.history.record_timings(reply.timings)
+        s.history.retain_interventions(turn)
+        if reply.finish_reason == "empty" || reply.finish_reason == "invalid_tool" {
+            progress.invalid += 1
+            if reply.finish_reason == "empty" {
+                s.history.instruct("Previous output ended without a visible action or answer. No tool ran. Return a single valid tool call or a concise answer with verification evidence.")
+            } else {
+                let error = soryu.json.text(reply.message, "content") ?? "bad call"
+                turn.emit("tool_rejected", soryu.json.object([("error", soryu.json.str(error))]))
+                if progress.shared { error = "invalid tool call" }
+                s.history.instruct("No tool was executed: $error. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs.")
+            }
+            progress.penalty = true
+            session.commit(mut s)
+            if progress.invalid >= 3 { fail soryu.failure("repeated empty or invalid responses") }
+            continue
+        }
+        progress.invalid = 0
+        progress.penalty = false
+        if reply.finish_reason == "length" {
+            progress.cuts += 1
+            s.history.instruct("Output was truncated. Break the next action into smaller steps. No partial tool was run.")
+            progress.penalty = true
+            session.commit(mut s)
+            if progress.cuts >= 2 { return s.outcome(.Partial, "output limit reached") }
+            continue
+        }
+        if last_word && !reply.calls.is_empty() { return s.outcome(.Partial, "tool call on answer-only turn") }
+        let message = reply.message.clone()
+        if !s.history.keep_reasoning { message = soryu.json.with(message, "reasoning_content", .None) }
+        // Recorded before the whole message, so no proposed edit or unanswered call leaks into it.
+        if episode.anchored && anchor.is_none() && (reply.calls.any { c => may_mutate(c) }) {
+            anchor = .Some(Anchor { before: s.clone(), checkpoint: soryu.Tools.checkpoint(stop)? })
+            progress.shared = false
+        }
+        let calls = reply.calls.clone()
+        if progress.shared && !calls.is_empty() {
+            // The candidates continue from the same public prefix: no ids, arguments, plans or reasoning.
+            let seen: Vec<std.json.Value> = []
+            for i in 0..calls.len() {
+                calls[i].id = "observation-${s.history.turn}-$i"
+                seen.push(soryu.json.object([
+                    ("id", soryu.json.str(calls[i].id)), ("type", soryu.json.str("function")),
+                    ("function", soryu.json.object([("name", soryu.json.str(calls[i].name)), ("arguments", soryu.json.str("{}"))])),
+                ]))
+            }
+            message = soryu.json.object([("role", soryu.json.str("assistant")), ("content", soryu.json.str("")), ("tool_calls", soryu.json.list(seen))])
+        }
+        if calls.is_empty() {
+            if finish(mut s, mut progress, message, stop)? is .Some(done) {
+                session.commit(mut s)
+                return s.outcome(done.0, done.1)
+            }
+            session.commit(mut s)
+            continue
+        }
+        s.history.messages.push(message)
+        let broken: Option<soryu.Failure> = .None
+        let read_tree: Option<str> = .None
+        progress.executed = false
+        for call in calls {
+            let text = "Skipped after tool failure."
+            if broken.is_none() {
+                match try progress.execute(mut s, call, mut turn, mut read_tree, stop) {
+                    .Ok(t) => text = t.clone(),
+                    .Err(e) => {
+                        broken = .Some(e.clone())
+                        text = "Tool interrupted. Check the workspace before retrying."
+                    },
+                }
+            }
+            s.history.messages.push(soryu.json.object([
+                ("role", soryu.json.str("tool")), ("name", soryu.json.str(call.name)), ("tool_call_id", soryu.json.str(call.id)), ("content", soryu.json.str(text)),
+            ]))
+        }
+        // Blocked and memory-only turns made no progress, so they do not reset the count.
+        if progress.executed { progress.cuts = 0 }
+        if progress.penalty {
+            if !episode.uniform { s.history.effort = if s.history.effort == .Low || s.history.effort == .Medium { .High } else { .XHigh } }
+            s.history.instruct("Switch strategy. Do not repeat blocked operations. Make progress using a different hypothesis, change, or test.")
+        }
+        session.commit(mut s)
+        if broken is .Some(e) { fail e.clone() }
+    }
+}
+
+/// Takes the answer, or None when the model must verify its work first.
+priv fn finish(mut s: Snapshot, mut progress: Progress, message: std.json.Value, stop: std.tasks.CancelToken) -> Option<(Status, str)>
+    needs { soryu.Tools } fails { soryu.Failure } {
+    if s.history.require_verification {
+        // Others may write to the same workspace, so the check must still be about what is there now.
+        if progress.verified is .Some(tree) { if digest(stop)? != tree { progress.verified = .None } }
+    }
+    let unverified = (s.history.require_verification || progress.changed || progress.task_failed) && progress.verified.is_none()
+    if unverified && progress.unverified < 2 {
+        progress.unverified += 1
+        if !progress.shared { s.history.messages.push(message.clone()) }
+        s.history.instruct(BEFORE_FINISHING)
+        return .None
+    }
+    let text = soryu.json.text(message, "content") ?? ""
+    if soryu.text.blank(text) { fail soryu.failure("empty final reply") }
+    if !unverified {
+        s.history.messages.push(message.clone())
+        return .Some((.Complete, text))
+    }
+    text = "【未検証】$text"
+    s.history.messages.push(soryu.json.with(message, "content", .Some(soryu.json.str(text))))
+    .Some((.Partial, text))
+}
+
+/// Runs one call and returns what the model sees of it.
+priv fn Progress.execute(mut p: Progress, mut s: Snapshot, call: soryu.stream.ToolCall, mut turn: soryu.Turn, mut read_tree: Option<str>, stop: std.tasks.CancelToken) -> str
+    needs { soryu.Machine, soryu.Observe, soryu.Tools } fails { soryu.Failure } {
+    let name = call.name.clone()
+    let args = call.arguments.clone()
+    let read = name == "read" || name == "grep" || name == "glob" || name == "ls"
+    if !read { read_tree = .None }
+    if name == "mem_read" || name == "mem_grep" { return s.memory.recall(name, args) catch { e => "memory error: ${e.message}" } }
+    let id = s.memory.next_id()
+    let at: Option<str> = .None
+    let known = false
+    if p.verified.is_none() {
+        if read_tree is .Some(tree) {
+            if s.history.guard.share_read(s.history.turn, name, args, tree, id) {
+                at = .Some(tree.clone())
+                known = true
+            }
+        }
+    }
+    if !known && (read || name == "bash" || name == "edit" || name == "write") {
+        let tree = digest(stop)?
+        if read { read_tree = .Some(tree.clone()) }
+        at = .Some(tree.clone())
+        if p.verified is .Some(old) { if old != tree { p.verified = .None } }
+        if s.history.guard.check(s.history.turn, name, args, tree, id) is .Block { source, escalate } {
+            if escalate { p.penalty = true }
+            turn.emit("blocked_repeat", soryu.json.object([("name", soryu.json.str(name)), ("source", soryu.json.num(source.to_u64())), ("escalate", .Bool(escalate))]))
+            return "Unchanged workspace. Call blocked before execution. See #$source and use a different hypothesis or test."
+        }
+    }
+    let tree_value: std.json.Value = if at is .Some(tree) { soryu.json.str(tree) } else { .Null }
+    turn.emit("tool_start", soryu.json.object([
+        ("name", soryu.json.str(name)), ("segment", soryu.json.num(id.to_u64())), ("tree_digest", tree_value),
+        ("args_hash", soryu.json.str(soryu.action.args_hash(args))), ("verify", .Bool(soryu.json.flag(args, "verify"))),
+    ]))
+    let out = soryu.Tools.execute(name, args, stop) catch { e => {
+        if e.kind is .Approval { s.history.guard.unexecuted(id) }
+        fail e
+    } }
+    p.executed = true
+    p.observe(name, args, out, at, stop)?
+    if !p.shared && name == "todolist" && out.code == 0 { s.history.todos = soryu.json.field(args, "todos") }
+    // Candidates can also call mem_read, so hiding private data in the preview alone is not enough.
+    let data = if !p.shared { out.content() } else if read && out.code == 0 { out.stdout.clone() } else if name == "todolist" {
+        "Continue implementation without repeating the plan."
+    } else {
+        "No public observation. Use read, ls, grep or glob for input data."
+    }
+    let shown = s.memory.save(s.history.version + 1, data)?
+    turn.emit("tool_end", soryu.json.object([
+        ("name", soryu.json.str(name)), ("segment", soryu.json.num(id.to_u64())), ("code", std.json.Value.from_i64(out.code.to_i64())), ("verified", .Bool(p.verified.is_some())),
+    ]))
+    shown
+}
+
+/// Updates what is known to be verified after a tool ran.
+priv fn Progress.observe(mut p: Progress, name: str, args: std.json.Value, out: soryu.tools.Ran, before: Option<str>, stop: std.tasks.CancelToken) needs { soryu.Tools } fails { soryu.Failure } {
+    if name == "task" {
+        // Workers verify their own copies, so their success neither changes nor checks this one.
+        p.task_failed = out.code != 0
+        if p.task_failed { p.verified = .None }
+    }
+    // A failed edit changes nothing, but one that timed out may have finished its write.
+    if (name == "edit" || name == "write") && (out.code == 0 || out.code == 124) {
+        p.changed = true
+        p.verified = .None
+    }
+    if name != "bash" { return }
+    let check = soryu.json.flag(args, "verify") && soryu.commands.has_check(soryu.text.trim(soryu.json.text(args, "command") ?? ""))
+    if out.read_only && !check { return }
+    p.changed = true
+    if !check || out.code != 0 {
+        p.verified = .None
+        return
+    }
+    // Files a check writes belong to the state it verified.
+    p.verified = if out.read_only { before.clone() } else { .Some(digest(stop)?) }
+    p.unverified = 0
+}

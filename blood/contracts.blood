@@ -1,0 +1,180 @@
+/// The `code-N` tasks: a fixed pair of files that is checked without running generated code.
+namespace soryu.contracts
+
+const LOCATION: str = ".audit"
+const MOST_BYTES: u64 = 8192
+
+pub fn number(task: str) -> i64 fails { soryu.Failure } {
+    for n in 1..=15 { if task == "code-$n" { return n.to_i64() } }
+    fail soryu.failure(if task.starts_with("code-") { "expected code-1 through code-15" } else { "expected code-N" })
+}
+
+@derive(Eq, Show)
+struct Files { answer: str, readme: str }
+
+/// Unknown and repeated names are refused.
+priv fn files_of(v: std.json.Value) -> Option<Files> {
+    let files = Files { answer: "", readme: "" }
+    if v is .Object { keys, values } {
+        let seen: Vec<str> = []
+        for i in 0..keys.len() {
+            if seen.contains(keys[i]) { return .None }
+            seen.push(keys[i].clone())
+            let text = values[i].as_str() ?? return .None
+            match keys[i] {
+                "answer.py" => files.answer = text.clone(),
+                "README.md" => files.readme = text.clone(),
+                _ => return .None,
+            }
+        }
+        return .Some(files)
+    }
+    .None
+}
+
+priv fn Files.to_json(f: Files) -> std.json.Value {
+    soryu.json.object([("README.md", soryu.json.str(f.readme)), ("answer.py", soryu.json.str(f.answer))])
+}
+
+/// Evaluates sums and products of `x` and small integers.
+// shortcut: 64-bit arithmetic refuses intermediate values the Rust version took up to 128 bits;
+// widen it when a correct answer needs one.
+struct Expression { text: str, at: u64, x: i64, left: u64 }
+
+struct Refused {}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C }
+
+/// The next byte that is not a space, or 0 at the end.
+priv fn Expression.peek(mut e: Expression) -> u8 {
+    while e.at < e.text.len() && blank(e.text.byte(e.at)) { e.at += 1 }
+    if e.at < e.text.len() { e.text.byte(e.at) } else { 0 }
+}
+
+priv fn Expression.atom(mut e: Expression) -> i64 fails { Refused } {
+    if e.left == 0 { fail Refused {} }
+    e.left -= 1
+    let c = e.peek()
+    e.at += 1
+    if c == 'x' { return e.x }
+    if c == '(' {
+        let value = e.sum()?
+        if e.peek() != ')' { fail Refused {} }
+        e.at += 1
+        return value
+    }
+    if c < '0' || c > '9' { fail Refused {} }
+    let n = (c - '0').to_i64()
+    while e.at < e.text.len() {
+        let d = e.text.byte(e.at)
+        if d < '0' || d > '9' { break }
+        if c == '0' { fail Refused {} }
+        n = n * 10 + (d - '0').to_i64()
+        if n >= 10000 { fail Refused {} }
+        e.at += 1
+    }
+    n
+}
+
+priv fn Expression.product(mut e: Expression) -> i64 fails { Refused } {
+    let n = e.atom()?
+    while e.peek() == '*' {
+        e.at += 1
+        let by = e.atom()?
+        n = std.i64.checked_mul(n, by) ?? fail Refused {}
+    }
+    n
+}
+
+priv fn Expression.sum(mut e: Expression) -> i64 fails { Refused } {
+    let n = e.product()?
+    loop {
+        let op = e.peek()
+        if op != '+' && op != '-' { return n }
+        e.at += 1
+        let by = e.product()?
+        n = if op == '+' { std.i64.checked_add(n, by) ?? fail Refused {} } else { std.i64.checked_sub(n, by) ?? fail Refused {} }
+    }
+}
+
+/// Whether `code` defines score(x) as n*x*x + (n+1)*x - (n+2).
+pub fn valid_code(code: str, n: i64) -> bool {
+    let end = code.len()
+    while end > 0 && blank(code.byte(end - 1)) && code.byte(end - 1) != 0x0C { end -= 1 }
+    let head = "def score(x):"
+    let text: str = code[0..end].clone()
+    if !text.starts_with(head) || code.len() > MOST_BYTES { return false }
+    let body: str = text[head.len()..text.len()].clone()
+    let cut: Option<u64> = .None
+    for i in 0..body.len() { if body.byte(i) == '\n' { cut = .Some(i) } }
+    let last = body.clone()
+    if cut is .Some(at) {
+        for i in 0..at { if !blank(body.byte(i)) || body.byte(i) == 0x0C { return false } }
+        last = body[at + 1..body.len()].clone()
+        if !last.starts_with(" ") && !last.starts_with("\t") { return false }
+    }
+    let i: u64 = 0
+    while i < last.len() && (last.byte(i) == ' ' || last.byte(i) == '\t') { i += 1 }
+    let line: str = last[i..last.len()].clone()
+    if !line.starts_with("return ") { return false }
+    let expr: str = line[7..line.len()].clone()
+    if expr.contains("\n") || expr.contains("\r") { return false }
+    // Two polynomials of degree at most 33 that agree at 34 points are equal.
+    for x in 0..34 {
+        let e = Expression { text: expr.clone(), at: 0, x: x.to_i64(), left: 33 }
+        let value: Option<i64> = try e.sum()
+        if value != .Some(n * e.x * e.x + (n + 1) * e.x - n - 2) || e.peek() != 0 || e.at < e.text.len() { return false }
+    }
+    true
+}
+
+/// Asks for the two files until both pass, three times at most. Every attempt is saved, so the
+/// task goes on where it stopped.
+pub fn run(core: soryu.Core, at: soryu.sandbox.Sandbox, task: str, mut turn: soryu.Turn, stop: std.tasks.CancelToken) -> (soryu.agent.Status, str)
+    needs { soryu.Machine, soryu.Observe } fails { soryu.Failure } {
+    let n = number(task)?
+    let example = "score(0) = ${-n - 2}"
+    let location = "$LOCATION/$task/state.json"
+    let files = Files { answer: "", readme: "" }
+    let tries: u64 = 0
+    let existed = at.execute(core, "read", soryu.json.object([("path", soryu.json.str(location))]), stop)?
+    if existed.code == 0 {
+        let saved = soryu.json.parse(existed.stdout) catch { _ => fail soryu.failure("invalid saved task") }
+        if !soryu.json.has_text(saved, "task", task) { fail soryu.failure("wrong saved task") }
+        files = files_of(soryu.json.field(saved, "files")) ?? fail soryu.failure("invalid saved files")
+        tries = soryu.json.uint(saved, "tries") ?? fail soryu.failure("invalid attempts")
+    }
+    loop {
+        let next: Vec<str> = []
+        if !valid_code(files.answer, n) { next.push("answer.py") }
+        if files.readme.len() > MOST_BYTES || files.readme.contains("\u{0}") || !soryu.text.lines(files.readme).contains(example) { next.push("README.md") }
+        let ok = next.is_empty()
+        let shape = "[${soryu.json.str(task).encode()},{\"answer.py\":${soryu.json.str(files.answer).encode()},\"README.md\":${soryu.json.str(files.readme).encode()}}]"
+        let missing = next.map { name => soryu.json.str(name) }
+        let state = soryu.json.encode(soryu.json.object([
+            ("task", soryu.json.str(task)), ("status", soryu.json.str(if ok { "verified" } else { "partial" })),
+            ("reason", soryu.json.str(if ok { "checked" } else { "unmet" })), ("tries", soryu.json.num(tries)), ("next", soryu.json.list(missing)),
+            ("revision", soryu.json.str(std.enc.hex_32(std.hash.blake3(shape)))), ("files", files.to_json()),
+        ]))
+        if tries > 0 || ok {
+            let saved = at.execute(core, "write", soryu.json.object([("path", soryu.json.str(location)), ("content", soryu.json.str(state))]), stop)?
+            if saved.code != 0 { fail soryu.failure("contract save: ${saved.stderr}") }
+        }
+        if ok || tries >= 3 { return (if ok { .Complete } else { .Partial }, state) }
+        let wanted = std.text.join(next.map { name => "\"$name\"" }, ", ")
+        let ask = "Return ONLY a JSON object with string keys answer.py and README.md and complete file contents as string values. answer.py must be exactly def score(x): return <expression> for $n*x*x + ${n + 1}*x - ${n + 2}. Use only x, integers 0..9999, parentheses and + - *. README.md must contain the exact separate line: $example. No markdown fences. Still missing: [$wanted]"
+        let message = soryu.json.object([("role", soryu.json.str("user")), ("content", soryu.json.str(ask))])
+        let body = soryu.json.object([("messages", soryu.json.list([message])), ("max_tokens", soryu.json.num(2048)), ("reasoning_effort", soryu.json.str("low"))])
+        turn.id += 1
+        let tokens = core.splash.count(body, stop)?
+        let reply = soryu.agent.infer(core, .Normal, body, tokens, 2048, mut turn, stop)?
+        tries += 1
+        let text = soryu.json.text(reply.message, "content") ?? fail soryu.failure("missing contract output")
+        if reply.finish_reason != "stop" || text.len() > 65536 { continue }
+        let patch: Option<std.json.Value> = try std.json.Value.parse(text)
+        if patch is .Some(value) { if files_of(value) is .Some(given) {
+            if !given.answer.is_empty() && given.answer.len() <= MOST_BYTES { files.answer = given.answer.clone() }
+            if !given.readme.is_empty() && given.readme.len() <= MOST_BYTES { files.readme = given.readme.clone() }
+        } }
+    }
+}

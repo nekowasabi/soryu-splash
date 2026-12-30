@@ -1,0 +1,160 @@
+namespace soryu.commands
+
+test "denied commands are found and arguments are left alone" {
+    let c = Config.default()
+    let denied: Vec<str> = [
+        "rm file",
+        "echo ok;/bin/rm file",
+        "printf hello | rm file",
+        "false || command 'rm' file",
+        "true\n/usr/bin/env X=1 r\\m file",
+        "echo $$(rm file)",
+    ]
+    for cmd in denied { std.test.assert_eq(cmd, (try c.authorize(cmd)) is .Err(_), true) }
+    let allowed: Vec<str> = [
+        "rmdir empty",
+        "printf '%s' 'a; rm file'",
+        "echo /bin/rm",
+        "echo $$rm",
+        "test -e rm",
+    ]
+    for cmd in allowed { std.test.assert_eq(cmd, (try c.authorize(cmd)) is .Ok(_), true) }
+}
+
+test "a label, a display or a skipped command is not a check" {
+    let not: Vec<str> = [
+        "echo 'cargo test; PASS'",
+        "printf result >&2",
+        "set -e; printf done; true",
+        "exit 0; cargo test",
+        "false || true",
+        "echo checking; test -s missing || echo FAILED",
+        "echo checking || cargo test",
+        "test -s missing || true",
+        "true || cargo test",
+        "false || exit 0; cargo test",
+        "git diff --stat; git status --short",
+        "git diff -- --check",
+        "pwd",
+        "pwd; echo ok",
+        "git status --short | head -20",
+        "git status --short | tail -20",
+        "pwd | head -20",
+        "echo data | head -20",
+        "pwd; test -d target && echo exists || echo missing; git status --short | head -20; echo ok",
+        "head -20",
+        "pwd; tail -n 3",
+        "cd . && git status --short && echo --- && git diff --stat",
+        "cd . && false && if test -s ok; then echo ok; else echo failed; fi && echo done || true",
+        "cd . || exit 1\necho done",
+        "true ||\ncargo test",
+        "test -e missing && cargo test; echo done",
+        "grep missing file && cargo test; echo done",
+        "git diff --stat; git diff -- tests/cutover.rs | head -n 120",
+        "git diff -- tests/cutover.rs | sed -n '1,200p'",
+        "git diff -- tests/cutover.rs | head -20",
+        "git diff -- tests/cutover.rs | tail -20",
+        "git diff -- tests/cutover.rs | sed -n '1p'",
+        "if false; then\n  test -s surely_missing\nfi",
+        "while false; do\n  test -s surely_missing\ndone",
+        "for x in; do\n  test -s surely_missing\ndone",
+        "if false; then\n  if true; then\n    test -s surely_missing\n  fi\nfi",
+        "if false; then if true; then test -s surely_missing; fi; fi",
+        "if true; then\n  exit 0\nfi\ntest -s file",
+        "echo value=x cargo test",
+        "if true; then exit 0; fi; test -s file",
+    ]
+    for cmd in not { std.test.assert_eq(cmd, !has_check(cmd), true) }
+    let checks: Vec<str> = [
+        "echo progress; cargo test",
+        "printf 'data' | grep data",
+        "test 'a||b' = 'a||b'",
+        "grep optional log || true; cargo test",
+        "git diff --check",
+        "git diff --quiet -- src",
+        "git status --short | grep modified",
+        "pwd | grep target",
+        "cargo test 2>&1 | tail -20",
+        "head -20 file",
+        "tail -20 file",
+        "pwd\nhead -n 3 file",
+        "true && tail -1 file",
+        "git diff --check | head -20",
+        "cd . || exit 1\ncargo test",
+        "cargo test || exit 1",
+        "cargo test && echo done",
+        "test -s file && echo checked >> check.log",
+        "if false; then\n  test -s surely_missing\nfi\ntest -s file",
+        "while false; do\n  test -s surely_missing\ndone\ntest -s file",
+        "test -s if",
+        "test -s while",
+        "echo if; test -s file",
+    ]
+    for cmd in checks { std.test.assert_eq(cmd, has_check(cmd), true) }
+}
+
+test "only plain searches and git displays are read only" {
+    let yes: Vec<str> = [
+        "git status --short && git diff -- test.py",
+        "git status --short; echo ---; git diff",
+        "git status; printf '%s\\n' '--'; git diff",
+        "git diff --stat; git diff -- tests/cutover.rs | head -n 120",
+        "git diff -- tests/cutover.rs | sed -n '1,200p'",
+        "git diff -- tests/cutover.rs | head -20",
+        "git diff -- tests/cutover.rs | tail -20",
+        "git diff -- tests/cutover.rs | sed -n '1p'",
+        "grep -n 'pattern' file",
+        "grep -n pattern file",
+        "rg -n pattern file",
+        "rg pattern file",
+        "rg -n 'pattern' file",
+    ]
+    for cmd in yes { std.test.assert_eq(cmd, read_only_inspection(cmd), true) }
+    let no: Vec<str> = [
+        "git diff --output=patch",
+        "git diff > patch",
+        "git status; touch file",
+        "git status; echo --- > file; git diff",
+        "git status; echo $$(touch file); git diff",
+        "git status; printf 'x'; git diff --output=patch",
+        "git diff $$(echo path)",
+        "git add -- file",
+        "git diff -- tests/cutover.rs | head -20 file",
+        "git diff -- tests/cutover.rs | sed -i '1p' file",
+        "git diff -- tests/cutover.rs | sed -n 's/a/b/'",
+        "git diff -- tests/cutover.rs | grep modified",
+        "git diff -- tests/cutover.rs | head -20 > patch",
+        "git diff -- tests/cutover.rs | head -20 $$(echo x)",
+        "grep -n pattern file > out",
+        "grep -n pattern file; touch file",
+        "grep -n pattern file && echo done",
+        "grep -n pattern file | head -20",
+        "grep -n $$(touch file) file",
+        "grep -n pattern file; echo done",
+        "rg --pre 'touch file' pattern file",
+        "rg -n pattern file --pre=touch",
+        "rg --pre-glob 'x' pattern file",
+        "rg --hostname-bin 'touch file' pattern file",
+        "rg -n pattern file --hostname-bin=touch",
+        "rg -n pattern file > out",
+        "./grep -n pattern file",
+        "tools/rg -n pattern file",
+        "grep -n pattern file &",
+        "rg -n pattern file &",
+    ]
+    for cmd in no { std.test.assert_eq(cmd, !read_only_inspection(cmd), true) }
+}
+
+test "only literal git commands get write access" {
+    let c = Config { deny: ["rm"], allow_git_commit: true }
+    assert c.authorize("git commit -m 'fix: a & b'")? is .Some(args) && args[2] == "fix: a & b"
+    let no: Vec<str> = [
+        "git add --all && echo bad",
+        "git add a > .git/hooks/pre-commit",
+        "git commit -m \"$$(touch bad)\"",
+        "git commit --amend -m bad",
+        "git -c core.hooksPath=bad commit -m bad",
+        "git config user.name bad",
+    ]
+    for cmd in no { std.test.assert_eq(cmd, !((try c.authorize(cmd)) is .Ok(.Some(_))), true) }
+}

@@ -1,0 +1,96 @@
+/// The workspace a search works on, with its checkpoints and isolated copies.
+namespace soryu.solver
+
+pub enum Space { Local(soryu.tasks.Desk), Harbor(soryu.harbor.Bridge) }
+
+pub fn Space.execute(s: Space, core: soryu.Core, name: str, args: std.json.Value, stop: std.tasks.CancelToken) -> soryu.tools.Ran needs { soryu.Machine } fails { soryu.Failure } {
+    match s { .Local(d) => d.execute(core, name, args, stop)?, .Harbor(b) => b.execute(name, args, stop)? }
+}
+
+fn Space.checkpoint(s: Space, core: soryu.Core, stop: std.tasks.CancelToken) -> str needs { soryu.Machine } fails { soryu.Failure } {
+    match s { .Local(d) => d.at.checkpoint(core, stop)?, .Harbor(b) => b.checkpoint(stop)? }
+}
+
+fn Space.restore(s: Space, core: soryu.Core, id: str, stop: std.tasks.CancelToken) needs { soryu.Machine } fails { soryu.Failure } {
+    match s { .Local(d) => d.at.restore(core, id, stop)?, .Harbor(b) => b.restore(id, stop)? }
+}
+
+/// A separate copy of checkpoint `id`. End it with `Space.close`.
+fn Space.isolate(s: Space, core: soryu.Core, id: str, stop: std.tasks.CancelToken) -> Space needs { soryu.Machine } fails { soryu.Failure } {
+    match s {
+        .Local(d) => .Local(soryu.tasks.Desk { at: d.at.isolate(core, id, stop)?, hook: d.hook.clone() }),
+        .Harbor(b) => .Harbor(b.isolate(id, stop)?),
+    }
+}
+
+fn Space.diff(s: Space, core: soryu.Core, base: str, target: str, stop: std.tasks.CancelToken) -> str needs { soryu.Machine } fails { soryu.Failure } {
+    match s { .Local(d) => d.at.diff(core, base, target, stop)?, .Harbor(b) => b.diff(base, target, stop)? }
+}
+
+/// The compressed size of the changes between two checkpoints.
+fn Space.patch_size(s: Space, core: soryu.Core, base: str, target: str, stop: std.tasks.CancelToken) -> u64 needs { soryu.Machine } fails { soryu.Failure } {
+    let patch = match s { .Local(d) => d.at.patch(core, base, target, stop)?, .Harbor(b) => b.patch(base, target, stop)? }
+    if patch.is_empty() { return 0 }
+    // A frame without a checksum, as the Rust encoder writes.
+    let encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { checksum: false })
+    let out: Vec<u8> = []
+    encoder.push(patch, mut out)
+    std.compress.zstd.Encoder.finish(move encoder, mut out) catch { _ => fail soryu.failure("cannot measure the patch") }
+    out.len()
+}
+
+fn Space.close(s: Space, core: soryu.Core) needs { soryu.Machine } {
+    match s { .Local(d) => d.at.close(core), .Harbor(b) => b.close() }
+}
+
+/// Shows binary inputs without giving the model an interpreter or running project code.
+const INSPECT: str = """
+
+import sys
+from pathlib import Path
+p = Path(sys.argv[1]).resolve(strict=True)
+p.relative_to(Path.cwd())
+if not p.is_file():
+    sys.exit("Expected a regular input file")
+if p.suffix.lower() == ".xls":
+    import xlrd
+    for s in xlrd.open_workbook(str(p)).sheets():
+        print(s.name, s.nrows, "rows", s.ncols, "columns")
+        for i in range(min(100, s.nrows)):
+            print(i, s.row_values(i))
+        if s.nrows > 100:
+            print("Preview limited to first 100 rows")
+elif p.suffix.lower() == ".pdf":
+    from pypdf import PdfReader
+    for i, page in enumerate(PdfReader(str(p)).pages):
+        print("Page", i+1, page.extract_text())
+else:
+    sys.exit("Unsupported input format")
+
+"""
+
+/// The tools of one attempt. A reviewer may only read.
+pub layer soryu.Tools.Space(core: soryu.Core, space: Space, read_only: bool): soryu.Tools needs { soryu.Machine } {
+    fn execute(name: str, args: std.json.Value, stop: std.tasks.CancelToken) -> soryu.tools.Ran fails { soryu.Failure } {
+        if read_only { space.inspect(core, name, args, stop)? } else { space.execute(core, name, args, stop)? }
+    }
+    fn delegates() -> bool { false }
+    fn checkpoint(stop: std.tasks.CancelToken) -> str fails { soryu.Failure } { space.checkpoint(core, stop)? }
+}
+
+fn Space.inspect(s: Space, core: soryu.Core, name: str, args: std.json.Value, stop: std.tasks.CancelToken) -> soryu.tools.Ran needs { soryu.Machine } fails { soryu.Failure } {
+    if name == "read" {
+        if soryu.json.text(args, "path") is .Some(path) {
+            let base = std.text.ascii_lower_str(soryu.paths.name(path)).clone()
+            // A name that is only an extension has none.
+            if base.len() > 4 && (base.ends_with(".xls") || base.ends_with(".pdf")) {
+                let command = soryu.shell.join(["python3", "-I", "-B", "-c", INSPECT, path])?
+                let out = s.execute(core, "bash", soryu.json.object([("command", soryu.json.str(command)), ("timeout", soryu.json.num(30))]), stop)?
+                out.stdout = soryu.tools.lines(out.stdout, args)
+                return out
+            }
+        }
+    }
+    if name == "read" || name == "grep" || name == "glob" || name == "ls" || name == "_digest" { return s.execute(core, name, args, stop)? }
+    soryu.tools.Ran { code: 1, stdout: "", stderr: "Read-only review. Use read/grep/glob/ls or return JSON.", read_only: true }
+}

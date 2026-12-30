@@ -1,0 +1,112 @@
+/// Refuses a tool call that already ran against an unchanged workspace.
+namespace soryu.action
+
+const MAX_TREES: u64 = 8
+const RECENT_TURNS: u64 = 12
+
+struct Seen {
+    tool: str
+    args: str
+    tree: str
+    turn: u64
+    /// The result that answers the call.
+    source: u32
+    refused: bool
+    /// Recorded from a scan taken before the call, so it is no evidence against a retry. Not saved.
+    shared_scan: bool
+}
+
+pub struct Guard { priv history: Vec<Seen> }
+
+pub enum Action { Run, Block { source: u32, escalate: bool } }
+
+pub fn Guard.new() -> Guard { Guard { history: [] } }
+
+pub fn Guard.to_json(g: Guard) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    for s in g.history {
+        let key = soryu.json.object([("tool", soryu.json.str(s.tool)), ("args", soryu.json.str(s.args)), ("tree", soryu.json.str(s.tree))])
+        all.push(soryu.json.object([
+            ("key", key), ("turn", soryu.json.num(s.turn)), ("source", soryu.json.num(s.source.to_u64())), ("refused", .Bool(s.refused)),
+        ]))
+    }
+    soryu.json.object([("history", soryu.json.list(all))])
+}
+
+pub fn Guard.from_json(v: std.json.Value) -> Guard fails { soryu.Failure } {
+    let all = soryu.json.field(v, "history")
+    if !all.is_array() { fail soryu.failure("missing field `history`") }
+    let g = Guard.new()
+    for i in 0..all.len() {
+        let s = all.at_view(i) ?? break
+        let key = soryu.json.field(s, "key")
+        g.history.push(Seen {
+            tool: soryu.json.text(key, "tool") ?? fail soryu.failure("missing field `tool`"),
+            args: soryu.json.text(key, "args") ?? fail soryu.failure("missing field `args`"),
+            tree: soryu.json.text(key, "tree") ?? fail soryu.failure("missing field `tree`"),
+            turn: soryu.json.uint(s, "turn") ?? fail soryu.failure("missing field `turn`"),
+            source: (soryu.json.uint(s, "source") ?? fail soryu.failure("missing field `source`")).to_u32(),
+            refused: soryu.json.flag(s, "refused"),
+            shared_scan: false,
+        })
+    }
+    g
+}
+
+pub fn args_hash(args: std.json.Value) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(soryu.json.encode(args)))) }
+
+priv fn same(s: Seen, tool: str, args: str, tree: str) -> bool { s.tool == tool && s.args == args && s.tree == tree }
+
+/// Records a read answered from the batch's earlier scan. False when it must be checked instead.
+pub fn Guard.share_read(mut g: Guard, turn: u64, tool: str, args: std.json.Value, tree: str, source: u32) -> bool {
+    let hash = args_hash(args)
+    for s in g.history { if same(s, tool, hash, tree) { return false } }
+    g.history.push(Seen { tool: tool.clone(), args: hash, tree: tree.clone(), turn, source, refused: false, shared_scan: true })
+    true
+}
+
+/// The user may ask for the same check again in an unchanged workspace.
+pub fn Guard.begin_request(mut g: Guard) { g.history.clear() }
+
+pub fn Guard.unexecuted(mut g: Guard, source: u32) {
+    let n = g.history.len()
+    if n > 0 && g.history[n - 1].source == source && !g.history[n - 1].refused { let _ = try g.history.pop() }
+}
+
+priv fn recent(s: Seen, turn: u64) -> bool { turn < s.turn + RECENT_TURNS }
+
+pub fn Guard.check(mut g: Guard, turn: u64, tool: str, args: std.json.Value, tree: str, next: u32) -> Action {
+    let hash = args_hash(args)
+    let old = g.history.clone()
+    // Calls that ran are kept for sparse cycles across changes, but only for the last few trees.
+    let trees: Vec<str> = [tree.clone()]
+    let i = old.len()
+    while i > 0 && trees.len() < MAX_TREES {
+        i -= 1
+        if (recent(old[i], turn) || !old[i].refused) && !trees.contains(old[i].tree) { trees.push(old[i].tree.clone()) }
+    }
+    g.history.clear()
+    for s in old { if (recent(s, turn) || !s.refused) && trees.contains(s.tree) { g.history.push(s.clone()) } }
+    let last: Option<Seen> = .None
+    let recently: u64 = 0
+    let ran: u64 = 0
+    for s in g.history {
+        if s.shared_scan || !same(s, tool, hash, tree) { continue }
+        last = .Some(s.clone())
+        if recent(s, turn) { recently += 1 }
+        if !s.refused { ran += 1 }
+    }
+    let n = g.history.len()
+    let consecutive = n > 0 && same(g.history[n - 1], tool, hash, tree) && recent(g.history[n - 1], turn)
+    let action = Action.Run
+    let source = next
+    if consecutive || recently >= 2 || ran >= 3 {
+        if last is .Some(s) {
+            source = s.source
+            action = .Block { source, escalate: s.refused }
+        }
+    }
+    let refused = !(action is .Run)
+    g.history.push(Seen { tool: tool.clone(), args: hash, tree: tree.clone(), turn, source, refused, shared_scan: false })
+    action
+}

@@ -1,0 +1,258 @@
+/// Starts the shared server when nobody serves yet, and stops it.
+namespace soryu.startup
+
+const SECOND: u64 = 1_000_000_000
+const STARTUP_LIMIT: u64 = 270 * SECOND
+const GPU_WAIT_LIMIT: u64 = 2400 * SECOND
+
+priv fn overdue(kind: soryu.Kind) -> soryu.Failure {
+    let text = match kind {
+        .Queue => "先行起動の待機が時間切れです",
+        .Gpu => "GPU の待機が時間切れです",
+        _ => "サーバーの起動が時間切れです",
+    }
+    soryu.failure_of(kind, text)
+}
+
+priv fn saturating(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Follows the server's log from its end: time spent waiting for the GPU does not count as startup.
+struct Log {
+    fd: std.os.Fd
+    offset: u64
+    partial: std.bytes.Bytes
+    deadline: u64
+    waiting: Option<u64>
+    wait_limit: u64
+    /// The attempt whose GPU wait the launcher itself reported as over.
+    reported: Option<str>
+}
+
+priv fn follow(path: str, start: u64, launch: u64) -> Log needs { std.sys.Fs } fails { soryu.Failure } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail soryu.io_failure(e) }
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail soryu.io_failure(e)
+    } }
+    Log {
+        fd: move fd, offset: stat.len, partial: std.bytes.Bytes.new(), waiting: .None, reported: .None,
+        deadline: std.num.min(launch + STARTUP_LIMIT, start + GPU_WAIT_LIMIT + STARTUP_LIMIT), wait_limit: saturating(GPU_WAIT_LIMIT, launch - start),
+    }
+}
+
+fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { fd, offset: _, partial: _, deadline: _, waiting: _, wait_limit: _, reported: _ } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn Log.phase(l: Log) -> soryu.Kind { if l.waiting.is_some() { .Gpu } else { .Startup } }
+
+priv fn Log.line(mut l: Log, row: str, now: u64) needs { std.sys.Stdio } {
+    if row == "soryu: gpu-wait" {
+        if l.waiting.is_none() { l.waiting = .Some(now) }
+    } else if row == "soryu: gpu-acquired" {
+        if l.waiting is .Some(since) {
+            let spent = std.num.min(now - since, l.wait_limit)
+            l.deadline += spent
+            l.wait_limit -= spent
+            l.waiting = .None
+        }
+    } else if l.waiting.is_some() && row.starts_with("Waiting for GPU (") {
+        std.sys.Stdio.eprintln(soryu.text.one_line(row))
+    } else if row.starts_with("{") {
+        let event = soryu.json.parse(row) ?? return
+        if soryu.json.has_text(event, "gpu", "acquire_failed") && soryu.json.has_text(event, "reason", "contention_timeout") { l.reported = soryu.json.text(event, "attempt") }
+    }
+}
+
+priv fn Log.update(mut l: Log, now: u64) needs { std.sys.Fs, std.sys.Stdio } fails { soryu.Failure } {
+    loop {
+        let more = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(l.fd, l.offset, 8192, mut more) catch { e => fail soryu.io_failure(e) }
+        if n == 0 { return }
+        l.offset += n
+        l.partial.push_bytes(more.view_of())
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(l.partial.view_of(), from, l.partial.len(), '\n')
+            if end == l.partial.len() { break }
+            l.line(soryu.text.trim(std.text.from_utf8_lossy(l.partial.view_of()[from..end])), now)
+            from = end + 1
+        }
+        // A line this long is noise; its start is enough to tell.
+        let to = if l.partial.len() - from > 8192 { from + 512 } else { l.partial.len() }
+        l.partial = std.bytes.Bytes.from_vec(l.partial.view_of()[from..to].to_vec())
+    }
+}
+
+/// Fails once the current phase has taken too long.
+fn Log.check(mut l: Log, now: u64) needs { std.sys.Fs, std.sys.Stdio } fails { soryu.Failure } {
+    l.update(now)?
+    let over = if l.waiting is .Some(since) { now - since > l.wait_limit } else { now >= l.deadline }
+    if over { fail overdue(l.phase()) }
+}
+
+/// Appends why the start failed, for whoever reads the log.
+priv fn record(kind: soryu.Kind, path: str, attempt: str, waited: u64) needs { soryu.Machine } fails { soryu.Failure } {
+    let reason = match kind { .Queue => "launcher_queue_timeout", .Gpu => "contention_timeout", _ => "startup_timeout" }
+    let event = soryu.json.object([
+        ("gpu", soryu.json.str("startup_failed")), ("owner", soryu.json.str("soryu")), ("reason", soryu.json.str(reason)), ("attempt", soryu.json.str(attempt)),
+        ("pid", soryu.json.num(std.os.current_pid().to_u64())), ("wait_sec", std.json.Value.from_f64(waited.to_f64() / 1_000_000_000.0)),
+        ("timestamp_unix_ms", soryu.json.num((std.time.wall_ns() / 1_000_000).to_u64())),
+    ])
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600) catch { e => fail soryu.io_failure(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${soryu.json.encode(event)}\n") catch { e => fail soryu.io_failure(e) }
+}
+
+/// Takes the lock, or fails as `Queue` at `until`.
+priv fn lock(fd: std.os.Fd, signals: std.sys.SignalWatcher, until: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { soryu.Failure } {
+    loop {
+        if std.sys.Clock.now() >= until { fail overdue(.Queue) }
+        match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+            .Ok(_) => return,
+            .Err(e) => if !(e.kind is .WouldBlock) { fail soryu.io_failure(e) },
+        }
+        soryu.client.pause(signals, 100)?
+    }
+}
+
+priv fn open_lock(home: str) -> std.os.Fd needs { std.sys.Fs } fails { soryu.Failure } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(home, "startup.lock")), .ReadWriteCreateNoFollow, 0o644) catch { e => fail soryu.io_failure(e) }
+}
+
+/// Makes sure somebody serves the socket.
+pub fn ensure(root: str, splash: Option<str>, signals: std.sys.SignalWatcher) needs { soryu.Machine, std.sys.Signals, std.os.Libc } fails { soryu.Failure } {
+    let start = std.sys.Clock.now()
+    let (home, socket) = soryu.daemon.endpoint_paths(true)?
+    let log = std.path.join(home, "server.log")
+    let attempt = std.Uuid.text(std.Uuid.v4() catch { _ => fail soryu.failure("no random source") })
+    let done = try launch(root, splash, home, socket, log, start, attempt, signals)
+    if done is .Err(e) {
+        if e.kind is .Queue || e.kind is .Gpu || e.kind is .Startup {
+            record(e.kind, log, attempt, std.sys.Clock.now() - start) catch { why => fail why.context("${e.message}。起動失敗の記録先 $log") }
+        }
+        fail e.clone()
+    }
+}
+
+priv fn launch(root: str, splash: Option<str>, home: str, socket: str, path: str, start: u64, attempt: str, signals: std.sys.SignalWatcher)
+    needs { soryu.Machine, std.sys.Signals, std.os.Libc } fails { soryu.Failure } {
+    let end = start + GPU_WAIT_LIMIT + STARTUP_LIMIT
+    if soryu.client.listening(socket)? {
+        std.sys.Stdio.eprintln("soryu サーバーを再利用します $socket")
+        return
+    }
+    // Cold starts run one after another until the API accepts connections, instead of racing for the GPU.
+    let turn = open_lock(home)?
+    defer std.sys.Fs.close_quiet(move turn)
+    lock(turn, signals, end)?
+    if soryu.client.listening(socket)? {
+        std.sys.Stdio.eprintln("soryu サーバーを再利用します $socket")
+        return
+    }
+    if (try std.sys.Fs.lstat(socket)) is .Ok(_) {
+        if soryu.daemon.socket_inode(socket).is_none() || soryu.paths.parent(socket) != .Some(home.clone()) { fail soryu.failure("使用できないソケットです $socket") }
+    }
+    let roots = soryu.cli.project_roots(home, [], root)?
+    if splash is .Some(at) { if !soryu.client.listening(at)? { fail soryu.failure("指定された Splash に接続できません $at") } }
+    // The last server's processes hold a lock on the log, so the GPU is free once it is.
+    let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { e => fail soryu.io_failure(e) }
+    let free = try lock(held, signals, end)
+    std.sys.Fs.close_quiet(move held)
+    if free is .Err(e) { fail e.clone() }
+    let log = follow(path, start, std.sys.Clock.now())?
+    defer Log.close(move log)
+    std.sys.Stdio.eprintln("soryu サーバーを起動しています。ログ $path")
+    let env = soryu.process.environment(["SORYU_STARTUP_ATTEMPT"])
+    env.push("SORYU_STARTUP_ATTEMPT=$attempt")
+    let args: Vec<str> = ["serve"]
+    args.append_cloned(root_args(roots))
+    let cmd = std.sys.command(soryu.self_exe()?)
+    cmd.args = args
+    cmd.env = .Some(env)
+    let out: std.sys.Stream = .File { path: path.clone(), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: out, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail soryu.io_failure(e) }
+    let ready = try wait(mut child, mut log, socket, path, end, signals)
+    if ready is .Err(_) {
+        let _ = soryu.sandbox.Groups.killpg(child.pid().to_i32(), 15)
+        let _ = try std.sys.IoChild.wait_within(mut child, 25 * SECOND)
+    }
+    match move (std.sys.IoChild.detach(move child)) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, error: _ } = move e
+            std.sys.IoChild.abort(move left)
+        },
+    }
+    if ready is .Err(e) {
+        if e.kind is .Gpu || e.kind is .Startup {
+            log.update(std.sys.Clock.now())?
+            // The launcher can log the same deadline while this client is stopping it.
+            if log.reported == .Some(attempt.clone()) { fail soryu.failure("GPU の待機が時間切れです。ログ $path") }
+        }
+        fail e.clone()
+    }
+}
+
+priv fn wait(mut child: std.sys.IoChild, mut log: Log, socket: str, path: str, end: u64, signals: std.sys.SignalWatcher) needs { soryu.Machine, std.sys.Signals } fails { soryu.Failure } {
+    loop {
+        let gone: Option<std.sys.Exit> = std.sys.IoChild.try_wait(mut child) catch { e => fail soryu.io_failure(e) }
+        if gone is .Some(exit) { fail soryu.failure("サーバーが起動できませんでした（${exit_text(exit)}）。ログ $path") }
+        let now = std.sys.Clock.now()
+        if now >= end { fail overdue(log.phase()).context("ログ $path") }
+        log.check(now) catch { e => fail e.context("ログ $path") }
+        if soryu.client.listening(socket)? { return }
+        soryu.client.pause(signals, 100)?
+    }
+}
+
+priv fn exit_text(e: std.sys.Exit) -> str { match e { .Code(n) => "exit status: $n", _ => "signal" } }
+
+pub fn root_args(roots: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for r in roots {
+        all.push("--root")
+        all.push(r.clone())
+    }
+    all
+}
+
+/// Holds the log for as long as this server or anything it starts keeps its output open.
+pub fn hold_log() needs { soryu.Machine } {
+    if std.sys.Env.var("SORYU_STARTUP_ATTEMPT").is_none() { return }
+    let out = std.os.from_raw(1)
+    let _ = try std.sys.Fs.lock(out, .ExclusiveNonBlocking)
+    let _ = std.os.into_raw(move out)
+}
+
+/// `soryu stop`: asks the server to finish and waits until its processes are gone.
+pub fn stop(signals: std.sys.SignalWatcher) needs { soryu.Machine, std.sys.Signals } fails { soryu.Failure } {
+    let (home, socket) = soryu.daemon.endpoint_paths(true)?
+    let turn = open_lock(home)?
+    defer std.sys.Fs.close_quiet(move turn)
+    lock(turn, signals, std.u64.MAX)?
+    if !soryu.client.listening(socket)? { return }
+    let _ = soryu.client.api(soryu.daemon.endpoint(false)?, "/v1/shutdown", .Some(soryu.json.object([])), signals)?
+    let began = std.sys.Clock.now()
+    let warned = false
+    while (std.sys.Fs.exists(socket) ?? false) || busy(std.path.join(home, "server.log")) {
+        let spent = std.sys.Clock.now() - began
+        if spent > 30 * SECOND {
+            fail soryu.failure("停止を要求しましたが、終了処理が続いています。処理中の依頼が終わりしだい停止します。その依頼のクライアントを Ctrl+C で中断すれば早く止まります。")
+        }
+        if !warned && spent >= SECOND {
+            std.sys.Stdio.eprintln("処理中の依頼が終わるのを待っています")
+            warned = true
+        }
+        soryu.client.pause(signals, 50)?
+    }
+}
+
+/// Whether somebody holds the lock on the file.
+priv fn busy(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) { .Ok(_) => false, .Err(e) => e.kind is .WouldBlock }
+}

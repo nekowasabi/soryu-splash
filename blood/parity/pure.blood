@@ -1,0 +1,213 @@
+/// Answers the requests of `pure.py` with the Blood modules, one JSON line each. See oracle.rs.
+namespace soryu.parity
+
+priv fn failed(f: soryu.Failure) -> std.json.Value { soryu.json.object([("err", soryu.json.str(f.message))]) }
+priv fn okay(v: std.json.Value) -> std.json.Value { soryu.json.object([("ok", v.clone())]) }
+priv fn strs(all: Vec<str>) -> std.json.Value { soryu.json.list(all.map { s => soryu.json.str(s) }) }
+
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+priv fn authorized(line: str, allow: bool) -> std.json.Value {
+    let c = soryu.commands.Config { deny: ["rm"], allow_git_commit: allow }
+    match try c.authorize(line) {
+        .Ok(.Some(args)) => okay(strs(args)),
+        .Ok(.None) => okay(.Null),
+        .Err(e) => failed(e),
+    }
+}
+
+priv fn commands_op(q: std.json.Value) -> std.json.Value {
+    let line = soryu.json.text(q, "line") ?? ""
+    soryu.json.object([
+        ("check", .Bool(soryu.commands.has_check(line))), ("read_only", .Bool(soryu.commands.read_only_inspection(line))),
+        ("plain", authorized(line, false)), ("git", authorized(line, true)),
+    ])
+}
+
+priv fn config_op(q: std.json.Value) -> std.json.Value {
+    let c = soryu.commands.parse(soryu.json.text(q, "text") ?? "") ?? return soryu.json.str("err")
+    let git = (try c.authorize("git add x")) is .Ok(.Some(_))
+    soryu.json.object([("deny", strs(c.deny)), ("git", .Bool(git))])
+}
+
+priv fn reply(r: soryu.stream.Reply) -> std.json.Value {
+    let calls: Vec<std.json.Value> = []
+    for c in r.calls {
+        calls.push(soryu.json.object([("id", soryu.json.str(c.id)), ("name", soryu.json.str(c.name)), ("arguments", c.arguments.clone())]))
+    }
+    let rest: std.json.Value = .Null
+    if r.continuation is .Some(ts) { rest = soryu.json.list(ts.map { t => soryu.json.num(t.to_u64()) }) }
+    soryu.json.object([
+        ("message", r.message.clone()), ("calls", soryu.json.list(calls)), ("finish_reason", soryu.json.str(r.finish_reason)),
+        ("usage", r.usage.clone()), ("timings", r.timings.clone()), ("metrics", r.metrics.clone()), ("continuation", rest),
+    ])
+}
+
+priv fn stream_op(q: std.json.Value) -> std.json.Value {
+    let g = soryu.stream.Guard.new()
+    let trace: Vec<std.json.Value> = []
+    for step in items(soryu.json.field(q, "events")) {
+        let parts = items(step)
+        let r = try g.push(parts[1], (parts[0].as_u64() ?? 0) * 1_000_000)
+        let typed = false
+        let stop = true
+        let shown: std.json.Value = .Null
+        match r {
+            .Ok(.None) => {
+                stop = false
+                shown = okay(.Null)
+            },
+            .Ok(.Some(t)) => shown = okay(soryu.json.str(t.wire())),
+            .Err(e) => {
+                typed = e.kind is .InvalidRequest
+                shown = failed(e)
+            },
+        }
+        let due: std.json.Value = if g.deadline() is .Some(d) { soryu.json.num(d / 1_000_000) } else { .Null }
+        trace.push(soryu.json.list([shown, .Bool(typed), due]))
+        if stop { return soryu.json.object([("trace", soryu.json.list(trace))]) }
+    }
+    let done = match try g.complete(soryu.json.field(q, "tools")) { .Ok(r) => okay(reply(r)), .Err(e) => failed(e) }
+    soryu.json.object([("trace", soryu.json.list(trace)), ("reply", done)])
+}
+
+priv fn memory_op(q: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { soryu.Failure } {
+    let m = soryu.memory.open(soryu.json.text(q, "root") ?? "", "a", [])?
+    let out: Vec<std.json.Value> = []
+    for step in items(soryu.json.field(q, "steps")) {
+        let what = soryu.json.text(step, "do") ?? ""
+        if what == "save" {
+            let id = m.next_id()
+            let shown = m.save(1, soryu.json.text(step, "data") ?? "")?
+            out.push(okay(soryu.json.list([soryu.json.num(id.to_u64()), soryu.json.str(shown)])))
+        } else {
+            out.push(match try m.recall(what, soryu.json.field(step, "args")) { .Ok(s) => okay(soryu.json.str(s)), .Err(e) => failed(e) })
+        }
+    }
+    soryu.json.list(out)
+}
+
+priv fn action_op(q: std.json.Value) -> std.json.Value fails { soryu.Failure } {
+    let g = soryu.action.Guard.new()
+    let out: Vec<std.json.Value> = []
+    let id: u32 = 0
+    for s in items(soryu.json.field(q, "steps")) {
+        id += 1
+        let turn = soryu.json.uint(s, "turn") ?? 0
+        let tool = soryu.json.text(s, "tool") ?? ""
+        let tree = soryu.json.text(s, "tree") ?? ""
+        let args = soryu.json.field(s, "args")
+        out.push(match soryu.json.text(s, "do") ?? "" {
+            "check" => match g.check(turn, tool, args, tree, id) {
+                .Run => soryu.json.str("run"),
+                .Block { source, escalate } => soryu.json.list([soryu.json.num(source.to_u64()), .Bool(escalate)]),
+            },
+            "share" => .Bool(g.share_read(turn, tool, args, tree, id)),
+            "undo" => {
+                g.unexecuted(id - 1)
+                g.to_json()
+            },
+            "begin" => {
+                g.begin_request()
+                .Null
+            },
+            _ => {
+                g = soryu.action.Guard.from_json(g.to_json())?
+                g.to_json()
+            },
+        })
+    }
+    soryu.json.list(out)
+}
+
+priv fn full(s: soryu.solver.Suite) -> std.json.Value {
+    soryu.json.object([
+        ("suite", s.to_json()), ("sources", soryu.json.list(s.checks.map { c => c.source() })), ("deterministic", soryu.json.list(s.checks.map { c => std.json.Value.Bool { value: c.deterministic } })),
+        ("quoted", soryu.json.list(s.checks.map { c => maybe(c.quoted) })),
+    ])
+}
+
+priv fn maybe(s: Option<str>) -> std.json.Value { if s is .Some(t) { soryu.json.str(t) } else { .Null } }
+priv fn some(v: std.json.Value) -> Option<std.json.Value> { if v.is_null() { .None } else { .Some(v.clone()) } }
+
+priv fn suite_op(q: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { soryu.Failure } {
+    let s = soryu.solver.suite_from(soryu.json.field(q, "suite")) ?? return soryu.json.str("err")
+    let h = soryu.history.new("a", "salt", [
+        soryu.json.object([("role", soryu.json.str("system")), ("content", soryu.json.str("s"))]),
+        soryu.json.object([("role", soryu.json.str("user")), ("content", soryu.json.field(q, "task"))]),
+    ])
+    h.set_roles("roles")
+    let blind = soryu.agent.Snapshot { history: h, memory: soryu.memory.open(soryu.json.text(q, "root") ?? "", "a", [])? }
+    soryu.solver.Suite.validate(mut s, blind) catch { e => return failed(e) }
+    let after = match try s.patched(soryu.json.field(q, "patch")) { .Ok(p) => full(p), .Err(_) => soryu.json.str("err") }
+    soryu.json.list([full(s), after])
+}
+
+priv fn assess_op(q: std.json.Value) -> std.json.Value fails { soryu.Failure } {
+    let one = soryu.solver.suite_from(soryu.json.object([("checks", soryu.json.list([soryu.json.field(q, "check")]))]))?
+    let c = one.checks[0].clone()
+    c.deterministic = soryu.json.flag(q, "deterministic")
+    c.quoted = soryu.json.text(q, "quoted")
+    let k = soryu.json.field(q, "control")
+    let broken: Option<i32> = if soryu.json.uint(k, "broken") is .Some(n) { .Some(n.to_i32()) } else { .None }
+    c.control = .Some(soryu.solver.Control {
+        expected: some(soryu.json.field(k, "expected")), literal: soryu.json.flag(k, "literal"), broken, present: soryu.json.flag(k, "present"),
+        passed: soryu.json.flag(k, "passed"), measurement: some(soryu.json.field(k, "measurement")), diagnostic: soryu.json.text(q, "diagnostic") ?? "",
+    })
+    let out = soryu.tools.Ran { code: (soryu.json.uint(q, "code") ?? 0).to_i32(), stdout: soryu.json.text(q, "stdout") ?? "", stderr: "", read_only: false }
+    let judged = match try soryu.solver.assess(c, soryu.json.flag(q, "exists"), out) {
+        .Ok(n) => okay(std.json.Value.from_f64(n)),
+        .Err(e) => soryu.json.object([("err", soryu.json.str(e.why))]),
+    }
+    soryu.json.list([judged, maybe(c.hint())])
+}
+
+priv fn gate_op(q: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { soryu.Failure } {
+    let text = soryu.json.text(q, "text") ?? ""
+    match soryu.json.text(q, "do") ?? "" {
+        "quote" => soryu.json.str(soryu.shell.quote(text) ?? "err"),
+        "review" => match try soryu.solver.parse_review(text) { .Ok(v) => okay(v), .Err(_) => soryu.json.str("err") },
+        "words" => soryu.json.list([soryu.json.str(soryu.solver.normalized_quote(text)), .Bool(soryu.solver.derivation(text))]),
+        "stated" => .Bool(soryu.solver.stated(soryu.json.field(q, "value"), text)),
+        "suite" => suite_op(q)?,
+        "fixed" => if soryu.solver.fixed_suite(soryu.json.text(q, "task") ?? "") is .Some(s) { full(s) } else { .Null },
+        _ => assess_op(q)?,
+    }
+}
+
+priv fn answer(q: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { soryu.Failure } {
+    match soryu.json.text(q, "op") ?? "" {
+        "commands" => commands_op(q),
+        "config" => config_op(q),
+        "stream" => stream_op(q),
+        "memory" => memory_op(q)?,
+        "action" => action_op(q)?,
+        "rebuild" => {
+            let ms = items(soryu.json.field(q, "messages"))
+            soryu.memory.rebuild(mut ms, soryu.json.field(q, "todos"), soryu.json.text(q, "handoff"))
+            soryu.json.list(ms)
+        },
+        "request" => {
+            let h = soryu.history.new("a", "salt", items(soryu.json.field(q, "messages")))
+            h.request(soryu.json.list([]), soryu.json.flag(q, "penalty"))
+        },
+        "gate" => gate_op(q)?,
+        "tools" => soryu.definitions.all(true),
+        _ => fail soryu.failure("unknown op"),
+    }
+}
+
+pub fn main() fails { std.sys.IoError, soryu.Failure } {
+    provide { std.sys.Host } {
+        let all = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+        for line in all.split("\n") {
+            if line.is_empty() { continue }
+            let q = soryu.json.parse(line) catch { e => fail soryu.failure("$e") }
+            std.sys.Stdio.write_out("${soryu.json.encode(answer(q)?)}\n")?
+        }
+    }
+}

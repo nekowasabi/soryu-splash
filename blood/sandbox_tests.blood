@@ -1,0 +1,204 @@
+/// Runs the real sandbox around `build/soryu`, so run `blood build -o build/soryu` first.
+namespace soryu.sandbox
+
+struct Box { core: soryu.Core, at: Sandbox, stop: std.tasks.CancelToken }
+
+priv fn core() -> soryu.Core needs { std.sys.Clock, std.sys.Fs } fails { soryu.Failure } {
+    soryu.Core.new("", soryu.paths.resolve("build/soryu")?)
+}
+
+priv fn call(b: Box, name: str, args: str) -> soryu.tools.Ran
+    needs { soryu.Machine } fails { soryu.Failure } {
+    b.at.execute(b.core, name, soryu.json.parse(args) ?? .Null, b.stop)?
+}
+
+priv fn bash(b: Box, command: str) -> soryu.tools.Ran
+    needs { soryu.Machine } fails { soryu.Failure } {
+    call(b, "bash", soryu.json.object([("command", soryu.json.str(command)), ("timeout", soryu.json.num(5))]).encode())?
+}
+
+priv fn sh(dir: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-ec", script.clone()]
+    cmd.cwd = dir.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn boxed(dir: str, read_only: bool, stop: std.tasks.CancelToken) -> Box needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { soryu.Failure } {
+    let c = core()?
+    match try open(c, dir, [], read_only) {
+        .Ok(at) => Box { core: move c, at: at.clone(), stop },
+        .Err(e) => {
+            soryu.Core.close(move c)
+            fail e
+        },
+    }
+}
+
+
+priv fn code(r: Result<soryu.tools.Ran, soryu.Failure>) -> i32 { if r is .Ok(ran) { ran.code } else { -1 } }
+
+priv fn unbox(move b: Box) needs { std.sys.Fs } {
+    let Box { core, at: _, stop: _ } = move b
+    soryu.Core.close(move core)
+}
+
+@timeout(ms: 60000)
+test "tools stay inside the workspace and Git metadata is frozen" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        sh(root, "mkdir -p repo/.git/hooks; printf 'do not leak' > hub-key; ln -s ../hub-key repo/leak; ln -s ~/.ssh repo/ssh")?
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let b = boxed("$root/repo", false, source.token())?
+        defer unbox(move b)
+        std.test.assert_eq("write", call(b, "write", r#"{"path":"d/abc","content":"first\n"}"#)?.code, 0)
+        std.test.assert_eq("edit", call(b, "edit", r#"{"path":"d/abc","edits":[{"oldText":"first","newText":"second"}]}"#)?.code, 0)
+        for (name, args) in [("read", r#"{"path":"d/abc"}"#), ("bash", r#"{"command":"cat d/abc"}"#), ("grep", r#"{"pattern":"second"}"#)] {
+            std.test.assert_eq(name, call(b, name, args)?.stdout.contains("second"), true)
+        }
+        for (name, args) in [
+            ("read", r#"{"path":"leak"}"#), ("read", "{\"path\":\"$root/hub-key\"}"), ("write", r#"{"path":".git/hooks/post-commit","content":"bad"}"#),
+            ("bash", r#"{"command":"echo bad > .git/config"}"#), ("bash", r#"{"command":"cat leak"}"#), ("ls", r#"{"path":"ssh"}"#),
+        ] {
+            let r = call(b, name, args)?
+            std.test.assert_eq(args, r.code != 0 && !r.stdout.contains("do not leak"), true)
+        }
+        let ro = boxed("$root/repo", true, source.token())?
+        defer unbox(move ro)
+        std.test.assert_eq("read only", bash(ro, "echo test > denied")?.code != 0, true)
+        std.test.assert_eq("nothing written", std.sys.Fs.exists("$root/repo/denied")?, false)
+    }
+}
+
+@timeout(ms: 60000)
+test "a timeout keeps partial output and kills a grandchild that left the group" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let b = boxed(dir.path(), false, source.token())?
+        defer unbox(move b)
+        let began = std.sys.Clock.now()
+        let r = call(b, "bash", r#"{"command":"printf 'before\\n'; python3 -c 'import os,time; os.setsid(); print(os.getpid(),file=open(\"grandchild\",\"w\")); time.sleep(30)' & wait","timeout":1}"#)?
+        std.test.assert_eq("code", r.code, 124)
+        std.test.assert_eq("partial", r.stdout, "before\n")
+        std.test.assert_eq("reason", r.stderr, "command timed out after 1 s")
+        std.test.assert_eq("prompt", std.sys.Clock.now() - began < 4_000_000_000, true)
+        let pid = std.num.parse_u64(std.sys.Fs.read_text(std.path.join(dir.path(), "grandchild"))?.trim())?
+        std.sys.Clock.sleep(std.time.millis(200))
+        std.test.assert_eq("grandchild gone", (try std.sys.Process.kill(pid, 0)).is_err(), true)
+        std.test.assert_eq("background", call(b, "bash", r#"{"command":"sleep 15 & echo done","timeout":2}"#)?.stdout, "done\n")
+    }
+}
+
+@timeout(ms: 60000)
+test "a command that kills its own box is a tool failure" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let b = boxed(dir.path(), true, source.token())?
+        defer unbox(move b)
+        let why = "the command terminated its own execution environment before producing output"
+        std.test.assert_eq("parent", bash(b, "kill -9 $$PPID; echo unreachable")?, soryu.tools.Ran { code: 137, stdout: "", stderr: why, read_only: true })
+        std.test.assert_eq("group", bash(b, "kill 0; echo unreachable")?.code, 143)
+        std.test.assert_eq("own child", bash(b, "sleep 5 & pid=$$!; kill $$pid; wait $$pid; echo killed")?.stdout, "killed\n")
+        std.test.assert_eq("stderr", bash(b, "echo hi | tee /dev/stderr")?.stderr, "hi\n")
+        std.test.assert_eq("fd", bash(b, "echo hi > /dev/fd/1")?.stdout, "hi\n")
+    }
+}
+
+@timeout(ms: 60000)
+test "one checkout runs one writer at a time" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        sh(dir.path(), "mkdir repo; ln -s repo link")?
+        let c = core()?
+        defer soryu.Core.close(move c)
+        let a = open(c, std.path.join(dir.path(), "repo"), [], false)?
+        let b = open(c, std.path.join(dir.path(), "link"), [], false)?
+        let args = soryu.json.parse(r#"{"command":"mkdir lock || exit 6; sleep 0.2; rmdir lock"}"#)?
+        let stop = source.token()
+        scope {
+            let one = fork { code(try a.execute(c, "bash", args, stop)) }
+            let two = fork { code(try b.execute(c, "bash", args, stop)) }
+            let first = std.tasks.Task.join_ok(move one)
+            let second = std.tasks.Task.join_ok(move two)
+            std.test.assert_eq("codes", first + second, 0)
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "checkpoints restore, compare and copy a workspace" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let at = dir.path().clone()
+        sh(at, "echo one > kept; echo gone > removed")?
+        let stop = source.token()
+        let c = core()?
+        defer soryu.Core.close(move c)
+        let s = open(c, at, [], false)?.recording(c)?
+        let base = s.checkpoint(c, stop)?
+        sh(at, "echo two > kept; rm removed; echo new > added")?
+        let changed = s.checkpoint(c, stop)?
+        let diff = s.diff(c, base, changed, stop)?
+        for part in ["file work/kept\n", "-one\n+two\n", "+new\n", "-gone\n"] { std.test.assert_eq(part, diff.contains(part), true) }
+        let copy = s.isolate(c, changed, stop)?
+        std.test.assert_eq("copy", copy.read(c, "added", stop)?, "new\n")
+        std.test.assert_eq("copy write", copy.execute(c, "write", soryu.json.parse(r#"{"path":"kept","content":"mine"}"#)?, stop)?.code, 0)
+        copy.close(c)
+        std.test.assert_eq("copy removed", std.sys.Fs.exists(copy.work)?, false)
+        s.restore(c, base, stop)?
+        std.test.assert_eq("restored", std.sys.Fs.read_text("$at/kept")?, "one\n")
+        std.test.assert_eq("restored file", std.sys.Fs.read_text("$at/removed")?, "gone\n")
+        std.test.assert_eq("new file gone", std.sys.Fs.exists("$at/added")?, false)
+    }
+}
+
+@timeout(ms: 60000)
+test "a subdirectory finds its repository but not its siblings" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        sh(dir.path(), "mkdir repo; cd repo; git init -q; echo v1 > tracked; git add tracked; git -c user.name=test -c user.email=test@example.invalid commit -qm fixture; echo sibling > secret; mkdir sub; echo x > sub/file")?
+        let b = boxed(std.path.join(dir.path(), "repo/sub"), true, source.token())?
+        defer unbox(move b)
+        std.test.assert_eq("log", bash(b, "git log --oneline -1")?.stdout.contains("fixture"), true)
+        let leaked = bash(b, "cat ../secret")?
+        std.test.assert_eq("sibling", leaked.code != 0 && !leaked.stdout.contains("sibling"), true)
+    }
+}
+
+@timeout(ms: 60000)
+test "cancelling ends a running tool" {
+    provide { soryu.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let b = boxed(dir.path(), false, source.token())?
+        defer unbox(move b)
+        let began = std.sys.Clock.now()
+        scope {
+            let run = fork { code(try bash(b, "sleep 5; echo late > late")) }
+            std.sys.Clock.sleep(std.time.millis(500))
+            source.cancel()
+            std.test.assert_eq("stopped", std.tasks.Task.join_ok(move run), -1)
+        }
+        std.test.assert_eq("prompt", std.sys.Clock.now() - began < 2_000_000_000, true)
+    }
+}

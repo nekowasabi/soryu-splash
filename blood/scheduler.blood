@@ -1,0 +1,113 @@
+/// Lets one turn at a time use the model, and lets a foreground turn interrupt a background one.
+namespace soryu.scheduler
+
+pub const HOT_TOKENS: u32 = 1_474_560
+/// How long a waiter sleeps before it looks at the queue again.
+const LOOK_NS: u64 = 3_000_000
+
+@derive(Copy, Eq, Show)
+struct Entry {
+    score: i64
+    id: u64
+    priority: soryu.Priority
+    tokens: u32
+}
+
+struct Queue {
+    next: u64
+    running: Option<Entry>
+    suspended: Option<Entry>
+    waiting: Vec<Entry>
+}
+
+pub struct Scheduler {
+    priv queue: std.sync.Mutex<Queue>
+    priv epoch: u64
+}
+
+pub fn new() -> Scheduler needs { std.sys.Clock } {
+    Scheduler { queue: std.sync.Mutex.new(Queue { next: 0, running: .None, suspended: .None, waiting: [] }), epoch: std.sys.Clock.now() }
+}
+
+/// Higher scores first, then the older entry.
+priv fn before(a: Entry, b: Entry) -> bool { a.score > b.score || (a.score == b.score && a.id < b.id) }
+
+priv fn Queue.can_start(q: Queue, e: Entry) -> bool {
+    if q.running is .Some(running) {
+        if running.priority != .Background || e.priority != .Foreground { return false }
+        // An aged waiter can lead the queue even when only a foreground turn can interrupt.
+        let room = HOT_TOKENS - running.tokens
+        if e.tokens > room { return false }
+        for w in q.waiting { if w.priority == .Foreground && w.tokens <= room && before(w, e) { return false } }
+        return true
+    }
+    for w in q.waiting { if before(w, e) { return false } }
+    true
+}
+
+/// A held lane. Give it back with `release`.
+@derive(Copy)
+pub struct Lane { priv entry: Entry }
+
+/// Waits for the model with room for `input + output` tokens. None when `stop` came first.
+pub fn Scheduler.admit(s: Scheduler, priority: soryu.Priority, input: u32, output: u32, stop: std.tasks.CancelToken) -> Option<Lane> needs { std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    let n = input.to_u64() + output.to_u64()
+    if n > HOT_TOKENS.to_u64() || output == 0 { fail soryu.failure("invalid hot KV reservation") }
+    s.wait(priority, n.to_u32(), stop)
+}
+
+/// Waits for the model without a reservation.
+pub fn Scheduler.acquire(s: Scheduler, priority: soryu.Priority, stop: std.tasks.CancelToken) -> Option<Lane> needs { std.sys.Clock, std.tasks.Tasks } { s.wait(priority, 0, stop) }
+
+priv fn Scheduler.wait(s: Scheduler, priority: soryu.Priority, tokens: u32, stop: std.tasks.CancelToken) -> Option<Lane> needs { std.sys.Clock, std.tasks.Tasks } {
+    // Queued turns age by one level per ten seconds, so none waits forever.
+    let score = priority.rank() * 10_000 - ((std.sys.Clock.now() - s.epoch) / 1_000_000).to_i64()
+    let entry = s.queue.with { mut q =>
+        q.next += 1
+        let e = Entry { score, id: q.next, priority, tokens }
+        q.waiting.push(e)
+        e
+    }
+    loop {
+        let started = s.queue.with { mut q =>
+            if !q.can_start(entry) { false } else {
+                forget(mut q.waiting, entry.id)
+                q.suspended = q.running
+                q.running = .Some(entry)
+                true
+            }
+        }
+        if started { return .Some(Lane { entry }) }
+        // shortcut: waiters look again instead of being woken, fine while a turn takes seconds.
+        if stop.wait_timeout(LOOK_NS) {
+            s.release(Lane { entry })
+            return .None
+        }
+    }
+}
+
+priv fn forget(mut waiting: Vec<Entry>, id: u64) {
+    let rest: Vec<Entry> = []
+    for w in waiting { if w.id != id { rest.push(w) } }
+    waiting = rest
+}
+
+pub fn Scheduler.release(s: Scheduler, lane: Lane) {
+    let e = lane.entry
+    s.queue.with { mut q =>
+        if q.running is .Some(r) && r.id == e.id {
+            // The resumed background turn is protected from here on, so it is not suspended again and again.
+            q.running = if q.suspended is .Some(b) { .Some(Entry { score: b.score, id: b.id, priority: .Normal, tokens: b.tokens }) } else { .None }
+            q.suspended = .None
+        } else if q.suspended is .Some(b) && b.id == e.id {
+            q.suspended = .None
+        } else {
+            forget(mut q.waiting, e.id)
+        }
+    }
+}
+
+pub fn Scheduler.close(move s: Scheduler) {
+    let Scheduler { queue, epoch: _ } = move s
+    let _ = std.sync.Mutex.into_inner(move queue)
+}

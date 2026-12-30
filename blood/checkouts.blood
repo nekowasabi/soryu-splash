@@ -1,0 +1,53 @@
+/// Separate Git checkouts for child tasks.
+namespace soryu.sandbox
+
+/// The uncommitted work of the checkout, as a patch.
+pub fn Sandbox.changes(s: Sandbox, core: soryu.Core, stop: std.tasks.CancelToken) -> str needs { soryu.Machine } fails { soryu.Failure } {
+    if !core.gates.enter(s.gate, .Write, stop) { fail soryu.failure("cancelled") }
+    defer core.gates.leave(s.gate, .Write)
+    let out = s.run(core, "_snapshot", .Null, stop)?
+    if out.code != 0 { fail soryu.failure(out.stderr) }
+    out.stdout
+}
+
+/// A new checkout of HEAD under `.worktree`, with `patch` applied to it.
+pub fn Sandbox.fork_worktree(s: Sandbox, core: soryu.Core, branch: str, patch: Option<str>, stop: std.tasks.CancelToken) -> Sandbox needs { soryu.Machine } fails { soryu.Failure } {
+    let plain = std.bytes.of_str(branch).all { c => (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' }
+    if !branch.starts_with("soryu-") || !plain { fail soryu.failure("invalid child branch") }
+    if !s.has_git() { fail soryu.failure("worktree root required") }
+    if !core.gates.enter(s.gate, .Write, stop) { fail soryu.failure("cancelled") }
+    defer core.gates.leave(s.gate, .Write)
+    if s.frozen.is_empty() { fail soryu.failure("missing git metadata") }
+    let common = s.frozen[s.frozen.len() - 1].clone()
+    let parent = allowed(soryu.paths.parent(common) ?? fail soryu.failure("invalid repo"))?
+    if common != std.path.join(parent, ".git") { fail soryu.failure("invalid git metadata") }
+    if !core.gates.enter(common, .Write, stop) { fail soryu.failure("cancelled") }
+    defer core.gates.leave(common, .Write)
+    let base = std.path.join(s.work, ".worktree")
+    let dest = std.path.join(base, branch)
+    if soryu.paths.is_link(base) || soryu.paths.is_dir(dest) || soryu.paths.is_file(dest) { fail soryu.failure("unsafe or existing worktree") }
+    let cmd = std.sys.command("git")
+    cmd.args = [
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "wt", "--nocd", "--hook=:", "--copyuntracked=false",
+        "--copyignored=false", "--copymodified=false", "--nocopy=*", "--basedir", base, branch.clone(), "HEAD",
+    ]
+    cmd.cwd = s.work.clone()
+    let env = soryu.process.environment(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"])
+    env.append_cloned(["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"])
+    cmd.env = .Some(env)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail soryu.io_failure(e) }
+    if !(out.status is .Code(0)) { fail soryu.failure("git wt: ${out.stderr}") }
+    let lines = soryu.text.lines(out.stdout)
+    if lines.is_empty() { fail soryu.failure("missing git wt path") }
+    let path = soryu.paths.resolve(lines[lines.len() - 1])?
+    if path != dest { fail soryu.failure("unexpected git wt location") }
+    let child = open(core, path, s.skills, false)?
+    if patch is .Some(text) {
+        if !text.is_empty() {
+            let applied = child.run(core, "_apply", soryu.json.object([("patch", soryu.json.str(text))]), stop)?
+            if applied.code != 0 { fail soryu.failure(applied.stderr) }
+        }
+        if child.changes(core, stop)? != text { fail soryu.failure("worktree copy mismatch before child execution") }
+    }
+    child
+}

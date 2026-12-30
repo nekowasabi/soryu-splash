@@ -1,0 +1,102 @@
+namespace soryu.stream
+
+const CHANNELS: [str; 3] = ["content", "reasoning_content", "args"]
+
+priv fn delta(channel: str, text: str) -> std.json.Value {
+    let d = if channel == "args" {
+        soryu.json.object([("tool_calls", soryu.json.list([soryu.json.object([
+            ("index", soryu.json.num(0)), ("id", soryu.json.str("call")), ("function", soryu.json.object([("name", soryu.json.str("edit")), ("arguments", soryu.json.str(text))])),
+        ])]))])
+    } else {
+        soryu.json.object([(channel.clone(), soryu.json.str(text))])
+    }
+    soryu.json.object([("choices", soryu.json.list([soryu.json.object([("delta", d)])]))])
+}
+
+/// Sends `text` in pieces of about 16 bytes. The number of bytes sent when the guard found a loop.
+priv fn fired(channel: str, text: str) -> Option<u64> fails { soryu.Failure } {
+    let g = Guard.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.floor_char_boundary(std.num.min(at + 16, text.len()))
+        let trip = g.push(delta(channel, text[at..end]), 0)?
+        at = end
+        if trip == .Some(.Repetition) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn unit(period: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while out.len() < period {
+        let n = "$i"
+        for _ in n.len()..4 { out.push("0") }
+        out.push("$n~")
+        i += 1
+    }
+    out
+}
+
+test "a short line said again and again is a loop in every channel" {
+    for channel in CHANNELS {
+        let line = if channel == "args" { "repeat\\n" } else { "repeat\n" }
+        assert (fired(channel, line.repeat(552))? ?? std.u64.MAX) < 800
+    }
+}
+
+test "a long period is a loop at its fourth repetition, not before" {
+    for period in [600u64, 1000, 2000] {
+        let one = unit(period)
+        assert one.len() == period
+        for channel in CHANNELS {
+            assert fired(channel, one.repeat(3))? == .None
+            let at = fired(channel, "${one.repeat(4)}${one[0..16]}")? ?? 0
+            assert at >= period * 4 && at <= period * 4 + 16
+        }
+    }
+}
+
+test "lines that differ only by a number are a loop" {
+    let texts: Vec<str> = ["", "", ""]
+    for i in 0..60 {
+        texts[0].push("Attempt $i: checking the work again\nThe previous attempt did not finish the task\nRetry with the same approach and the same words\n")
+        texts[1].push("Attempt $i: this is a long numbered line with enough bytes to pass the run threshold\n")
+        texts[2].push("第${i}回の日本語の長い行です。ここは反復する行のテストです。\n")
+    }
+    for text in texts {
+        let at = fired("content", text)? ?? 0
+        assert at > QUASI_FIRST_BYTES && at <= 8192
+    }
+}
+
+test "tables, records and real files are not loops" {
+    let table = ""
+    let records = "["
+    for i in 0..500 {
+        table.push("| test_$i | <think> | 1234567890 |\n")
+        records.push("{\"id\":$i,\"value\":${i * 7919 % 1000}},")
+    }
+    assert fired("content", table)? == .None
+    provide { std.sys.Host } {
+        for path in ["daemon.blood", "splash.blood", "../README.md"] {
+            let text = std.sys.Fs.read_text(path)?
+            for channel in ["content", "args"] { std.test.assert_eq(path, fired(channel, text)?.is_none(), true) }
+        }
+    }
+}
+
+test "a tool call goes silent after 40 seconds, text after 90" {
+    let nothing = delta("none", "")
+    let call = Guard.new()
+    assert call.deadline() == .None
+    let _ = call.push(delta("args", ""), 0)?
+    assert call.deadline() == .Some(40 * SECOND)
+    assert call.push(delta("args", "{"), 30 * SECOND)? == .None
+    assert call.push(nothing, 69 * SECOND)? == .None
+    assert call.push(nothing, 70 * SECOND)? == .Some(.Silence)
+    let text = Guard.new()
+    let _ = text.push(delta("content", "started"), 0)?
+    assert text.push(nothing, 89 * SECOND)? == .None
+    assert text.push(nothing, 90 * SECOND)? == .Some(.Silence)
+}

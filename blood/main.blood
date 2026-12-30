@@ -1,0 +1,21 @@
+namespace soryu
+
+const VERSION: str = "0.1.0"
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { Failure } { std.sys.Stdio.write_out("$text\n") catch { e => fail io_failure(e) } }
+
+priv fn start(args: Vec<str>) -> u8 needs { Machine, std.sys.Signals, std.os.Libc, lines.Termios } fails { Failure } {
+    match if args.is_empty() { "" } else { args[0].clone() } {
+        "--version" | "-V" => { print("soryu $VERSION")?; 0 },
+        "--help" | "-h" => { print(text.trim(cli.HELP))?; 0 },
+        "exec-tool" => { tools.worker()?; 0 },
+        "harbor" => harbor.run()?,
+        _ => cli.run(args)?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Machine, std.sys.Signals.Live, std.os.Libc, lines.Termios } {
+        start(std.os.args()) catch { e => { std.sys.Stdio.eprintln("soryu: ${e.full()}"); 1 } }
+    }
+}

@@ -1,0 +1,223 @@
+/// A session's conversation and the state that travels with it.
+namespace soryu.history
+
+/// Prompt-heavy turns predict little, so the history is rebuilt before the window fills.
+const PROMPT_RATIO_TOKENS: u32 = 64_000
+const PROMPT_RATIO_SAMPLES: u64 = 8
+pub const THINKING_BUDGET: u32 = 12288
+
+pub struct History {
+    pub id: str
+    pub salt: str
+    pub version: u64
+    pub messages: Vec<std.json.Value>
+    pub effort: soryu.Effort
+    pub priority: soryu.Priority
+    /// Keeps the model's reasoning in later requests.
+    pub keep_reasoning: bool
+    pub require_verification: bool
+    pub sampling: soryu.Sampling
+    pub guard: soryu.action.Guard
+    pub todos: std.json.Value
+    pub turn: u64
+    /// Milliseconds spent on the prompt and on the prediction, newest last.
+    priv timings: Vec<(u64, u64)>
+}
+
+pub fn new(id: str, salt: str, messages: Vec<std.json.Value>) -> History {
+    History {
+        id: id.clone(), salt: salt.clone(), version: 0, messages: messages.clone(), effort: .High, priority: .Normal,
+        keep_reasoning: true, require_verification: true, sampling: soryu.Sampling.none(), guard: soryu.action.Guard.new(),
+        todos: .Null, turn: 0, timings: [],
+    }
+}
+
+pub fn History.to_json(h: History) -> std.json.Value {
+    let samples = h.timings.map { t => soryu.json.list([soryu.json.num(t.0), soryu.json.num(t.1)]) }
+    soryu.json.object([
+        ("id", soryu.json.str(h.id)), ("salt", soryu.json.str(h.salt)), ("version", soryu.json.num(h.version)),
+        ("messages", soryu.json.list(h.messages)), ("effort", soryu.json.str(h.effort.wire())), ("priority", soryu.json.str(h.priority.wire())),
+        ("reasoning", soryu.json.str(if h.keep_reasoning { "keep_recent_reasoning" } else { "lean" })),
+        ("require_verification", .Bool(h.require_verification)), ("sampling", h.sampling.apply(soryu.json.object([]))),
+        ("guard", h.guard.to_json()), ("todos", h.todos.clone()), ("turn", soryu.json.num(h.turn)), ("recent_timings", soryu.json.list(samples)),
+    ])
+}
+
+priv fn missing(key: str) -> soryu.Failure { soryu.failure("missing field `$key`") }
+
+/// Sessions saved before `sampling` and `recent_timings` existed have neither.
+pub fn from_json(v: std.json.Value) -> History fails { soryu.Failure } {
+    let effort = soryu.json.text(v, "effort") ?? fail missing("effort")
+    let priority = soryu.json.text(v, "priority") ?? fail missing("priority")
+    let reasoning = soryu.json.text(v, "reasoning") ?? fail missing("reasoning")
+    if reasoning != "lean" && reasoning != "keep_recent_reasoning" { fail soryu.failure("unknown variant `$reasoning`") }
+    let list = soryu.json.field(v, "messages")
+    if !list.is_array() { fail missing("messages") }
+    let h = new(soryu.json.text(v, "id") ?? fail missing("id"), soryu.json.text(v, "salt") ?? fail missing("salt"), [])
+    for i in 0..list.len() { if list.at_view(i) is .Some(m) { h.messages.push(m.to_owned()) } }
+    h.version = soryu.json.uint(v, "version") ?? fail missing("version")
+    h.effort = soryu.Effort.parse(effort) ?? fail soryu.failure("unknown variant `$effort`")
+    h.priority = soryu.Priority.parse(priority) ?? fail soryu.failure("unknown variant `$priority`")
+    h.keep_reasoning = reasoning != "lean"
+    h.require_verification = soryu.json.field(v, "require_verification").as_bool() ?? fail missing("require_verification")
+    h.sampling = soryu.Sampling.from_json(soryu.json.field(v, "sampling"))?
+    h.guard = soryu.action.Guard.from_json(soryu.json.field(v, "guard"))?
+    h.todos = soryu.json.field(v, "todos")
+    h.turn = soryu.json.uint(v, "turn") ?? fail missing("turn")
+    let samples = soryu.json.field(v, "recent_timings")
+    for i in 0..if samples.is_array() { samples.len() } else { 0 } {
+        let pair = samples.at_view(i) ?? break
+        let (a, b) = (pair.at_view(0) ?? fail missing("recent_timings"), pair.at_view(1) ?? fail missing("recent_timings"))
+        h.timings.push((a.as_u64() ?? 0, b.as_u64() ?? 0))
+    }
+    h
+}
+
+/// The user's request with line numbers, so that an answer can cite them. The stored text stays as
+/// written.
+priv fn numbered(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), '\n')
+        if to < text.len() { to += 1 }
+        n += 1
+        let line = text[from..to]
+        if soryu.text.blank(line) { out.push(line) } else { out.push("[L$n] $line") }
+        from = to
+    }
+    out
+}
+
+/// The request body for the next reply. `penalty` discourages the text it just repeated.
+pub fn History.request(h: History, tools: std.json.Value, penalty: bool) -> std.json.Value {
+    let messages: Vec<std.json.Value> = []
+    for m in soryu.repeat.compact(h.messages) {
+        let out = std.json.object()
+        let number = soryu.json.flag(m, "numbered_task")
+        if m is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key == "numbered_task" || key == "internal" || key == "tool_notes" || key == "handoff_note" { continue }
+                let value = values[i].clone()
+                if number && key == "content" { if value.as_str() is .Some(s) { value = soryu.json.str(numbered(s)) } }
+                out.push(key, value)
+            }
+        }
+        messages.push(std.json.ObjectBuilder.finish(move out))
+    }
+    let body = soryu.json.object([
+        ("model", soryu.json.str("glimmer_1_5")), ("messages", soryu.json.list(messages)), ("tools", tools.clone()), ("cache_salt", soryu.json.str(h.salt)),
+        ("reasoning_effort", soryu.json.str(h.effort.wire())), ("priority", soryu.json.str(h.priority.wire())),
+        ("max_tokens", soryu.json.num(soryu.memory.OUTPUT.to_u64())), ("thinking_token_budget", soryu.json.num(THINKING_BUDGET.to_u64())),
+        ("temperature", soryu.json.num(0)),
+    ])
+    let sampled = h.sampling.apply(body)
+    if penalty { soryu.json.with(sampled, "repetition_penalty", .Some(std.json.Value.from_f64(1.08))) } else { sampled }
+}
+
+/// Adds a note of the harness itself, which later rebuilds may drop.
+pub fn History.instruct(mut h: History, text: str) {
+    h.messages.push(soryu.json.object([("role", soryu.json.str("user")), ("content", soryu.json.str(text)), ("internal", .Bool(true))]))
+}
+
+pub fn History.append(mut h: History, role: str, text: str) {
+    if role == "user" && h.repeats_inspection(text) { h.instruct(soryu.repeat.INSTRUCTION) }
+    h.messages.push(soryu.json.object([("role", soryu.json.str(role)), ("content", soryu.json.str(text))]))
+}
+
+/// Whether `text` asks again what the last request asked and only read tools answered.
+priv fn History.repeats_inspection(h: History, text: str) -> bool {
+    let inspected = false
+    let i = h.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = h.messages[i].clone()
+        let role = soryu.json.text(m, "role") ?? ""
+        if role == "tool" {
+            let name = soryu.json.text(m, "name") ?? ""
+            if name != "read" && name != "ls" && name != "glob" && name != "grep" { return false }
+            inspected = true
+        }
+        if role == "user" && !soryu.json.flag(m, "internal") {
+            let old = no_newlines(soryu.json.text(m, "content") ?? "")
+            let now = no_newlines(text)
+            if !inspected || !old.ends_with(now) { return false }
+            // The first request also carries the working directory and the project's skills.
+            let before = old[0..old.len() - now.len()]
+            return before.is_empty() || (i == 1 && before.ends_with("\n"))
+        }
+    }
+    false
+}
+
+priv fn no_newlines(s: str) -> str {
+    let to = s.len()
+    while to > 0 && s.byte(to - 1) == '\n' { to -= 1 }
+    s[0..to].clone()
+}
+
+pub fn History.record_timings(mut h: History, timings: std.json.Value) {
+    let (prompt, predicted) = (soryu.json.field(timings, "prompt_ms"), soryu.json.field(timings, "predicted_ms"))
+    if !prompt.is_number() || !predicted.is_number() { return }
+    let (a, b) = (prompt.as_f64() ?? -1.0, predicted.as_f64() ?? -1.0)
+    if a < 0.0 || b < 0.0 { return }
+    // Far beyond any real turn, and small enough that eight of them add up.
+    let top = 1.0e15
+    h.timings.push((std.num.min(a, top).to_u64(), std.num.min(b, top).to_u64()))
+    if h.timings.len() > PROMPT_RATIO_SAMPLES { h.timings.drop_front(h.timings.len() - PROMPT_RATIO_SAMPLES) }
+}
+
+/// A rebuild starts a new window, so that the next prefill does not trigger another at once.
+pub fn History.clear_timings(mut h: History) { h.timings.clear() }
+
+pub fn History.prompt_heavy(h: History, tokens: u32) -> bool {
+    if h.timings.len() < PROMPT_RATIO_SAMPLES || tokens < PROMPT_RATIO_TOKENS { return false }
+    let prompt: u64 = 0
+    let total: u64 = 0
+    for (a, b) in h.timings {
+        prompt += a
+        total += a + b
+    }
+    total != 0 && prompt * 4 > total
+}
+
+/// Keeps the notes a retried reply was given, so that later requests explain it.
+pub fn History.retain_interventions(mut h: History, turn: soryu.Turn) {
+    for i in 0..std.num.min(turn.attempt.to_u64(), soryu.splash.RETRIES.len()) { h.instruct(soryu.splash.RETRIES[i]) }
+}
+
+/// Adds the shared roles to the system message and numbers the newest request's lines.
+pub fn History.set_roles(mut h: History, roles: str) {
+    let i = h.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = h.messages[i].clone()
+        if soryu.json.has_text(m, "role", "user") && !soryu.json.flag(m, "internal") {
+            h.messages[i] = soryu.json.with(m, "numbered_task", .Some(.Bool(true)))
+            break
+        }
+    }
+    if h.messages.len() > 0 && soryu.json.has_text(h.messages[0], "role", "system") {
+        let text = soryu.json.text(h.messages[0], "content") ?? ""
+        if !text.ends_with(roles) { h.messages[0] = soryu.json.with(h.messages[0], "content", .Some(soryu.json.str("$text\n$roles"))) }
+        return
+    }
+    let all: Vec<std.json.Value> = [soryu.json.object([("role", soryu.json.str("system")), ("content", soryu.json.str(roles))])]
+    all.append_cloned(h.messages)
+    h.messages = all
+}
+
+/// Line `line` of the numbered request, unless it is blank.
+pub fn History.requirement_line(h: History, line: u64) -> Option<str> {
+    let i = h.messages.len()
+    while i > 0 {
+        i -= 1
+        if !soryu.json.flag(h.messages[i], "numbered_task") { continue }
+        let lines = soryu.text.lines(soryu.json.text(h.messages[i], "content") ?? return .None)
+        if line == 0 || line > lines.len() || soryu.text.blank(lines[line - 1]) { return .None }
+        return .Some(lines[line - 1].clone())
+    }
+    .None
+}

@@ -1,0 +1,91 @@
+namespace soryu
+
+@derive(Copy, Eq, Show)
+pub enum Effort { Low, Medium, High, XHigh }
+
+pub fn Effort.wire(e: Effort) -> str {
+    match e { .Low => "low", .Medium => "medium", .High => "high", .XHigh => "xhigh" }
+}
+
+pub fn Effort.parse(s: str) -> Option<Effort> {
+    match s { "low" => .Some(.Low), "medium" => .Some(.Medium), "high" => .Some(.High), "xhigh" => .Some(.XHigh), _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Priority { Foreground, Normal, Background }
+
+pub fn Priority.wire(p: Priority) -> str {
+    match p { .Foreground => "foreground", .Normal => "normal", .Background => "background" }
+}
+
+pub fn Priority.parse(s: str) -> Option<Priority> {
+    match s { "foreground" => .Some(.Foreground), "normal" => .Some(.Normal), "background" => .Some(.Background), _ => .None }
+}
+
+pub fn Priority.rank(p: Priority) -> i64 { match p { .Foreground => 2, .Normal => 1, .Background => 0 } }
+
+/// Unset fields stay out of a request, so Splash's own defaults apply.
+@derive(Copy, Eq, Show)
+pub struct Sampling {
+    pub temperature: Option<f64>
+    pub top_p: Option<f64>
+    pub top_k: Option<u32>
+}
+
+pub fn Sampling.none() -> Sampling { Sampling { temperature: .None, top_p: .None, top_k: .None } }
+pub fn Sampling.is_empty(s: Sampling) -> bool { s.temperature.is_none() && s.top_p.is_none() && s.top_k.is_none() }
+
+pub fn Sampling.validate(s: Sampling) fails { Failure } {
+    if s.temperature is .Some(t) { if !t.is_finite() || t < 0.0 { fail failure("invalid temperature") } }
+    if s.top_p is .Some(p) { if !p.is_finite() || p <= 0.0 || p > 1.0 { fail failure("invalid top_p") } }
+}
+
+/// `s` with the fields `other` sets.
+pub fn Sampling.overlay(s: Sampling, other: Sampling) -> Sampling {
+    Sampling {
+        temperature: if other.temperature.is_some() { other.temperature } else { s.temperature },
+        top_p: if other.top_p.is_some() { other.top_p } else { s.top_p },
+        top_k: if other.top_k.is_some() { other.top_k } else { s.top_k },
+    }
+}
+
+pub fn Sampling.apply(s: Sampling, body: std.json.Value) -> std.json.Value {
+    let out = body.clone()
+    if s.temperature is .Some(t) { out = json.with(out, "temperature", .Some(std.json.Value.from_f64(t))) }
+    if s.top_p is .Some(p) { out = json.with(out, "top_p", .Some(std.json.Value.from_f64(p))) }
+    if s.top_k is .Some(k) { out = json.with(out, "top_k", .Some(json.num(k.to_u64()))) }
+    out
+}
+
+/// Reads the three fields of `v`; null counts as unset.
+pub fn Sampling.from_json(v: std.json.Value) -> Sampling fails { Failure } {
+    let k = json.field(v, "top_k")
+    let top_k: Option<u32> = .None
+    if !k.is_null() {
+        let n = k.as_u64() ?? fail failure("invalid type: expected u32")
+        if n > 0xFFFF_FFFF { fail failure("invalid value: integer `$n`, expected u32") }
+        top_k = .Some(n.to_u32())
+    }
+    Sampling { temperature: real(v, "temperature")?, top_p: real(v, "top_p")?, top_k }
+}
+
+priv fn real(v: std.json.Value, key: str) -> Option<f64> fails { Failure } {
+    let n = json.field(v, key)
+    if n.is_null() { return .None }
+    if !n.is_number() { fail failure("invalid type: expected f64") }
+    n.as_f64()
+}
+
+/// Identifies one event of one attempt at one turn.
+pub struct Turn {
+    pub session: str
+    pub id: u64
+    pub attempt: u32
+    pub base_version: u64
+    pub event_seq: u64
+    pub salt: str
+}
+
+pub fn Turn.new(session: str, base_version: u64, id: u64, salt: str) -> Turn {
+    Turn { session: session.clone(), id, attempt: 0, base_version, event_seq: 0, salt: salt.clone() }
+}
