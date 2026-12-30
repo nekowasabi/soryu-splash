@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pi_local_agent
 from docker_exec import isolated
+from practical_report import compare, falsifier_metrics, gate_finished
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from practical import HUB
@@ -117,84 +118,6 @@ def run_task(image, work, task):
         "wall_s": wall_s,
         "metadata": metadata,
         "solver": solver,
-    }
-
-
-def gate_finished(events):
-    phases = {event["phase"] for event in events}
-    if (
-        not events
-        or events[-1]["phase"] != "restore"
-        or not {"falsifier", "falsifier_usage"} <= phases
-        or phases & {"search_error", "freeze"}
-    ):
-        return False
-    restored = events[-1]["family"]
-    winner = next(
-        (
-            event
-            for event in reversed(events[:-1])
-            if event["phase"] == "gate" and event["family"] == restored
-        ),
-        None,
-    )
-    checks = winner["verdict"]["checks"] if winner else []
-    return bool(checks) and all(check.get("inconclusive") is False for check in checks)
-
-
-def falsifier_metrics(events):
-    usage = next(
-        (event for event in events if event["phase"] == "falsifier_usage"), None
-    )
-    if usage is None:
-        return None
-    v0 = usage["v0_tokens"]
-    cached = usage["cached_tokens"]
-    prompt_ms = usage["prompt_ms"]
-    reuse = min(cached, v0) / v0 if v0 else 0
-    return {
-        "v0_tokens": v0,
-        "cached_tokens": cached,
-        "v0_reuse_pct": 100 * reuse,
-        "prompt_ms": prompt_ms,
-        "target_met": reuse >= 0.98 and prompt_ms < 150,
-    }
-
-
-def compare(before, after):
-    before_s = sum(row["wall_s"] for row in before)
-    after_s = sum(row["wall_s"] for row in after)
-    by_task = [
-        {
-            "task": old["task"],
-            "passed": new["passed"],
-            "gate_finished": gate_finished(new["solver"]),
-            "gate_conclusive": bool(new["solver"])
-            and new["solver"][-1]["phase"] == "restore"
-            and new["solver"][-1].get("conclusive") is True,
-            "falsifier": falsifier_metrics(new["solver"]),
-            "before_s": old["wall_s"],
-            "after_s": new["wall_s"],
-        }
-        for old, new in zip(before, after, strict=True)
-    ]
-    time_target_met = after_s <= before_s * 1.25
-    cache_target_met = all(
-        row["falsifier"] and row["falsifier"]["target_met"] for row in by_task
-    )
-    return {
-        "before_s": before_s,
-        "after_s": after_s,
-        "increase_pct": (after_s / before_s - 1) * 100,
-        "time_target_met": time_target_met,
-        "cache_target_met": cache_target_met,
-        "accepted": time_target_met
-        and cache_target_met
-        and all(
-            row["passed"] and row["gate_finished"] and row["gate_conclusive"]
-            for row in by_task
-        ),
-        "comparison": by_task,
     }
 
 
@@ -311,7 +234,7 @@ def main():
     if before:
         result = compare(before, rows)
         print(json.dumps(result, ensure_ascii=False), flush=True)
-        return int(not result["accepted"])
+        return int(not result["regression_passed"])
     return 0
 
 
