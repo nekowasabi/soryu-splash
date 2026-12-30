@@ -144,8 +144,13 @@ def compare_selections(trials):
     counts = {}
     methods = None
     for trial in trials:
-        if trial.get("dependencies_changed") or trial.get("comparison") == "held":
-            raise ValueError("探索環境が変わった試行は比較できません")
+        if (
+            trial.get("dependencies_changed") is not False
+            or trial.get("comparison") != "comparable"
+        ):
+            raise ValueError(
+                "環境差がなく比較可能と確認した comparison.json を使ってください"
+            )
         choices = trial["choices"]
         rewards = trial["rewards"]
         selected = trial["selected"]
