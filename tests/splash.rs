@@ -46,7 +46,7 @@ async fn fragmented_sse_after_busy_includes_usage() {
         let (mut c, body) = receive(&sock).await;
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert_eq!(body["cache_salt"], "scope");
-        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["reasoning_effort"], "xhigh");
         assert_eq!(body["thinking_token_budget"], 12288);
         c.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
             .await

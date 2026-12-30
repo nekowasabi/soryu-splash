@@ -17,7 +17,7 @@ def settings(env):
     turns = choice("SORYU_TURN_MULTIPLIER", ("1", "2"), "1")
     trial = {
         "minutes": int(minutes) if minutes else None,
-        "effort": choice("SORYU_EFFORT", ("high", "xhigh"), "high"),
+        "effort": choice("SORYU_EFFORT", ("high", "xhigh"), "xhigh"),
         "temperature": int(float(temperature)) if temperature else None,
         "extend_on_improvement": choice("SORYU_EXTEND", ("0", "1"), "0") == "1",
     }
@@ -46,7 +46,10 @@ def configure(job):
     saved = job / "config.json"
     if saved.exists():
         agent = json.loads(saved.read_text())["agents"][0]
-        previous = agent.get("kwargs", {}).get("experiment", settings({}))
+        # Why: Jobs saved before experiment settings existed ran at high.
+        previous = agent.get("kwargs", {}).get(
+            "experiment", settings({"SORYU_EFFORT": "high"})
+        )
         if previous != trial:
             raise ValueError(
                 "保存済みの試行条件と異なります。別のジョブ名を指定してください"

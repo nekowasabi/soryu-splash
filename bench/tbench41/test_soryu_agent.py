@@ -14,9 +14,14 @@ from experiment import configure, settings
 from pi_local_agent import Bridge, SoryuAgent, usage
 
 
-async def call(port, token, command, isolated=None):
+async def call(port, token, command, isolated=None, transaction=False):
     payload = json.dumps(
-        {"command": command, "timeout": 2, "isolated": isolated}
+        {
+            "command": command,
+            "timeout": 2,
+            "isolated": isolated,
+            "transaction": transaction,
+        }
     ).encode()
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     writer.write(
@@ -344,13 +349,58 @@ test "$(cat {folder}/root/results/output)" = checked"""
                 {"kind": "solver", "data": {"phase": "gate"}},
             )
 
+    async def test_transient_package_change_is_attached_to_its_checkpoint(self):
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        env = SimpleNamespace(
+            exec=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(return_code=0, stdout=out, stderr="")
+                    for out in ("", '[["new", "1.0"]]', "", "[]")
+                ]
+            )
+        )
+        bridge = Bridge(env)
+        bridge.baseline = []
+        async with await asyncio.start_server(bridge.handle, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            for key in [first, second]:
+                response = await call(
+                    port,
+                    bridge.token,
+                    f"operation=checkpoint\nkey={key}\n",
+                    transaction=True,
+                )
+                self.assertTrue(response.startswith(b"HTTP/1.1 200"))
+        self.assertEqual(bridge.changes[first]["added"], [("new", "1.0")])
+        self.assertEqual(bridge.changes[second]["added"], [])
+
     async def test_capture_keeps_later_checkpoints_after_a_failed_candidate(self):
         stream = asyncio.StreamReader()
         lost, saved, checkpoint = [str(uuid.uuid4()) for _ in range(3)]
+        budget = {
+            "max_turns": 24,
+            "remaining_ms": 500,
+            "thinking_token_budget": 12288,
+            "max_tokens": 16384,
+        }
+
+        def event(phase, cid, kind="solver", **values):
+            data = {"phase": phase, "candidate_id": cid, **values}
+            stream.feed_data(json.dumps({"kind": kind, "data": data}).encode() + b"\n")
+
+        event("candidate_start", lost, mode="Primary", parent_id=None, **budget)
+        event("candidate_start", saved, mode="Deeper", parent_id=lost, **budget)
+        event("blind", saved, kind="check_evidence", suite={"script": "private test"})
+        for _ in range(2):
+            event("gate", saved, verdict={"checks": [{"detail": "private test"}]})
         for cid, key in [(lost, None), (saved, checkpoint)]:
-            data = {"phase": "candidate_end", "candidate_id": cid, "checkpoint": key}
-            stream.feed_data(
-                json.dumps({"kind": "solver", "data": data}).encode() + b"\n"
+            event(
+                "candidate_end",
+                cid,
+                checkpoint=key,
+                stop_reason="turn_limit",
+                elapsed_ms=42,
+                disposition="evaluated",
             )
         stream.feed_data(b'{"kind":"outcome","data":{"status":"partial"}}\n')
         stream.feed_eof()
@@ -365,8 +415,7 @@ test "$(cat {folder}/root/results/output)" = checked"""
             patch.dict(os.environ, SORYU_SPLASH_SOCKET="/unused"),
             patch("asyncio.create_subprocess_exec", return_value=proc),
             patch("pi_local_agent.BINARY", Path(__file__)),
-            patch("candidate_archive.dependencies", return_value="unchanged"),
-            patch("candidate_archive.save", new_callable=AsyncMock) as save,
+            patch("candidate_archive.packages", return_value=[]),
         ):
             root = Path(directory)
             (root / "task.toml").write_text('artifacts = ["/app/answer"]')
@@ -374,9 +423,10 @@ test "$(cat {folder}/root/results/output)" = checked"""
                 environment_dir=root / "environment",
                 task_env_config=SimpleNamespace(docker_image="test-image"),
                 exec=AsyncMock(
-                    return_value=SimpleNamespace(
-                        return_code=0, stdout="soryu-mounted:python3"
-                    )
+                    side_effect=[
+                        SimpleNamespace(return_code=0, stdout=out)
+                        for out in ("soryu-mounted:python3", "", "file:640:YWJj", "")
+                    ]
                 ),
             )
             agent = SoryuAgent(
@@ -389,20 +439,41 @@ test "$(cat {folder}/root/results/output)" = checked"""
             with self.assertRaises(ValueError):
                 await agent.run("private instruction", env, SimpleNamespace())
             agent.cwd = "/app"
-            await agent.run("private instruction", env, SimpleNamespace())
-            save.assert_awaited_once()
-            self.assertEqual(
-                save.await_args.args[2:],
-                (checkpoint, ["/app/answer"], root / "candidates" / saved),
-            )
+            bridge = Bridge(env)
+            agent.context_id = uuid.uuid4()
+            bridge.changes[checkpoint] = {"added": [("new", "1.0")], "removed": []}
+            agent.experiment["other"] = "private test"
+            with patch("pi_local_agent.Bridge", return_value=bridge):
+                await agent.run("private instruction", env, SimpleNamespace())
             metadata = (root / "capture.json").read_text()
-            self.assertNotIn("private instruction", metadata)
+            for path in root.rglob("*.json*"):
+                self.assertNotIn("private", path.read_text())
+            capture = json.loads(metadata)
+            self.assertEqual(capture["trial_id"], str(agent.context_id))
             self.assertEqual(
-                json.loads(metadata)["archive_errors"][0]["candidate_id"], lost
+                [row["candidate_id"] for row in capture["archive_errors"]], [lost]
             )
-            self.assertEqual(len(json.loads(metadata)["binary_sha256"]), 64)
+            self.assertEqual(len(capture["binary_sha256"]), 64)
+            manifest = json.loads(
+                (root / "candidates" / saved / "manifest.json").read_text()
+            )
+            self.assertEqual(manifest["trial_id"], capture["trial_id"])
+            self.assertEqual(manifest["candidate_id"], saved)
+            self.assertEqual(manifest["parent_id"], lost)
+            self.assertEqual(manifest["mode"], "Deeper")
+            self.assertEqual(manifest["budget"], budget)
+            self.assertEqual(manifest["gate_count"], 2)
+            self.assertEqual(manifest["stop_reason"], "turn_limit")
+            self.assertEqual(manifest["elapsed_ms"], 42)
+            self.assertEqual(manifest["dependency_diff"]["added"], [["new", "1.0"]])
+            self.assertEqual(
+                manifest["files"]["/app/answer"]["sha256"],
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )
 
     def test_budget_defaults_resume_existing_experiments(self):
+        self.assertEqual(settings({})["effort"], "xhigh")
+        self.assertEqual(settings({"SORYU_EFFORT": "high"})["effort"], "high")
         defaults = {"SORYU_THINKING_BUDGET": "12288", "SORYU_TURN_MULTIPLIER": "1"}
         self.assertEqual(settings({}), settings(defaults))
         self.assertNotIn("thinking_token_budget", settings({}))
@@ -410,6 +481,19 @@ test "$(cat {folder}/root/results/output)" = checked"""
         for name in ("SORYU_THINKING_BUDGET", "SORYU_TURN_MULTIPLIER"):
             with self.assertRaises(ValueError):
                 settings({name: "0"})
+
+    def test_legacy_job_without_experiment_requires_explicit_high(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            job = Path(tmp)
+            (job / "config.json").write_text('{"agents":[{"kwargs":{}}]}')
+            with self.assertRaises(ValueError):
+                configure(job)
+            os.environ["SORYU_EFFORT"] = "high"
+            configure(job)
+            self.assertEqual(SoryuAgent(logs_dir=job).experiment["effort"], "high")
 
     def test_single_track_is_an_independent_condition(self):
         self.assertEqual(settings({}), settings({"SORYU_SINGLE_TRACK": "0"}))

@@ -227,8 +227,8 @@ async fn missing_output_continues_once_when_the_planner_returns_invalid_json() -
         settings,
         [
             json!(["xhigh", 1., 0.95, 64, 24576, 28672]),
-            json!(["high", 0., 1., 0, 1536, 4096]),
-            json!(["high", 1., 0.95, 64, 1536, 4096]),
+            json!(["xhigh", 0., 1., 0, 1536, 4096]),
+            json!(["xhigh", 1., 0.95, 64, 1536, 4096]),
             json!(["xhigh", 1., 0.95, 64, 24576, 28672]),
         ]
     );
@@ -305,6 +305,51 @@ async fn smaller_measured_error_wins_even_before_it_reaches_the_limit() -> Resul
             Some(json!({"unit":"violations","actual":errors,"expected":0,"relation":"eq"}));
     }
     assert!(candidates[0].compare(&candidates[1]).is_gt());
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_error_keeps_the_last_submission_before_any_gate() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("failure".into()), "salt".into(), vec![]),
+        root.path(),
+    )?;
+    let agent = Agent::new(Script(
+        Mutex::new(VecDeque::from([
+            "submit primary".into(),
+            "generation failure".into(),
+        ])),
+        Mutex::default(),
+    ));
+    let mut solver = SearchOrchestrator::new(&agent);
+    let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let events = log.clone();
+    solver.attempts = Some(std::sync::Arc::new(move |data| {
+        events.lock().unwrap().push(data)
+    }));
+    let result = solver
+        .solve(
+            &session,
+            &Workspace::default(),
+            Some("produce answer".into()),
+            &CancellationToken::new(),
+            &mut |e| assert_ne!(e.data["phase"], "gate"),
+        )
+        .await;
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "private backend diagnostic"
+    );
+    let events = log.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["mode"], "Primary");
+    assert_eq!(events[1]["candidate_id"], events[0]["candidate_id"]);
+    assert_eq!(events[1]["checkpoint"], "primary");
+    assert_eq!(events[1]["disposition"], "unverified");
+    assert_eq!(events[1]["stop_reason"], "generation_error");
+    assert!(events[1]["elapsed_ms"].is_u64());
+    assert!(!json!(*events).to_string().contains("private backend"));
     Ok(())
 }
 

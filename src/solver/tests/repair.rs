@@ -23,6 +23,7 @@ async fn partial(checks: Value, patch: Value) -> Result<Vec<Value>> {
     ]);
     let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
     let mut solver = SearchOrchestrator::new(&agent);
+    solver.attempts = Some(std::sync::Arc::new(|_| {}));
     solver.config.primary_max_turns = 1;
     solver.config.branch_max_turns = 1;
     let mut events = vec![];
@@ -63,6 +64,9 @@ async fn partial_and_missing_output_still_repair_public_errors() -> Result<()> {
     ] {
         let patch = json!({"checks":[check("expected=sum([3,4])", OBSERVE)]});
         let gates = partial(json!([broken]), patch).await?;
+        assert!(gates[0]["candidate_id"].is_string());
+        assert_eq!(gates[0]["candidate_id"], gates[1]["candidate_id"]);
+        assert_ne!(gates[0]["candidate_id"], gates[2]["candidate_id"]);
         assert_eq!(gates[0]["verdict"]["checks"][0]["inconclusive"], true);
         assert_eq!(gates[1]["verdict"]["checks"][0]["code"], 0);
         assert_eq!(gates[1]["verdict"]["checks"][0]["inconclusive"], false);

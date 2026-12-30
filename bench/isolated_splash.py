@@ -53,7 +53,7 @@ def command(context, memory, sock, models, cache_dir=None):
         "--verify-rows",
         "all",
         "--default-reasoning-effort",
-        "low",
+        "xhigh",
         "--sampling-default",
         "temperature=0",
         "--sampling-default",

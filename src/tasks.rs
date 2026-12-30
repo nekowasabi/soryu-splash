@@ -419,8 +419,12 @@ impl Workers {
     pub(crate) async fn arena(&self, task: &str, sampling: Sampling) -> Result<Outcome> {
         let snapshot = self.parent.snapshot();
         let id = SessionId(Uuid::new_v4().to_string());
-        let session =
-            Session::restore(child_scope(&snapshot, id.clone(), Effort::High, &sampling)?);
+        let session = Session::restore(child_scope(
+            &snapshot,
+            id.clone(),
+            snapshot.history.effort,
+            &sampling,
+        )?);
         let source = &self.tools.local;
         let has_git = source.work().join(".git").exists();
         let local = if has_git {
@@ -516,7 +520,7 @@ impl Workers {
             self.parent.next_turn(),
             h.salt.clone(),
         );
-        let body = json!({"messages":[{"role":"user","content":instructions}],"reasoning_effort":Effort::High});
+        let body = json!({"messages":[{"role":"user","content":instructions}],"reasoning_effort":h.effort});
         let reply = self
             .agent
             .infer_turn(

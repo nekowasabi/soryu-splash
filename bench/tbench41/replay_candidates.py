@@ -9,7 +9,14 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from candidate_archive import artifact_paths, dependencies, restore, validate
+from candidate_archive import (
+    artifact_paths,
+    candidate_records,
+    dependency_hash,
+    packages,
+    restore,
+    validate,
+)
 from candidate_report import audit, score
 from harbor.agents.base import BaseAgent
 
@@ -31,15 +38,22 @@ class RestoreAgent(BaseAgent):
 
     async def run(self, instruction, environment, context):
         capture = json.loads((self.directory.parents[1] / "capture.json").read_text())
+        if (
+            capture["instruction_sha256"]
+            != hashlib.sha256(instruction.encode()).hexdigest()
+        ):
+            raise ValueError("復元した課題の指示が異なります")
         if capture["image"] != environment.task_env_config.docker_image or capture[
             "dependencies"
-        ] != await dependencies(environment):
+        ] != dependency_hash(await packages(environment)):
             raise ValueError("復元環境に差があります")
         await restore(environment, artifact_paths(environment), self.directory)
 
 
-def reward(trial):
+def reward(trial, trial_id=None):
     result = json.loads((trial / "result.json").read_text())
+    if trial_id is not None and trial_id != result.get("id"):
+        raise ValueError("候補と公式採点の試行IDが異なります")
     value = ((result.get("verifier_result") or {}).get("rewards") or {}).get("reward")
     if (
         result.get("exception_info")
@@ -130,14 +144,50 @@ def static_verifier(task, trial):
     ):
         return False
     artifacts = trial / "artifacts"
+    logs = artifacts / "logs/artifacts"
     manifest = json.loads((artifacts / "manifest.json").read_text())
     return (
         {entry["source"] for entry in manifest} == {*paths, "/logs/artifacts"}
         and all(
             entry["status"] == "ok" and not entry.get("service") for entry in manifest
         )
-        and not any((artifacts / "logs/artifacts").iterdir())
+        and logs.is_dir()
+        and logs.resolve() == artifacts.resolve() / "logs/artifacts"
+        and not any(logs.iterdir())
     )
+
+
+def verify_records(candidates, capture, events, ids):
+    if {p.name for p in candidates.iterdir()} != set(ids):
+        raise ValueError("保存された候補と生成記録が一致しません")
+    changed = capture["dependencies"] != capture["dependencies_after"]
+    records = candidate_records(events) if "trial_id" in capture else None
+    for event in events:
+        data = event["data"]
+        if event["kind"] != "solver" or data["phase"] != "candidate_end":
+            continue
+        cid = data["candidate_id"]
+        directory = candidates / cid
+        path = directory / "manifest.json"
+        if directory.is_symlink() or path.is_symlink():
+            raise ValueError("復元元のリンクは禁止です")
+        content = path.read_bytes()
+        manifest = json.loads(content)
+        if manifest["checkpoint"] != data["checkpoint"]:
+            raise ValueError("保存状態と候補IDの対応が不正です")
+        if records is None:
+            if set(manifest) != {"checkpoint", "files"} or "manifests" in capture:
+                raise ValueError("候補の試行IDが欠けています")
+            continue
+        if (
+            manifest.get("trial_id") != capture["trial_id"]
+            or hashlib.sha256(content).hexdigest() != capture["manifests"][cid]
+            or any(manifest[key] != value for key, value in records[cid].items())
+        ):
+            raise ValueError("保存した候補と試行記録が一致しません")
+        diff = manifest["dependency_diff"]
+        changed |= bool(diff["added"] or diff["removed"])
+    return changed
 
 
 def replay(trial, jobs):
@@ -156,15 +206,17 @@ def replay(trial, jobs):
     )
     if not (package / "task.toml").is_file():
         raise FileNotFoundError(package)
-    official = reward(trial)
     agent = trial / "agent"
     capture = json.loads((agent / "capture.json").read_text())
-    with (package / "task.toml").open("rb") as stream:
-        task_config = tomllib.load(stream)
+    official = reward(trial, capture.get("trial_id"))
+    config = (package / "task.toml").read_bytes()
+    if (
+        "trial_id" in capture
+        and hashlib.sha256(config).hexdigest() != capture["task_sha256"]
+    ):
+        raise ValueError("課題の設定または採点器が変化しています")
+    task_config = tomllib.loads(config.decode())
     paths = task_config["artifacts"]
-    changed = capture["dependencies"] != capture["dependencies_after"]
-    if changed and not static_verifier(task_config, trial):
-        raise ValueError("探索中に依存パッケージが変化しています")
     if capture.get("archive_errors") != [] or not capture.get("archive_finished_at"):
         raise ValueError("提出物の保存が完了していません")
     events = [
@@ -172,18 +224,11 @@ def replay(trial, jobs):
     ]
     ids, selected = audit(events)
     candidates = agent / "candidates"
-    if {p.name for p in candidates.iterdir()} != set(ids):
-        raise ValueError("保存された候補と生成記録が一致しません")
-    for event in events:
-        data = event["data"]
-        if event["kind"] == "solver" and data["phase"] == "candidate_end":
-            directory = candidates / data["candidate_id"]
-            if (
-                directory.is_symlink()
-                or json.loads((directory / "manifest.json").read_text())["checkpoint"]
-                != data["checkpoint"]
-            ):
-                raise ValueError("保存状態と候補IDの対応が不正です")
+    changed = verify_records(candidates, capture, events, ids)
+    if changed and not static_verifier(task_config, trial):
+        raise ValueError(
+            "依存関係が変化し、独立した静的採点と空の /logs/artifacts を確認できません"
+        )
     verify_artifacts(trial, candidates / selected, paths)
     jobs.mkdir(mode=0o700, parents=True)
     rewards = {}

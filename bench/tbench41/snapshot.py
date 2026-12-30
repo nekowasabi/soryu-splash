@@ -7,6 +7,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from evaluation_plan import PLAN_SHA256
 from experiment import settings
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,10 +71,13 @@ def capture_snapshot(output, binary, splash, models):
         if not weights:
             raise ValueError(f"モデルが見つかりません {model}")
         files.extend(weights)
+    hashes = {str(path): sha256_file(path) for path in files}
     manifest = {
         "head": head,
         "patch_sha256": hashlib.sha256(patch).hexdigest(),
-        "files": {str(path): sha256_file(path) for path in files},
+        "evaluation_sha256": PLAN_SHA256,
+        "binary_sha256": hashes[str(binary)],
+        "files": hashes,
         "settings": settings(os.environ),
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
