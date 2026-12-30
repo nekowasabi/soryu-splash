@@ -160,52 +160,76 @@ fn root_args(roots: &[PathBuf]) -> impl Iterator<Item = &std::ffi::OsStr> {
 }
 
 async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8>> {
-    use tokio::time::{sleep, timeout};
     let start = Instant::now();
-    let end = startup::total_deadline(start);
     let (home, socket) = Endpoint::paths(true)?;
-    if startup::before_deadline(end, listening(&socket)).await? {
+    let log_path = home.join("server.log");
+    let attempt = Uuid::new_v4();
+    let result = start_until(root, splash, &home, &socket, &log_path, start, attempt).await;
+    if let Err(e) = &result
+        && let Some(reason) = e.downcast_ref::<startup::Timeout>()
+    {
+        reason
+            .record(&log_path, attempt, start.elapsed())
+            .with_context(|| format!("{e}。起動失敗の記録先 {}", log_path.display()))?;
+    }
+    result
+}
+
+async fn start_until(
+    root: &Path,
+    splash: Option<&Path>,
+    home: &Path,
+    socket: &Path,
+    path: &Path,
+    start: Instant,
+    attempt: Uuid,
+) -> Result<Option<u8>> {
+    use startup::Timeout;
+    use tokio::time::{sleep, timeout};
+    let end = startup::total_deadline(start);
+    if startup::before_deadline(end, Timeout::Startup, listening(socket)).await? {
         eprintln!("soryu サーバーを再利用します {}", socket.display());
         return Ok(None);
     }
     // Why: Instead of racing two GPU launches, serialize cold starts until the API accepts connections.
-    let lock = open_startup_lock(&home)?;
-    if let Some(code) = startup::before_deadline(end, lock_or_signal(&lock)).await? {
+    let lock = open_startup_lock(home)?;
+    if let Some(code) = startup::before_deadline(end, Timeout::Queue, lock_or_signal(&lock)).await?
+    {
         return Ok(Some(code));
     }
-    if startup::before_deadline(end, listening(&socket)).await? {
+    if startup::before_deadline(end, Timeout::Startup, listening(socket)).await? {
         eprintln!("soryu サーバーを再利用します {}", socket.display());
         return Ok(None);
     }
     if let Ok(meta) = socket.symlink_metadata() {
         ensure!(
-            meta.file_type().is_socket() && socket.parent() == Some(home.as_path()),
+            meta.file_type().is_socket() && socket.parent() == Some(home),
             "使用できないソケットです {}",
             socket.display()
         );
     }
-    let roots = project_roots(&home, &[], root)?;
+    let roots = project_roots(home, &[], root)?;
     if let Some(path) = splash {
         ensure!(
-            startup::before_deadline(end, listening(path)).await?,
+            startup::before_deadline(end, Timeout::Startup, listening(path)).await?,
             "指定された Splash に接続できません {}",
             path.display()
         );
     }
-    let path = home.join("server.log");
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+        .open(path)?;
     // Why: Instead of treating socket removal as GPU release, track the launcher until its last log descriptor closes.
-    if let Some(code) = startup::before_deadline(end, lock_or_signal(&log)).await? {
+    if let Some(code) = startup::before_deadline(end, Timeout::Queue, lock_or_signal(&log)).await? {
         return Ok(Some(code));
     }
-    let mut startup = startup::StartupLog::follow(&path, start, Instant::now())?;
+    let mut startup = startup::StartupLog::follow(path, start, Instant::now())?;
     eprintln!("soryu サーバーを起動しています。ログ {}", path.display());
     let mut child = tokio::process::Command::new(env::current_exe()?)
+        .env("SORYU_STARTUP_ATTEMPT", attempt.to_string())
         .arg("serve")
         .args(root_args(&roots))
         .stdin(Stdio::null())
@@ -215,29 +239,25 @@ async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8
         .spawn()?;
     let ready = async {
         loop {
-            let deadline = startup
-                .poll(Instant::now())
-                .with_context(|| format!("ログ {}", path.display()))?;
             if let Some(status) = child.try_wait()? {
                 bail!(
                     "サーバーが起動できませんでした（{status}）。ログ {}",
                     path.display()
                 );
             }
-            if tokio::time::timeout_at(deadline.into(), listening(&socket))
-                .await
-                .with_context(|| {
-                    format!("ソケットの接続が時間切れです。ログ {}", path.display())
-                })??
-            {
+            let deadline = startup
+                .poll(Instant::now())
+                .with_context(|| format!("ログ {}", path.display()))?;
+            if startup::before_deadline(deadline, startup.phase(), listening(socket)).await? {
                 return Ok(());
             }
             sleep(Duration::from_millis(100)).await;
         }
     };
     let outcome = tokio::select! {
-        result = startup::before_deadline(end, ready) => match result {
+        result = startup::before_deadline(end, Timeout::Startup, ready) => match result {
             Ok(()) => return Ok(None),
+            Err(e) if e.is::<Timeout>() => Err(anyhow!(startup.phase()).context(format!("ログ {}", path.display()))),
             Err(e) => Err(e),
         },
         code = signal_exit() => Ok(Some(code))
@@ -247,6 +267,13 @@ async fn start_if_needed(root: &Path, splash: Option<&Path>) -> Result<Option<u8
             libc::killpg(pid as i32, libc::SIGTERM);
         }
         let _ = timeout(Duration::from_secs(25), child.wait()).await;
+    }
+    if let Err(e) = &outcome
+        && e.is::<Timeout>()
+        && startup.already_reported(attempt)?
+    {
+        // Why: Python can log the same deadline while this client is signalling its launcher.
+        bail!("GPU の待機が時間切れです。ログ {}", path.display());
     }
     outcome
 }

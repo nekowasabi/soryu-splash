@@ -189,6 +189,8 @@ def run(args, fd, hold_deadline):
 
 
 def log_gpu(event, owner, **fields):
+    if owner == "soryu" and (attempt := os.environ.get("SORYU_STARTUP_ATTEMPT")):
+        fields["attempt"] = attempt
     print(
         json.dumps(
             {
