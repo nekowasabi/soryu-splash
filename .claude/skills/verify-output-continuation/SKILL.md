@@ -5,29 +5,8 @@ description: soryu の Splash::infer の継続ループを変更するとき、�
 
 # 出力の継続
 
-守る規則は「継続の要求は最大2回で、介入が起きた後の要求には continuation が付かない」。破れると、介入後の要求に前回の出力が再送され、反復や文法の扱いが変わる。
+まずパッチ済みの Splash で `length` の後に本文が続き、`continuation` イベントが1行出ることを確認する。専用環境は GPU ロックを通して起動する。常駐環境の停止とロックの迂回は禁止。
 
-## 実行
+リポジトリ直下で `.claude/skills/verify-output-continuation/check.sh` を実行する。PR 前には `--pr` を付ける。反例は介入後の要求へ直前の出力が混入しなかったか、送信順で確認する。
 
-1. **最初に実機で見る。** パッチ済みの Splash で `length` の応答が続くことと、`continuation` イベントが1行出ることを確認する。専用 Splash は GPU ロックを取って起動する。常駐の Splash を止めたりロックを迂回したりしない。
-2. **変更ごと**にリポジトリ直下で `.claude/skills/verify-output-continuation/check.sh` を実行する。結果は `/statechart` で読む。
-3. **PR 前**には壊し版と実コードを確認する。
-
-```sh
-cargo test --test splash
-(cd .claude/skills/verify-output-continuation && everystate -config NoAttemptCheck.cfg Continuation.tla)
-```
-
-`NoAttemptCheck.cfg` は `attempt_id == 0` の確認を外す壊し版で、規則が破れることを定数で示す。正常版は `Continuation.cfg` で終了コード 0、壊し版は終了コード 12 になる。
-
-## モデルと実装の対応
-
-`src/splash.rs` の `Splash::infer` のループを写す。`ContinuationRejected` は継続要求中（`attached = TRUE`）に拒否されて直前の `length` 応答で返却（`phase' = "returned"`）される遷移で、実装では HTTP 4xx（408 を除く）・出力開始前の `invalid_request_error` のみが対象で、`incomplete` イベントを出さない。
-
-## 範囲外
-
-Splash 側のパッチ、文法、GPU は対象外である。
-
-## 同期
-
-同期コミットは「この検査を追加したコミット」である。対応を確認してから進める。
+モデルが扱うのは `Splash::infer` の制御だけ。継続を拒否された時点と本文の出力開始後の切断を区別する。サーバー側のパッチ、文法、GPU の挙動は実機で確かめる。

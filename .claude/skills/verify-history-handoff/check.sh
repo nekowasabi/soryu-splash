@@ -1,11 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-if command -v everystate >/dev/null 2>&1; then
-    exec everystate Handoff.tla
+sh ../check-model.sh Handoff LostNote Invariant "$@"
+if [ "${1:-}" = --pr ]; then
+    cd ../../..
+    cargo test --locked --test agent
+    cargo test --locked --lib vcm
 fi
-if [ -n "${TLA2TOOLS_JAR:-}" ] && [ -r "$TLA2TOOLS_JAR" ]; then
-    exec java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 1 Handoff.tla
-fi
-echo 'everystate または TLC の TLA2TOOLS_JAR が必要です。' >&2
-exit 2
