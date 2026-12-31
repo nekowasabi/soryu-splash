@@ -5,21 +5,16 @@ description: Issue 40 の反証器と Terminal-Bench の公式成績の分離を
 
 # 反証器の助言と公式成績
 
-守る規則は、どの助言を何件記録しても、提出物に表示する公式成績が変わらないこと。反証器が要件を誤解すると、公式合格を不合格として報告するおそれがある。[実験と採用方針](https://github.com/nekowasabi/soryu-splash/issues/40#issuecomment-8205015745)
+[名寄せで起きた誤棄却](https://github.com/nekowasabi/soryu-splash/issues/40#issuecomment-8205015745)を基準にする。リポジトリ直下で `.claude/skills/verify-falsifier-advice/check.sh` を実行する。PR 前には `--pr` を付ける。再現できないときは停止する。
 
-## Run
+## 実行環境と証拠
 
-リポジトリのルートから実行する。
+- Python 3 と Lean 4.34.1 対応の `statechart` が必要。別の導入先は `STATECHART` で指定する。
+- 実機再現には Docker、実験アーカイブの `image/Dockerfile` から作ったイメージ、保存済みジョブと公開入力が必要。移動先は `AFBR_EXPERIMENT`、`TBENCH_JOBS_DIR`、`HARBOR_TASK_CACHE` で指定する。
+- `exit-code`、`probe.log`、`report.csv` を照合する。生ログには入力レコードの識別値が含まれる。共有は判定と集計に限る。証明は `report.md` で未証明箇所と公理がないことを確認する。
 
-- 普段の変更時は `.claude/skills/verify-falsifier-advice/check.sh`。Python 3 で実際の採点レポートのコマンドを起動し、続いて `/statechart` で Lean 4.34.1 の定理を監査する。初回はツールの取得に時間がかかる。`STATECHART` でインストール済みの実行ファイルを指定できる。
-- PR 前は `.claude/skills/verify-falsifier-advice/check.sh --pr`。最初に名寄せの保存済み提出物で誤棄却を再現する。Docker、ローカルの実験イメージ、実験アーカイブ、Harbor の公式ジョブと対応する公開入力が必要。保存場所を移した場合は `AFBR_EXPERIMENT`、`TBENCH_JOBS_DIR`、`HARBOR_TASK_CACHE` を使う。イメージ作成元は実験アーカイブの `image/Dockerfile`。再現できない場合はその時点で止める。
-- 実験時の検査が終了値42で不一致を報告し、同じ提出物を採点レポートが `solved` と表示することを確かめる。その後、レポートの一時コピーで助言による自動棄却を有効にし、不一致を検出できることを確認する。正本には書き込まない。
-- 証拠の保存先は実行時に表示する。再現時は `exit-code`、`probe.log`、`report.csv` を照合する。生ログには入力レコードの識別値が含まれるため、共有には判定と集計を使う。証明の証拠は `report.md`、`lemmas.mmd`、`proof.mmd`。終了値0に加え、監査結果が未証明箇所と公理のない閉じた証明であることを確認する。
+## 判定の境界
 
-## 対応と限界
+`Advice.lean` は閾値判定済みの公式成績を扱う。実装との対応は代表入力に限る。未実行課題の補完、壊れた入力、集計の分母、反例の科学的妥当性、提出制御、巻き戻しは証明しない。
 
-同期コミットは `262afbfe69180b26dca7d6b43b1c53307a697b5b`。対象は `bench/tbench41/report.py` の `row` と、その表示経路 `load` → `main`。未実行課題の補完、壊れた入力ファイル、集計の分母は対象外。
-
-`Advice.lean` の `officialGrade` は閾値比較済みの結果を受け取る。`record` は提案する記録操作、`history_preserves` は任意長の有限履歴についての帰納証明。`check.py` のメタデータ内の `advice` はこの分離を検査するための入力で、製品の助言 API ではない。Lean の証明対象はこの契約モデル。Python との対応は実際のコマンドで代表入力を照合する。反例の科学的妥当性、Rust の提出制御、将来の巻き戻し処理は別途検証する。
-
-レポート側だけ失敗した場合は、公式報酬・表示成績・助言の順に照合する。Lean 側が失敗した場合は記録操作が成績を書き換えていないかを確認する。仕様を変える場合は該当関数・欠落時の処理・壊し版の期待動作を確認し直してから同期コミットを進める。保守には `/maintain-formal-verification-skill` を使う。
+レポートだけが失敗したら公式報酬、表示成績、助言の順に追う。証明だけが失敗したら記録操作を見直す。仕様変更時は欠測と壊し版を含めて `/maintain-formal-verification-skill` で対応を確認する。

@@ -33,30 +33,7 @@ rustyline 9.1.2 のままにする案は外した。候補の移動に必要な�
 
 ## 境界と型
 
-```rust
-// src/daemon.rs: GET /v1/sessions/{id}/input
-// 既存の Selected と Project::find で認可する。
-// {"skills":[{"name":"arena","description":"..."}],"history":"/…/<scope>/input_history"}
-async fn input(Selected(s): Selected, Param(id): Param<String>) -> Response;
-
-// src/cli/input.rs（新規）: 行編集、一覧、履歴ファイルを所有する
-pub(super) struct Input { /* Editor<Menu, FileHistory>, 履歴のパス */ }
-impl Input {
-    /// 端末で編集できない環境では None。呼び出し元は従来の read_line を使う
-    pub fn open(work: &Path, source: Source) -> Result<Option<Self>>;
-    pub fn read(&mut self) -> rustyline::Result<String>;
-}
-#[derive(Default, Deserialize)]
-pub(super) struct Source { skills: Vec<Entry>, history: Option<PathBuf> }
-
-// 以下は input.rs の内部
-struct Menu(Arc<Mutex<State>>);       // Hinter が一覧を作り、Completer が確定した文を入れる
-struct Key(Arc<Mutex<State>>, Action); // ConditionalEventHandler。Repaint か Complete を返す
-fn token(line: &str) -> Option<(Kind, usize)>; // 開く一覧の種類と置換の開始位置
-fn rank<'a>(kind: Kind, query: &str, all: &'a [Entry]) -> Vec<&'a Entry>;
-```
-
-`cli.rs` が知るのは `open` と `read` だけとする。`Progress` は端末の幅を得るためだけに `Editor` を借りているので、幅を `ioctl` で直接調べる形に変え、`Editor` への依存を外す。
+[端末入力](../../src/cli/input.rs)と[デーモンの `input`](../../src/daemon.rs)が現在の境界。以下の一覧表示とキー操作は設計案であり、履歴保存までの現行実装と区別する。端末幅を得るためだけに進捗表示がエディタを所有しないようにする。
 
 ## 状態の持ち主
 
@@ -86,27 +63,16 @@ fn rank<'a>(kind: Kind, query: &str, all: &'a [Entry]) -> Vec<&'a Entry>;
 
 履歴には依頼文が平文で残る。ファイルの権限は 0600 になり、置き場所は既存のセッションと同じ非公開の領域とする。トークンを変えると以前の履歴は出なくなる。
 
-## 変更する箇所
-
-- Cargo.toml、Cargo.lock: rustyline を 19 に上げる（`custom-bindings`、`with-file-history`）。Rust 1.95 以上が必要になる。
-- src/cli/input.rs: 新規。
-- src/cli.rs: エディタの生成と読み取りを `Input` に移す。`Endpoint::message` の引数と `HELP` を直す。
-- src/cli/progress.rs: `Editor` への依存を外す。`hints` に `/`、`@`、Ctrl+R を加える。
-- src/daemon.rs: `/v1/sessions/{id}/input` を加える。
-- tests/cutover.rs: `Terminal::start` で擬似端末を制御端末にする。現在は入出力につなぐだけなので、`/dev/tty` を開けない。
-- README.md: 操作表、API の表、「メモリ内だけに保持する」の記述を直す。
-
 ## 実装の順番と受け入れ条件
 
-1. rustyline を更新し、`Progress` を切り離す。操作は変えない。日本語の削除、履歴と中断を含む既存の端末テストが通る。
-2. `/input` と履歴の保存を加える。再起動後に↑で前回の依頼が出る。別プロジェクトの依頼は出ない。先頭が空白の行と `/exit` は残らない。権限は 0600。プロジェクトのスキルが同名のグローバルより優先される。
-3. 一覧を加える。端末テストで次を確かめる。
-   - `/`、`@`、Ctrl+R で開き、絞り込み、移動、確定、取り消しができる。
-   - 確定だけでは送信されない。`/exit` は Enter 1回で終わる。
-   - `a@b.com` では開かず、`見て@` では開く。
-   - 最下行、100件超、全角の長い説明でも表示が崩れない。
-   - `soryu > file` のファイルに画面制御の文字が入らない。
-   - `TERM=dumb` では従来どおり動く。
+[端末と履歴の回帰試験](../../tests/cutover.rs)を先に通す。一覧を加えるときは次の操作を擬似端末で確認する。
+
+- `/`、`@`、Ctrl+R で開き、絞り込み、移動、確定、取り消しができる。
+- 確定だけでは送信されない。`/exit` は Enter 1回で終わる。
+- `a@b.com` では開かず、`見て@` では開く。
+- 最下行、100件超、全角の長い説明でも表示が崩れない。
+- `soryu > file` のファイルに画面制御の文字が入らない。
+- `TERM=dumb` では従来どおり動く。
 
 ## 試作で確かめたこと
 

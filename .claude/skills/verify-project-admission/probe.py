@@ -65,13 +65,30 @@ def probe(binary, first):
                 body, status = result.rsplit("\n", 1)
                 data = json.loads(body)
                 print(project, status, data.get("id") or data.get("error"), flush=True)
-                if status != "201" or data.get("workdir") != str(work):
+                if first != "shared" and first != project:
+                    if (
+                        status != "400"
+                        or data.get("error", {}).get("message")
+                        != "workdir outside authorized root"
+                    ):
+                        raise RuntimeError(
+                            "単一ルートの対照で想定した拒否を確認できません"
+                        )
                     return None
+                if (
+                    status != "201"
+                    or data.get("workdir") != str(work)
+                    or not data.get("id")
+                ):
+                    raise RuntimeError("登録ルート内のセッション作成に失敗しました")
                 return data["id"]
 
             with ThreadPoolExecutor(max_workers=7) as pool:
                 ids = list(pool.map(create, "AAABBBB"))
-            return None not in ids and len(set(ids)) == len(ids)
+            accepted = [sid for sid in ids if sid is not None]
+            if len(set(accepted)) != len(accepted):
+                raise RuntimeError("セッションIDが重複しています")
+            return None not in ids
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -82,6 +99,15 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("root", choices=["A", "B", "shared"])
+    parser.add_argument("root", choices=["A", "B", "shared", "all"])
     args = parser.parse_args()
-    sys.exit(0 if probe(args.binary.resolve(), args.root) else 1)
+    binary = args.binary.resolve()
+    if args.root == "all":
+        if [probe(binary, root) for root in ("A", "B", "shared")] != [
+            False,
+            False,
+            True,
+        ]:
+            sys.exit("単一ルートと共通ルートの結果が一致しません")
+    else:
+        sys.exit(0 if probe(binary, args.root) else 1)

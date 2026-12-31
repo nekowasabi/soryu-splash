@@ -97,6 +97,52 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(report.cuts(job)[0]["candidate_interrupted"], 1)
             self.assertEqual(report.cuts(job)[0]["candidate_without_checkpoint"], 1)
 
+    def test_candidate_ids_take_precedence_over_budget_and_rechecks(self):
+        with tempfile.TemporaryDirectory() as job:
+            agent = Path(job, "example__a", "agent")
+            agent.mkdir(parents=True)
+            calls = [
+                {
+                    "candidate_id": cid,
+                    "thinking_token_budget": budget,
+                    "max_tokens": 16384,
+                    "prompt_tokens": 100,
+                    "reasoning_tokens": 1536,
+                    "finish": "stop",
+                    "sec": 1,
+                }
+                for cid, budget in [("a", 1536), (None, 12288)]
+            ]
+            (agent / "requests.jsonl").write_text("\n".join(map(json.dumps, calls)))
+            events = [
+                {"phase": "candidate_start", "candidate_id": "a"},
+                {"phase": "gate", "candidate_id": "a", "stop_reason": "answer"},
+                {"phase": "gate", "candidate_id": "a", "stop_reason": "answer"},
+                {
+                    "phase": "candidate_end",
+                    "candidate_id": "a",
+                    "stop_reason": "answer",
+                    "checkpoint": "saved",
+                },
+                {"phase": "candidate_start", "candidate_id": "b"},
+            ]
+            path = agent / "events.jsonl"
+            path.write_text(
+                "".join(
+                    json.dumps({"kind": "solver", "data": event}) + "\n"
+                    for event in events
+                )
+            )
+            row = report.cuts(job)[0]
+            self.assertEqual(row["candidate_without_checkpoint"], 1)
+            self.assertEqual(row["candidate_stops_recorded"], 1)
+            self.assertEqual(row["candidate_requests"], 1)
+            self.assertEqual(row["candidate_thinking_capped"], 1)
+            with path.open("a") as log:
+                print(json.dumps({"kind": "solver", "data": events[3]}), file=log)
+            with self.assertRaisesRegex(ValueError, "candidate_end"):
+                report.cuts(job)
+
     def test_native_context_does_not_shrink_budget_at_65k(self):
         call = {
             "max_tokens": 16384,

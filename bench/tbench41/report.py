@@ -114,6 +114,47 @@ def thinking_capped(call):
     return call["reasoning_tokens"] >= budget
 
 
+def candidate_stops(events):
+    by_id = {}
+    legacy = {}
+    for event in events:
+        if event["kind"] != "solver":
+            continue
+        data = event["data"]
+        phase = data["phase"]
+        cid = data.get("candidate_id")
+        if phase in ("candidate_start", "candidate_end") and not cid:
+            raise ValueError(f"{phase} には candidate_id が必要です")
+        if phase == "candidate_start":
+            if cid in by_id:
+                raise ValueError(f"candidate_start が重複しています {cid}")
+            by_id[cid] = None
+        elif phase == "candidate_end":
+            if by_id.get(cid) is not None:
+                raise ValueError(
+                    f"candidate_end が重複しています。再検査は gate に記録してください {cid}"
+                )
+            by_id[cid] = data
+        elif phase == "gate" and not cid and data.get("stop_reason"):
+            legacy[data["family"]] = data["stop_reason"]
+
+    ends = [data for data in by_id.values() if data is not None]
+    reasons = (
+        [data["stop_reason"] for data in ends if data.get("stop_reason")]
+        if by_id
+        else legacy.values()
+    )
+    return {
+        "candidate_stops_recorded": len(reasons),
+        "candidate_interrupted": sum(
+            data.get("disposition") == "interrupted" for data in ends
+        ),
+        "candidate_without_checkpoint": len(by_id)
+        - sum(bool(data.get("checkpoint")) for data in ends),
+        "candidate_turn_limits": sum(reason == "turn_limit" for reason in reasons),
+    }
+
+
 def cuts(job):
     """How answers were cut, per trial; a trial without a result still counts."""
     rows = []
@@ -129,28 +170,15 @@ def cuts(job):
         candidates = [
             c
             for c in calls
-            if c.get("thinking_token_budget") in (12288, 24576)
-            and c.get("reasoning_tokens") is not None
+            if c.get("reasoning_tokens") is not None
+            and (
+                bool(c["candidate_id"])
+                if "candidate_id" in c
+                else c.get("thinking_token_budget") in (12288, 24576)
+            )
         ]
         events = log.with_name("events.jsonl")
-        stops = {}
-        unmeasured = interrupted = 0
-        if events.exists():
-            for line in events.read_text().splitlines():
-                event = json.loads(line)
-                if event["kind"] != "solver":
-                    continue
-                data = event["data"]
-                if data["phase"] == "candidate_end" and data.get("stop_reason"):
-                    stops[data["candidate_id"]] = data["stop_reason"]
-                    unmeasured += not data.get("checkpoint")
-                    interrupted += data.get("disposition") == "interrupted"
-                elif (
-                    data["phase"] == "gate"
-                    and not data.get("candidate_id")
-                    and data.get("stop_reason")
-                ):
-                    stops[data["family"]] = data["stop_reason"]
+        lines = events.read_text().splitlines() if events.exists() else ()
         rows.append(
             {
                 "task": end["task"],
@@ -170,10 +198,7 @@ def cuts(job):
                 "thinking_capped": len(capped),
                 "candidate_requests": len(candidates),
                 "candidate_thinking_capped": sum(map(thinking_capped, candidates)),
-                "candidate_stops_recorded": len(stops),
-                "candidate_interrupted": interrupted,
-                "candidate_without_checkpoint": unmeasured,
-                "candidate_turn_limits": sum(s == "turn_limit" for s in stops.values()),
+                **candidate_stops(map(json.loads, lines)),
                 "capped_then_answered": sum(
                     c["finish"] in ("stop", "tool_calls") for c in capped
                 ),

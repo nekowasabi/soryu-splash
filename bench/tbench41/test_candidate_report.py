@@ -121,6 +121,8 @@ class CandidateReportTest(unittest.TestCase):
         trials = [
             {
                 "choices": {"expanded": "b"},
+                "comparison": "comparable",
+                "dependencies_changed": False,
                 "rewards": {"a": a, "b": b},
                 "ids": ["a", "b"],
                 "selected": "a",
@@ -131,5 +133,14 @@ class CandidateReportTest(unittest.TestCase):
         self.assertEqual(
             compare_selections(trials), {"expanded": {"rescued": 1, "lost": 1}}
         )
-        with self.assertRaises(ValueError):
-            compare_selections([trials[0] | {"comparison": "held"}])
+        for field in ("comparison", "dependencies_changed"):
+            missing = trials[0].copy()
+            del missing[field]
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "comparison.json"),
+            ):
+                compare_selections([missing])
+        for changed in ({"comparison": "held"}, {"dependencies_changed": True}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                compare_selections([trials[0] | changed])

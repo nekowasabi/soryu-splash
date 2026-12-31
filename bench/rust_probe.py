@@ -131,7 +131,9 @@ def replay(client):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stage1", action="store_true")
-    p.add_argument("--effort", default="xhigh", choices=["low", "high", "xhigh"])
+    p.add_argument(
+        "--effort", default=practical.DEFAULT_EFFORT, choices=["low", "high", "xhigh"]
+    )
     args = p.parse_args()
     if not os.environ.get("SORYU_SPLASH_SOCKET"):
         p.error("隔離起動スクリプトから実行してください")

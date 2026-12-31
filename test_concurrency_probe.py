@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from bench import concurrency_probe as probe
 from bench import isolated_splash, practical
+from bench.tbench41.experiment import settings
 
 
 class ProbeTest(unittest.TestCase):
@@ -40,6 +41,10 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(argv[argv.index(flag) + 1], value)
         self.assertIn("--disable-ane", argv)
         self.assertNotIn("--port", argv)
+        self.assertEqual(
+            practical.options(["--socket", "/tmp/isolated.sock"]).effort,
+            settings({})["effort"],
+        )
 
     def test_gpu_wait_and_hold_limits(self):
         for flags, minutes, wait, hold in [
