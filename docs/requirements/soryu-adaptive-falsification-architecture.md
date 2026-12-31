@@ -92,7 +92,7 @@ M5 Max 128 GiB・1 レーン `Splash`・単一モデル `Muse Glimmer 1.5` の�
 1. **【Graft 1】初回変更フック（`AnchorTrapWorkspace`）による遅延 `V0` 確定**:
    事前に独立 `Recon` セッションを回すのではなく、主軌道 `C0`（`temp=0`）をそのまま開始し、`C0` が最初の書き込み系ツール（`write` / `edit` / 非読み取り `bash`）を呼んだ瞬間に、ツール実行前の確定スナップショット（`V0`）と作業ツリー（`w0`）を捕捉する。これにより容易課題での余分なターン消費が **0 ターン** になり、`C0` 自身も KV ストリームを一切切らずに実装へ突入できる。
 2. **【Graft 2】`Muse Glimmer` テンプレート不変条件（`Effort` 固定 ＋ `UniformTools`）の厳守**:
-   `Muse Glimmer` の `chat_template.jinja` は先頭で `reasoning_effort`（`8/32/256/512`）と `tools` JSON を展開する。フォーク先で `Effort` を `Low` に変えたり `tools` 配列から `write`/`edit` を抜いたりすると、先頭トークン列が変わって `V0` の KV キャッシュが失われる。したがって**全ロールで `(cache_salt, Effort::High, UniformTools)` を完全一致**させ、短時間ロール（`Planner`・`Falsifier`）の思考量はリクエストの `thinking_token_budget` と `max_tokens`（先頭トークン列を変えないエンジン制御値）だけで絞る。読み取り専用制約は `ReadOnlyWorkspace::execute` で強制する。
+   `Muse Glimmer` の `chat_template.jinja` は先頭で `reasoning_effort`（`8/32/256/512`）と `tools` JSON を展開する。フォーク先で `Effort` を `Low` に変えたり `tools` 配列から `write`/`edit` を抜いたりすると、先頭トークン列が変わって `V0` の KV キャッシュが失われる。したがって**全ロールで `(cache_salt, 親の推論強度, UniformTools)` を完全一致**させ、短時間ロール（`Planner`・`Falsifier`）の思考量はリクエストの `thinking_token_budget` と `max_tokens`（先頭トークン列を変えないエンジン制御値）だけで絞る。読み取り専用制約は `ReadOnlyWorkspace::execute` で強制する。
 3. **【Graft 3】2 層反証（`HardInvariant` / `SoftProbe`）＋実行証拠 `SegmentId` 必須化**:
    同一モデル反証器の偽陽性（仕様誤読による正当解の誤殺）を防ぐため、(a) すべての不合格判定は隔離クローン上の実コマンド非ゼロ終了（`SegmentId` 記録）を必須とし、(b) 仕様明記のハード契約・物理符号・収束次数（`HardInvariant`）と、発見的ホールドアウト／簡潔性指標（`SoftProbe`）を分離し、異なる 2 計画族が同一の合成チェック 1 件のみで同じ出力を出して落ちた場合はそのチェックを「ハード拒否」から「`S*` 比較監査対象」へ自動降格する。
 4. **【Graft 4】残り時間逼迫時の `best_candidate` 自動復元フェイルセーフ**:
@@ -115,102 +115,11 @@ M5 Max 128 GiB・1 レーン `Splash`・単一モデル `Muse Glimmer 1.5` の�
 | `FalsifierSuite` / `FailureLedger` / `best_candidate` | `SearchOrchestrator` (`src/solver.rs`) | `solve` ループが単一所有。`FailureLedger` は合計 ≤1,200 トークンに有界管理。 |
 | GPU 推論枠（1 レーン） | `TurnScheduler` (`src/scheduler.rs`) | 物理 1 レーン排他（`~188–232 tok/s`）。#33 A-3a により対話 `Foreground` はバッチ探索 `Background`/`Normal` に優先度逆転せず割り込める。 |
 
-### 4.2 Rust コア型・トレイト署名
+### 4.2 実装との対応
 
-```rust
-// === src/tools.rs ===
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WsCheckpointId(pub String);
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct DiffStats {
-    pub files_changed: u32,
-    pub changed_bytes: u64,
-    pub zstd_diff_bytes: u64, // MDL 記述長プロキシ
-}
-
-pub trait TransactionalWorkspace: ToolExecutor + Sized {
-    type Isolated: ToolExecutor + Send + Sync + 'static;
-
-    /// .git 非依存で現在の作業ツリー (.git / .worktree / .audit 除外) を不変保存する。
-    fn checkpoint(&self) -> impl Future<Output = Result<WsCheckpointId>> + Send;
-
-    /// 主作業ツリーを `id` の状態へ原子的に復元する（後から作られた未追跡ファイルも除去）。
-    fn restore(&self, id: &WsCheckpointId) -> impl Future<Output = Result<()>> + Send;
-
-    /// 主ツリーのロックとは独立に CPU 並列検証できる隔離クローンを生成する。
-    fn spawn_isolated(&self, id: &WsCheckpointId) -> impl Future<Output = Result<Self::Isolated>> + Send;
-
-    /// `base` からの変更統計と圧縮差分サイズ（MDL 簡潔性指標）を計算する。
-    fn diff_stats(&self, base: &WsCheckpointId, target: &WsCheckpointId)
-        -> impl Future<Output = Result<DiffStats>> + Send;
-}
-
-// === src/solver.rs ===
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SolverConfig {
-    pub primary_max_turns: usize,     // 既定: 32 (temp=0 主軌道)
-    pub falsifier_max_turns: usize,   // 既定: 6  (盲検反証フォーク)
-    pub branch_max_turns: usize,      // 既定: 24 (PDR 分岐エピソード上限)
-    pub max_branches: usize,          // 既定: 4  (C0 + 最大3分岐)
-    pub plan_width: usize,            // 既定: 3  (PlanSearch 直交計画候補数)
-    pub cpu_parallelism: usize,       // 既定: 12 (CPU 隔離検証並列度)
-    pub safety_margin_secs: u64,      // 既定: 180 (新規巻き戻し凍結マージン)
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum CheckTier {
-    /// 仕様明記の出力契約・物理符号/保存則・退化境界・製造解/収束次数・明示性能閾値
-    HardInvariant,
-    /// 帰納タスクの 80/20 ホールドアウト一致率・摂動安定性・複雑度指標
-    GeneralizationProbe,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FalsifierCheck {
-    pub id: String,
-    pub tier: CheckTier,
-    pub command: String,
-    pub timeout_secs: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct FalsifierSuite {
-    pub checks: Vec<FalsifierCheck>,
-    pub complexity_cmd: Option<String>, // 規則数やパラメータ数を整数出力する任意コマンド
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GateVerdict {
-    pub hard_passed: usize,
-    pub hard_total: usize,
-    pub failed_details: Vec<(String, CheckTier, SegmentId, String)>, // 実行証拠 SegmentId 必須
-    pub probe_score: f64,       // 0.0..=1.0 (ホールドアウト一致率等)
-    pub complexity: u64,        // complexity_cmd 出力 または zstd_diff_bytes
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FailureRecord {
-    pub attempt: u8,
-    pub family_id: String,
-    pub summary: String,        // 試行した手法と到達指標
-    pub counterexample: String, // 反証された具体入力と観測値 vs 期待値
-    pub forbidden_class: String,// 次回禁止する構造クラス
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PlanSpec {
-    pub family_id: String,
-    pub directive: String,
-    /// AB-MCTS: None = Wider (w0 から直交新規実装), Some(ckpt) = Deeper (有望部分解の局所修復)
-    pub warm_from: Option<WsCheckpointId>,
-}
-
-pub struct SearchOrchestrator<B> {
-    pub agent: Arc<Agent<B>>,
-    pub config: SolverConfig,
-}
-```
+- [作業場所とチェックポイント](../../src/tools/workspace.rs)が、主候補を変えずに分岐を試すための境界。
+- [探索と分岐](../../src/solver.rs)は、[検査結果](../../src/solver/gate.rs)と[生成の記録](../../src/solver/attempt.rs)を分ける。再検査した回数と生成した候補数は異なる。
+- [当初の型案](https://github.com/nekowasabi/soryu-splash/blob/d427020/docs/requirements/soryu-adaptive-falsification-architecture.md#42-rust-コア型トレイト署名)と次の時系列は設計時の想定。現在の予算や推論強度は[実験の指定方法](../../README.md#terminal-bench-の実験条件を指定する)を参照する。
 
 ### 4.3 実行フローと GPU 1 レーン × CPU 16 コア並列タイムライン
 
@@ -267,7 +176,7 @@ pub struct SearchOrchestrator<B> {
    - `LocalSandboxExecutor`（APFS `cp -cR` / Linux reflink CoW）と `HarborBridgeExecutor`（`/tmp/.soryu-ws/` + `cwd_gate` 分離）に `checkpoint` / `restore` / `spawn_isolated` / `diff_stats` を実装し、`deadline` 併用時の `max_turns` 有効化を入れる。
    - **→ verify**: `cargo test` でローカルと模擬 Harbor ブリッジの双方について、(a) ファイル追加・編集・削除後の `restore` が初期 `_digest` と完全一致すること、(b) `spawn_isolated` 実行中に主ツリーを編集しても相互干渉・ロック競合しないこと、(c) `deadline` 設定下でも `max_turns` で `Status::Partial` 終了することを検証する。
 2. **Step 2: `AnchorTrapWorkspace` + `Blind Falsifier` 完了ゲートの導入（単一軌道 `C0` + 反証 1 回）**
-   - 分岐探索を入れる前に、まず「初回変更時の `V0`/`w0` 自動捕捉」と「完了宣言時の `V0` 盲検反証フォーク（`UniformTools` + `Effort::High` 維持）」のみを `src/solver.rs` に入れ、`V0` の KV キャッシュヒット率と反証検出力を単体確認する。
+   - 分岐探索を入れる前に、まず「初回変更時の `V0`/`w0` 自動捕捉」と「完了宣言時の `V0` 盲検反証フォーク（`UniformTools` と親の推論強度を維持）」のみを `src/solver.rs` に入れ、`V0` の KV キャッシュヒット率と反証検出力を単体確認する。
    - **→ verify**: (a) トークナイズ＆隔離 Splash 実測で `C0 → Blind Falsifier` フォーク時の `V0` 先頭 KV 再利用率が **98% 以上（復元 `prompt_ms` < 150 ms）** であること、(b) 容易な実務 6 問で正答率 `6/6` を維持しつつ所要時間増加が +25% 以内に収まること、(c) `foodstuff-beta-activity` / `ks-solver-cpp` / `roy-polymorph-cn` の壊れた提出物に対して `Blind Falsifier` が反例コマンド（非ゼロ終了）で確実に拒否できることを確認する。
 3. **Step 3: `FailureLedger`（PDR 蒸留巻き戻し）＋ `PlanSearch` 直交分岐 ＋ `AB-MCTS`（Wider/Deeper）＋ `S*` 選別の統合**
    - 反証失敗・停滞時の `V0` 巻き戻し、直交計画生成、GPU 推論と CPU 隔離検証の非同期パイプライン重畳、`S*` 識別入力＋MDL タイブレーク、および `safety_margin_secs` 最良候補復元を統合し、`harbor.rs` と `/arena` を `SearchOrchestrator` に接続する。

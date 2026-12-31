@@ -110,36 +110,7 @@ Mac Studio（M5 Max、128 GiB）上の Splash 1.9.1 専用ビルドと Muse Glim
 
 ### Rust コアデータ型とセッション整合性（P1-6 対応）
 
-```rust
-// src/types.rs
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SessionId(pub String);
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SegmentId(pub u32);
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct HistoryVersion(pub u64);
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Effort { Low, Medium, High, XHigh }
-
-// Explicit Ord test required: Foreground must pop before Normal, Normal before Background.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Priority { Foreground, Normal, Background }
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TurnEnvelope {
-    pub session_id: SessionId,
-    pub turn_id: u64,
-    pub attempt_id: u32,
-    pub base_version: HistoryVersion,
-    pub event_seq: u64,
-    pub cache_salt: String,
-}
-```
+識別子、ターン境界、優先順位は [`src/types.rs`](../../src/types.rs) を参照する。推論強度の既定値は [CLI の送信試験](../../tests/cutover.rs) で確認する。
 
 - 同一セッション内の履歴更新はセッションミューテックスで直列化し、`fork` は確定済み `HistoryVersion` のスナップショットからのみ作成する。キャンセル後に遅延到着した古い `(turn_id, attempt_id)` のイベントは破棄する。
 - 親セッションが `task`（子セッション群）やツール実行を待機している間は、必ず `TurnScheduler` の推論枠を解放し、子セッションとのデッドロックを構造的に防ぐ。
@@ -198,14 +169,15 @@ trunk (main)
 
 ---
 
-## 各 PR の実装・検証チェックリスト
+## 当初の受け入れ条件
+
+以下は移行前の測定条件。[実装時の記録](../evidence/pr5/README.md)と[現在の設定](../../README.md)を区別する。
 
 ### PR-1: `perf/splash-256k-and-memory-probe`
 
 正しい起動引数（`--max-context 262144` / `524288`、`--max-memory`、`--max-cache-disk 0`、`SPLASH_MUSE_DRAFT_MAP`、`--served-model-name glimmer_1_5`）と `gpu_guard` 排他ロックを用いて隔離 Splash（1 レーン・32 行検証）を計測し、短文・長文プリフィル速度と再プリフィルなしで常駐可能なホットセッション容量を実機確定する。
 
 - [ ] **Depends on**: `main`（独立）
-- [ ] **Files**: `scripts/start-splash-soryu.sh`, `bench/practical.py`, `bench/concurrency_probe.py`, `test_concurrency_probe.py`
 - [ ] **One change**: `local-llm-hub` と同じ GPU ファイルロック排他を取得して隔離 Unix ソケット／ポートに専用 Splash を起動するスクリプトを作成し、`bench/practical.py` を隔離接続先必須・モデル名 `glimmer_1_5` 対応・`effort` / `stream` / `cache_salt` 指定可能・`prompt_ms` / `predicted_ms` / `tok/s` 出力対応に更新し、長文（64K / 200K / 256K）および 4・8・12 並行セッション交互実行のキャッシュ保持限界を測る `concurrency_probe.py` を追加する。
 - [ ] **Visible result**: 本番ポート 8080/5800 に一切触れずに GPU 排他下で 65K 対 256K（および 512K）の速度・ピーク RSS・`--max-memory` 実効上限・ホットセッション上限数が出力される。
 - [ ] **Verification**:
@@ -218,7 +190,6 @@ trunk (main)
 Rust クレート基盤を立ち上げ、Splash Unix ソケット SSE クライアント（`include_usage: true`・503 バックオフ付き）、ATEM バッファリング対応の `StreamGuard`、およびホットセット予算・優先度付きの `TurnScheduler` を実装する（Issues #4 の単一応答側と #5 を解決）。
 
 - [ ] **Depends on**: `main`（PR-1 と並列開発可能、ホットセット予算既定値は PR-1 結果を反映）
-- [ ] **Files**: `Cargo.toml`, `Cargo.lock`, `.gitignore`, `.github/workflows/check.yml`, `src/lib.rs`, `src/types.rs`, `src/splash.rs`, `src/stream_guard.rs`, `src/scheduler.rs`
 - [ ] **One change**: `TurnEnvelope` / `HistoryVersion` / `Priority`（明示的優先順序実装）を含む `types.rs`、正規化イベント境界の `InferenceBackend` トレイトと Unix ソケット SSE 実装（`stream_options.include_usage=true`、`[DONE]` 完読、キャンセル直後の 503 バックオフ、信頼境界別 `cache_salt` 継承）を持つ `splash.rs`、本文・推論・文字列引数の反復と非空デルタ無音停滞を分離監視し大規模編集での誤検出を防ぎつつ切断・末尾介入＋`repetition_penalty=1.08` 再開を行う `stream_guard.rs`、およびホット KV 予算アドミッション付きの `TurnScheduler` を実装する。`"<think>"` 文字列拒否は入れない。
 - [ ] **Visible result**: 反復暴走・無音停滞・`<think>` 含有応答のいずれでも試行が 400 で死なず、切断時は `usage_incomplete` とキャンセル確定までの時間・再開時の `cached_tokens` / `reuse_end` が正確に記録される。
 - [ ] **Verification**:
@@ -231,7 +202,6 @@ Rust クレート基盤を立ち上げ、Splash Unix ソケット SSE クライ�
 Agent Skills ローダ（不変グローバル先頭構築）に加え、OS カーネル隔離されたローカルツール実行ワーカー（`soryu exec-tool`）と Harbor コンテナ実行ブリッジの 2 系統 `ToolExecutor` を実装する（PR-4 で本物の Terminal-Bench コンテナ課題を走らせる前提をここで揃える）。
 
 - [ ] **Depends on**: PR-2
-- [ ] **Files**: `Cargo.toml`, `src/lib.rs`, `src/skills.rs`, `src/sandbox.rs`, `src/tools.rs`, `src/harbor_bridge.rs`
 - [ ] **One change**: グローバルスキル（自動広告 109 件、固定順）のみを不変 `system` 先頭に置きプロジェクト固有スキルと `workdir` を初回 `user` メッセージへ分離する `skills.rs`（`/<skill>`・`/skill:<name>` 展開対応）、全ローカルツール操作を `sandbox-exec` / `bwrap` 内の隔離子プロセスと実体パス単位の書き込み直列化キューで実行する `LocalSandboxExecutor`（非ブロッキング出力回収・タイムアウト強制終了・`.git` の `gitdir`/`commondir` 凍結・未コミット差分込み `git wt` 複製ヘルパ付き）、およびセッション別トークン認証付きでコンテナ内実行へ転送し障害時はフェイルクローズする `HarborBridgeExecutor` を実装する。
 - [ ] **Visible result**: 共有デーモンプロセス自体は対象ツリーを直接開かず、ローカル worktree と Harbor 課題コンテナの両方で同一の 8 ツール（`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todolist`）が隔離境界内で安全に動作する。
 - [ ] **Verification**:
@@ -244,7 +214,6 @@ Agent Skills ローダ（不変グローバル先頭構築）に加え、OS カ�
 予算整合済みの `VcmStore`、Stage-1 最大の空回り原因（285 回・708 回の同一コマンド反復）を止める `ActionLoopGuard`、推論履歴保持ポリシー（`Lean` / `KeepRecentReasoning`）、および完了前検証ゲートを備えたエージェント状態機械を統合し、Harbor コンテナ実課題で検証する（Issue #3 と #4 のターン間側を解決）。
 
 - [ ] **Depends on**: PR-1, PR-3
-- [ ] **Files**: `Cargo.toml`, `src/lib.rs`, `src/vcm.rs`, `src/action_guard.rs`, `src/agent.rs`
 - [ ] **One change**: メタデータ込み 6,000 文字上限（3,200 + 800 + 1,500 + 500）・非再帰 `mem_read`/`mem_grep`・実トークン数と出力予約（`262,144 - 16,384 = 245,760`）照合・高水位 190K での非 LLM `WorkingMemory` 再構成を持つ `vcm.rs`、ワークスペース無変化時の同一ツール反復を即時拒否し摂動と `Effort` 引き上げへ誘導する `action_guard.rs`、セッション版直列化・推論枠解放待機・未検証完了差し戻しゲートを持つ `agent.rs` を実装する。
 - [ ] **Visible result**: 同一 `bash` を繰り返そうとすると 2〜3 回目で実行前に遮断されて別アプローチへ進み、大出力がコンテキストを潰さず、未検証の早期終了宣言が差し戻される。
 - [ ] **Verification**:
@@ -257,7 +226,6 @@ Agent Skills ローダ（不変グローバル先頭構築）に加え、OS カ�
 `soryu` 単一バイナリに HTTP/SSE Session API、`/pstack` 完全対応の並列 `task` / `fork`（未コミット差分複製付き）、および厳密な終了コード契約を持つ CLI を統合し、旧 Python 中継と Node `pi` 依存を削除して Terminal-Bench 4.1 全 13 課題と並列負荷で最終検収する。
 
 - [ ] **Depends on**: PR-4（**Review-gated**: 外部 CLI/API 境界切替とレガシー削除のためマージ前にオペレータ確認。`pi-agent-router` からの自由文投入有効化は別 PR `ext-router-1` と連携）
-- [ ] **Files**: `Cargo.toml`, `.github/workflows/check.yml`, `src/lib.rs`, `src/daemon.rs`, `src/contracts.rs`, `src/main.rs`, `bin/soryu`, `bench/tbench41/pi_local_agent.py`, `README.md`、および旧 Python 中継・旧テスト・`remote_tools.ts` の削除
 - [ ] **One change**: 認証主体別の `workdir`/セッション権限境界を持つ HTTP/SSE API（`/v1/sessions`、確定済み `HistoryVersion` からの `/fork`、`/messages`、`/cancel`、`/v1/chat/completions`）、未コミット変更複製オプション（`/interrogate` 対応）と単一モデル時ベンダ審査スキップ明示（`/arena` 対応）を備えた並列 `task` ツール、厳密な終了コード（`0`/`1`/`2`/`130`、内部エラー時の `0` 終了禁止）と `--resume`・後方互換 `code-N` を持つ `src/main.rs`、および並列試行安全な Harbor アダプタへの切り替えを実装し、旧中継コードと CI の Node 導入を削除する。
 - [ ] **Visible result**: 単一バイナリ `soryu` で対話、自由文バッチ、`/poteto-mode`・`/arena`・`/interrogate`、Harbor 並列評価、および複数ジョブ同時実行が完結する。
 - [ ] **Verification**:

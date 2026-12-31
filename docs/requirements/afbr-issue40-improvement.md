@@ -21,13 +21,11 @@
 
 各段階は独立して取り消せる。まず測定基盤を整え、保存物で校正してから新規生成に進む。表の工数は実装とテストの概算で、推論待ちを含まない。
 
-### 1　評価を固定し、候補を採点できるようにする（提案1、2〜3人日）
+### 1　評価と候補の復元
 
-- 調整済み8問は回帰用、保存誤答3件は校正用。別途、未使用課題を開発用と最終確認用に分け、入力・採点器・モデル・時間・試行順・除外基準を先に固定する。正答、仕様違反を1つ含む誤答、許容される別解、判定不能を用意する。
-- [候補確定時](../../src/solver.rs)に試行ID、候補ID、親ID、モード、成果物のハッシュと復元先、終了理由、経過時間、実効予算を保存する。再検査は同じ候補IDに紐付ける。検査失敗前の主候補も保存する。提出物に加え、基準イメージの識別子、依存関係と再現に必要な環境差分を許可リストで記録する。認証情報・非公開テストを含めない。
-- 最終選択を確定した後、各候補を新しい環境に復元し、許可された同一採点器で評価する。点数は探索に返さない。独立採点不能なら未測定とし、公式の最終点と代替評価を混ぜない。最終候補を復元して公式結果との一致を先に確かめる。保存漏れ、復元不一致、採点の揺れを解消できない場合は選別比較を中止する。
-- 課題ごとに「最終選択の合格」「先頭k候補に正解あり」「正解ありだが選択失敗」を記録する。k=1,2,4と全候補を別掲し、k未満の試行数も示す。親を共有する適応探索と[独立標本のpass@k](https://arxiv.org/abs/2107.03374)を区別する。最終選択は先頭候補と異なり得る。
-- 正解候補がなければ生成改善へ、選択漏れがあれば同じ候補集合で選別改善へ進む。両方起きたら改善可能な課題数の多い側を優先する。
+[評価計画](../../bench/tbench41/evaluation.json)と[保存・再採点の手順](afbr-candidate-replay.md)を使う。採点結果を探索に返さない。復元不能なときは未測定とし、代替評価と公式点を混ぜない。
+
+親を共有する探索は[独立標本の pass@k](https://arxiv.org/abs/2107.03374) と区別する。正解候補がなければ生成方法を、選択漏れがあれば同じ候補で選別方法を見直す。両方起きたら改善できる課題数の多い側を優先する。
 
 ### 2　検査を校正し、部分検査による終了を防ぐ（提案2・4、3〜5人日）
 
@@ -73,37 +71,6 @@
 - 既知正答の誤棄却0件。仕様で正当化できない棄却は1件でも即停止。見逃しと判定不能も別掲し、無判定だけで安全としない。自動棄却は本計画では有効化しない。
 - [実務6問の回帰判定](../../bench/tbench41/practical_report.py)を通らない変更は既定化しない。
 
-以下はリポジトリ直下で保存記録を検算する手順。旧ログの候補数はこの8問に限って候補名で集約する。新規試行では不変の候補IDを使う。
-
-```python
-import csv, json
-from collections import Counter
-from pathlib import Path
-
-root = Path("docs/evidence/afbr/a-e")
-
-
-def rows(name):
-    with (root / name).open() as f:
-        return list(csv.DictReader(f))
-
-
-before, after, gates = map(rows, ["before.csv", "eight.csv", "gates.csv"])
-assert len(before) == len(after) == 8 and len(gates) == 43
-assert all(float(r["reward"]) == 0 for r in before + after)
-assert [
-    sum(r["comparison_completed"] == "True" for r in group) for group in (before, after)
-] == [2, 5]
-assert Counter((r["fixed_suite"], r["comparison_completed"]) for r in after) == {
-    ("True", "True"): 5,
-    ("True", "False"): 1,
-    ("False", "False"): 2,
-}
-candidates = {(r["task"], r["mode"], r["family"]): r["status"] for r in gates}
-assert Counter(candidates.values()) == {"partial": 14, "complete": 8}
-assert sum(int(r["rewind_count"]) for r in after) == 15
-replay = [json.loads(line) for line in (root / "replay.jsonl").read_text().splitlines()]
-assert len(replay) == 3 and all(r["rejected"] is False for r in replay)
-```
+[旧ログの検算](../../bench/tbench41/test_evaluation_report.py)では、検査を受けた候補数と生成した候補数を分ける。候補名での集約は当時の8問に限る。
 
 候補の思考上限は[集計器](../../bench/tbench41/report.py)の `--cuts` をジョブ `tb41-afbr-a-e-20261230-165300` に適用した値。終了理由の記録数は0なので、ターン上限到達率は算出不能。

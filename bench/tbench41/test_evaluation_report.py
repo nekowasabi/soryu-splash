@@ -5,30 +5,35 @@ import json
 import re
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 from evaluation_plan import PLAN, PLAN_SHA256, check_calibration, check_series, schedule
 from experiment import settings
 from report import EXCLUDED
 
+EVIDENCE = Path(__file__).resolve().parents[2] / "docs/evidence"
+RUNS = EVIDENCE / "afbr/a-e"
+
+
+def rows(name):
+    with (RUNS / name).open() as stream:
+        return list(csv.DictReader(stream))
+
 
 class EvaluationTest(unittest.TestCase):
     def test_cohorts_match_the_saved_evidence(self):
-        evidence = Path(__file__).resolve().parents[2] / "docs/evidence"
-        runs = evidence / "afbr/a-e"
-        with (runs / "eight.csv").open() as stream:
-            self.assertEqual(
-                PLAN["regression"], [r["task"] for r in csv.DictReader(stream)]
-            )
+        self.assertEqual(PLAN["regression"], [r["task"] for r in rows("eight.csv")])
         cases = [
             json.loads(line)
-            for line in (runs / "replay.jsonl").read_text().splitlines()
+            for line in (RUNS / "replay.jsonl").read_text().splitlines()
         ]
         self.assertEqual(list(PLAN["calibration"]), [r["trial"] for r in cases])
+        self.assertEqual([r["rejected"] for r in cases], [False] * 3)
         for row in cases:
             task = row["trial"].split("__")[0]
             self.assertEqual(PLAN["pins"][task]["package_sha256"], row["digest"])
-        history = (evidence / "stage1.md").read_text()
+        history = (EVIDENCE / "stage1.md").read_text()
         results = history.split("### 課題ごとの結果", 1)[1].split("\n### ", 1)[0]
         used = set(re.findall(r"^\| ([a-z0-9-]+) \|", results, re.MULTILINE))
         self.assertTrue(set(PLAN["regression"]) <= used)
@@ -46,6 +51,19 @@ class EvaluationTest(unittest.TestCase):
                 }
             ),
         )
+
+    def test_legacy_gates_do_not_count_as_generated_candidates(self):
+        before, after, gates = map(rows, ("before.csv", "eight.csv", "gates.csv"))
+        self.assertEqual((len(before), len(after), len(gates)), (8, 8, 43))
+        self.assertTrue(all(float(r["reward"]) == 0 for r in before + after))
+        self.assertEqual(sum(r["comparison_completed"] == "True" for r in before), 2)
+        self.assertEqual(
+            Counter((r["fixed_suite"], r["comparison_completed"]) for r in after),
+            {("True", "True"): 5, ("True", "False"): 1, ("False", "False"): 2},
+        )
+        checked = {(r["task"], r["mode"], r["family"]): r["status"] for r in gates}
+        self.assertEqual(Counter(checked.values()), {"partial": 14, "complete": 8})
+        self.assertEqual(len(after) + sum(int(r["rewind_count"]) for r in after), 23)
 
     def test_task_order_and_alternating_arms_are_fixed(self):
         for group, count in [("development", 5), ("final", 8)]:
