@@ -22,6 +22,17 @@ class PracticalReportTest(unittest.TestCase):
         rows[0]["gate_conclusive"] = False
         self.assertFalse(summarize_regression(rows)["regression_passed"])
 
+    def test_correct_answers_do_not_override_time_or_cache_limits(self):
+        rows = json.loads((EVIDENCE / "practical-final.json").read_text())["comparison"]
+        for row in rows:
+            row.update(before_s=100, after_s=125)
+        self.assertTrue(summarize_regression(rows)["regression_passed"])
+        rows[0]["after_s"] += 1
+        self.assertFalse(summarize_regression(rows)["regression_passed"])
+        rows[0]["after_s"] -= 1
+        rows[0]["falsifier"]["target_met"] = False
+        self.assertFalse(summarize_regression(rows)["regression_passed"])
+
     def test_missing_or_repeated_tasks_cannot_pass_as_the_full_suite(self):
         rows = json.loads((EVIDENCE / "practical-final.json").read_text())["comparison"]
         for batch in (rows[:-1], [*rows[:-1], rows[0]]):
