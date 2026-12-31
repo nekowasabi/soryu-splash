@@ -181,7 +181,7 @@ trunk (main)
 - [ ] **One change**: `local-llm-hub` と同じ GPU ファイルロック排他を取得して隔離 Unix ソケット／ポートに専用 Splash を起動するスクリプトを作成し、`bench/practical.py` を隔離接続先必須・モデル名 `glimmer_1_5` 対応・`effort` / `stream` / `cache_salt` 指定可能・`prompt_ms` / `predicted_ms` / `tok/s` 出力対応に更新し、長文（64K / 200K / 256K）および 4・8・12 並行セッション交互実行のキャッシュ保持限界を測る `concurrency_probe.py` を追加する。
 - [ ] **Visible result**: 本番ポート 8080/5800 に一切触れずに GPU 排他下で 65K 対 256K（および 512K）の速度・ピーク RSS・`--max-memory` 実効上限・ホットセッション上限数が出力される。
 - [ ] **Verification**:
-  - [ ] **Unit**: `python3 -m unittest test_concurrency_probe.py`（モデル名・引数構築・本番ポート誤接続拒否・集計ロジック）が全件パスする。
+  - [x] **Unit**: `python3 -m unittest test_concurrency_probe.py`（モデル名・引数構築・本番ポート誤接続拒否・集計ロジック）が全件パスする。
   - [ ] **Live**: GPU 排他下で隔離 Splash（256K）を起動し、`bench/practical.py --socket <path> --model glimmer_1_5 --effort high --stream` が 14/14 正解で完走し、8 セッション（各 32K〜64K 履歴）の交互要求で `kv_without_state` やキャッシュ追い出し回数が記録される。
   - [ ] **Perf**: 先に同一スクリプト・同一条件（`glimmer_1_5`、`effort=low` および `high`）で `65536` ベースラインを測定した上で、`262144` 設定における実務 14 問の単一生成中央値低下が 5% 超（206.5 tok/s 基準で 196.0 tok/s 未満）、または 8 セッション（各 32K 履歴）交互時の 2 巡目 `prompt_ms` 中央値が `500 ms` 超なら不合格とする（200K 長文の初回プリフィル秒数も実測記録する）。
 
