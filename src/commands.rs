@@ -408,6 +408,20 @@ mod tests {
     }
 
     #[test]
+    fn git_global_flags_preserve_display_and_check_semantics() {
+        for options in [
+            "--no-optional-locks",
+            "-P",
+            "-C . -c color.ui=false --no-pager",
+        ] {
+            let display = format!("git {options} diff -- --check");
+            assert!(read_only_inspection(&display), "{display}");
+            assert!(!has_check(&display), "{display}");
+            assert!(has_check(&format!("git {options} diff --check")));
+        }
+    }
+
+    #[test]
     fn restrict_only_standalone_git_inspections_to_read_only() {
         assert!(read_only_inspection(
             "git status --short && git diff -- test.py"
