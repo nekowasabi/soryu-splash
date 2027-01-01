@@ -1,6 +1,7 @@
 use crate::{
     agent::{Agent, Outcome, Session, Snapshot, Status},
     commands::Config,
+    epistemic::OneShotLedger,
     sandbox::LocalSandboxExecutor,
     skills::Catalog,
     solver::SearchOrchestrator,
@@ -39,6 +40,19 @@ pub struct GatedTools {
     pub hook: Option<PathBuf>,
 }
 impl GatedTools {
+    async fn bash(&self, args: &Value, once: Option<&OneShotLedger>) -> Result<Option<ToolOutput>> {
+        if self.hook.is_some() {
+            if let Err(error) = Config::current().and_then(|c| c.authorize(arg(args, "command")?)) {
+                return Ok(Some(ToolOutput::failure(format!("{error:#}"))));
+            }
+            self.authorize(args).await?;
+        }
+        if let Some(once) = once {
+            self.local.execute_bash(args, once).await
+        } else {
+            self.local.execute("bash", args).await.map(Some)
+        }
+    }
     async fn authorize(&self, cmd: &Value) -> Result<()> {
         let Some(program) = &self.hook else {
             return Ok(());
@@ -160,6 +174,9 @@ fn child_scope(
     Ok(scope)
 }
 impl ToolExecutor for GatedTools {
+    async fn execute_bash(&self, args: &Value, once: &OneShotLedger) -> Result<Option<ToolOutput>> {
+        self.bash(args, Some(once)).await
+    }
     fn extra_tools(&self) -> Vec<Value> {
         vec![task_tool()]
     }
@@ -167,12 +184,11 @@ impl ToolExecutor for GatedTools {
         if name == "task" {
             return Ok(ToolOutput::failure("workers cannot spawn more tasks"));
         }
-        if name == "bash" && self.hook.is_some() {
-            // Why: Never prompt for a forbidden command. The launcher checks again after approval.
-            if let Err(error) = Config::current().and_then(|c| c.authorize(arg(args, "command")?)) {
-                return Ok(ToolOutput::failure(format!("{error:#}")));
-            }
-            self.authorize(args).await?
+        if name == "bash" {
+            return self
+                .bash(args, None)
+                .await?
+                .context("unexpected reservation");
         }
         self.local.execute(name, args).await
     }
@@ -376,7 +392,7 @@ impl Workers {
         let (mut body, n) = self
             .agent
             .prepare(
-                h,
+                &mut snap,
                 &defs,
                 &Default::default(),
                 &self.cancel,
@@ -384,6 +400,7 @@ impl Workers {
                 &mut observer,
             )
             .await?;
+        let h = &mut snap.history;
         body["max_tokens"] = json!(512);
         body["thinking_token_budget"] = json!(256);
         let reply = self
@@ -622,6 +639,9 @@ impl Child {
     }
 }
 impl ToolExecutor for Workers {
+    async fn execute_bash(&self, args: &Value, once: &OneShotLedger) -> Result<Option<ToolOutput>> {
+        self.tools.execute_bash(args, once).await
+    }
     fn extra_tools(&self) -> Vec<Value> {
         vec![task_tool()]
     }
@@ -660,6 +680,7 @@ impl ToolExecutor for Workers {
             stdout: serde_json::to_string(&results)?,
             stderr: String::new(),
             read_only: false,
+            revision: None,
         })
     }
 }
@@ -879,7 +900,7 @@ mod tests {
             top_k: Some(32),
         };
         let memory = crate::vcm::VcmStore::open(dir.path(), SessionId("parent".into()), vec![])?;
-        let parent = Snapshot { history, memory };
+        let parent = Snapshot::new(history, memory);
         let inherited = child_scope(
             &parent,
             SessionId("child".into()),

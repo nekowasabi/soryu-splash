@@ -17,6 +17,7 @@ pub(super) fn execute(command: &str, answer: &str) -> Result<ToolOutput> {
         stdout: String::from_utf8(output.stdout)?,
         stderr: String::from_utf8(output.stderr)?,
         read_only: false,
+        revision: None,
     })
 }
 

@@ -16,6 +16,9 @@ use std::{
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+#[path = "agent/ooda.rs"]
+mod ooda;
+
 #[derive(Default)]
 struct Probe {
     sent: Mutex<Vec<Value>>,
@@ -124,6 +127,7 @@ impl InferenceBackend for Probe {
         let mut wire = Vec::new();
         for (i, action) in action.split_whitespace().enumerate() {
             let (name, args) = match action {
+                name if name.starts_with("case:") => ooda::call(&name[5..]),
                 "done" => break,
                 "verify" => ("bash", json!({"command":"cargo test","verify":true})),
                 "checkfile" => ("bash", json!({"command":"test -s file","verify":true})),
@@ -541,7 +545,7 @@ async fn isolated_workers_do_not_replace_or_invalidate_parent_checks() -> Result
 }
 
 #[tokio::test]
-async fn normal_mode_final_answer_does_not_rescan_after_verification() -> Result<()> {
+async fn normal_mode_rechecks_the_verified_version_before_answering() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (a, t, mut h) = setup(&["verify", "done"]);
     h.require_verification = false;
@@ -550,7 +554,7 @@ async fn normal_mode_final_answer_does_not_rescan_after_verification() -> Result
         .run(&session, &t, None, &CancellationToken::new(), &mut |_| {})
         .await?;
     assert_eq!(out.status, Status::Complete);
-    assert_eq!(*t.digests.lock().unwrap(), 2);
+    assert_eq!(*t.digests.lock().unwrap(), 3);
     assert_eq!(*t.calls.lock().unwrap(), ["bash"]);
     Ok(())
 }
@@ -671,7 +675,7 @@ async fn alternating_edits_block_before_execution_and_escalate() -> Result<()> {
         false,
     )?;
     let (agent, _, mut history) = setup(&[
-        "editA", "editB", "editA", "editB", "editA", "editB", "editA", "done",
+        "read", "editA", "editB", "editA", "editB", "editA", "editB", "editA", "done",
     ]);
     history.require_verification = false;
     let state = tempfile::tempdir()?;
@@ -729,7 +733,7 @@ async fn failed_edit_is_refused_before_second_execution() -> Result<()> {
         &Catalog::default(),
         false,
     )?;
-    let (agent, _, mut history) = setup(&["editMissing", "editMissing", "done"]);
+    let (agent, _, mut history) = setup(&["read", "editMissing", "editMissing", "done"]);
     history.require_verification = false;
     let state = tempfile::tempdir()?;
     let session = Session::new(history, state.path())?;
@@ -780,7 +784,7 @@ async fn failed_edit_preserves_verification_and_completes_without_recheck() -> R
 #[tokio::test]
 async fn successful_edit_requires_reverification() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (agent, tools, history) = setup(&["checkfile", "editA", "done", "checkfile", "done"]);
+    let (agent, tools, history) = setup(&["verify", "editA", "done", "verify", "done"]);
     let session = Session::new(history, dir.path())?;
     let out = agent
         .run(

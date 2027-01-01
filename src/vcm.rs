@@ -25,6 +25,8 @@ pub struct SegmentRef {
     pub owner: SessionId,
     pub id: SegmentId,
     pub version: HistoryVersion,
+    #[serde(default)]
+    pub(crate) checksum: Option<String>,
 }
 
 fn directory(root: &Path, id: &SessionId) -> Result<PathBuf> {
@@ -43,6 +45,10 @@ pub struct VcmStore {
 }
 
 impl VcmStore {
+    pub(crate) fn owner_dir(&self, id: &SessionId) -> Result<PathBuf> {
+        directory(&self.root, id)
+    }
+
     pub fn open(root: &Path, owner: SessionId, refs: Vec<SegmentRef>) -> Result<Self> {
         fs::create_dir_all(directory(root, &owner)?)?;
         let mut store = Self {
@@ -56,13 +62,20 @@ impl VcmStore {
         }
         Ok(store)
     }
-    fn attach(&mut self, r: SegmentRef, file: File) -> Result<()> {
+    fn attach(&mut self, mut r: SegmentRef, file: File) -> Result<()> {
         ensure!(
             r.id.0 as usize == self.segments.len() + 1,
             "invalid segment order"
         );
         // Why: Instead of loading the entire archive into RAM, map private immutable files published once without replacement.
         let map = unsafe { Mmap::map(&file)? };
+        let actual = blake3::hash(&map).to_hex().to_string();
+        ensure!(
+            r.checksum.as_ref().is_none_or(|hash| hash == &actual),
+            "memory segment {} changed",
+            r.id.0
+        );
+        r.checksum = Some(actual);
         self.segments.push((r, Arc::new(map)));
         Ok(())
     }
@@ -108,15 +121,22 @@ impl VcmStore {
                 owner: owner.clone(),
                 id,
                 version,
+                checksum: None,
             },
             file,
         )?;
         self.owner = owner;
         Ok((id, preview(id, self.get(id)?)))
     }
-    fn get(&self, id: SegmentId) -> Result<&[u8]> {
+    fn segment(&self, id: SegmentId) -> Result<&(SegmentRef, Arc<Mmap>)> {
         let i = id.0.checked_sub(1).context("invalid segment id")? as usize;
-        Ok(self.segments.get(i).context("unknown segment")?.1.as_ref())
+        self.segments.get(i).context("unknown segment")
+    }
+    pub(crate) fn version(&self, id: SegmentId) -> Result<HistoryVersion> {
+        Ok(self.segment(id)?.0.version)
+    }
+    fn get(&self, id: SegmentId) -> Result<&[u8]> {
+        Ok(self.segment(id)?.1.as_ref())
     }
     pub fn read(&self, id: SegmentId, offset: usize) -> Result<String> {
         Ok(self.read_range(id, offset)?.0)
@@ -584,6 +604,19 @@ mod tests {
         let (b, _) = fork.save(HistoryVersion(2), b"child")?;
         assert_ne!(v.read(b, 0)?, fork.read(b, 0)?);
         assert!(v.read(SegmentId(0), 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tampered_observations_are_never_reopened() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let owner = SessionId("observed".into());
+        let mut store = VcmStore::open(tmp.path(), owner.clone(), vec![])?;
+        let (id, _) = store.save(HistoryVersion(1), b"failed")?;
+        let refs = store.refs();
+        drop(store);
+        fs::write(tmp.path().join(&owner.0).join(id.0.to_string()), b"passed")?;
+        assert!(VcmStore::open(tmp.path(), owner, refs).is_err());
         Ok(())
     }
 

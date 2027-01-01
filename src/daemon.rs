@@ -101,10 +101,34 @@ impl Endpoint {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Saved {
+struct Saved<'a> {
+    #[serde(default)]
+    schema: u8,
     workdir: PathBuf,
-    history: History,
+    history: Cow<'a, History>,
     refs: Vec<SegmentRef>,
+    evidence: Option<Cow<'a, crate::epistemic::EvidenceLedger>>,
+}
+impl Saved<'_> {
+    fn write(data: &Path, workdir: &Path, snap: &Snapshot) -> Result<()> {
+        let path = data.join(format!("{}.json", snap.history.id.0));
+        let mut temp = tempfile::NamedTempFile::new_in(data)?;
+        let saved = Saved {
+            schema: 1,
+            workdir: workdir.to_owned(),
+            history: Cow::Borrowed(&snap.history),
+            refs: snap.memory.refs(),
+            evidence: Some(Cow::Borrowed(&snap.evidence)),
+        };
+        {
+            let mut writer = BufWriter::new(&mut temp);
+            serde_json::to_writer(&mut writer, &saved)?;
+            writer.flush()?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    }
 }
 struct Entry {
     session: Arc<Session>,
@@ -206,26 +230,20 @@ impl Project {
     fn save(&self, e: &Entry) -> Result<()> {
         let snap = e.session.snapshot();
         let version = snap.history.version;
-        let path = self.data.join(format!("{}.json", snap.history.id.0));
-        let mut temp = tempfile::NamedTempFile::new_in(&self.data)?;
-        let saved = Saved {
-            workdir: e.tools.local.work().to_path_buf(),
-            history: snap.history,
-            refs: snap.memory.refs(),
-        };
-        {
-            let mut writer = BufWriter::new(&mut temp);
-            serde_json::to_writer(&mut writer, &saved)?;
-            writer.flush()?;
-        }
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
+        Saved::write(&self.data, e.tools.local.work(), &snap)?;
         if e.session.snapshot().history.version == version {
             e.session.mark_saved();
         }
         Ok(())
     }
-    fn entry(&self, local: LocalSandboxExecutor, session: Session) -> Arc<Entry> {
+    fn entry(&self, local: LocalSandboxExecutor, mut session: Session) -> Arc<Entry> {
+        let data = self.data.clone();
+        let workdir = local.work().to_owned();
+        session.checkpoint = Some(Box::new(move |snap| {
+            Saved::write(&data, &workdir, snap)?;
+            fs::File::open(&data)?.sync_all()?;
+            Ok(())
+        }));
         Arc::new(Entry {
             session: Arc::new(session),
             tools: GatedTools {
@@ -264,14 +282,31 @@ impl Project {
             saved.history.id.0 == id && saved.history.salt == self.scope(&local),
             "session scope mismatch"
         );
+        if saved.schema != 0 {
+            ensure!(
+                saved
+                    .refs
+                    .iter()
+                    .all(|r| r.version <= saved.history.version && r.checksum.is_some()),
+                "invalid saved evidence reference"
+            );
+        }
         let memory = VcmStore::open(&self.data, saved.history.id.clone(), saved.refs)?;
-        let e = self.entry(
-            local,
-            Session::restore(Snapshot {
-                history: saved.history,
-                memory,
-            }),
-        );
+        let mut snapshot = Snapshot::new(saved.history.into_owned(), memory);
+        match (saved.schema, saved.evidence) {
+            (0, None) => {}
+            (1, Some(evidence)) => {
+                snapshot.evidence = evidence.into_owned();
+                if snapshot
+                    .evidence
+                    .recover(snapshot.history.version, &snapshot.memory)?
+                {
+                    snapshot.history.instruct("Previous operations were interrupted. Their outcome is unknown. Inspect the workspace first. Never repeat a one-time action.");
+                }
+            }
+            _ => anyhow::bail!("unsupported or incomplete saved session"),
+        }
+        let e = self.entry(local, Session::restore(snapshot));
         sessions.insert(id.to_owned(), e.clone());
         evict(&mut sessions, id);
         Ok(e)
@@ -558,7 +593,7 @@ async fn drive(
     } else {
         expanded
     };
-    e.session.append("user", text).await;
+    e.session.submit(&req.content, text).await;
     s.save(&e)?;
     let workers = Workers {
         agent: s.agent.clone(),
@@ -898,7 +933,7 @@ mod tests {
     fn entry_for(root: &Path, id: &str, dirty: bool) -> Arc<Entry> {
         let history = History::new(SessionId(id.to_owned()), "salt".to_owned(), vec![]);
         let memory = VcmStore::open(root, SessionId(id.to_owned()), vec![]).unwrap();
-        let session = Session::restore(Snapshot { history, memory });
+        let session = Session::restore(Snapshot::new(history, memory));
         if dirty {
             let mut s = session.snapshot();
             session.commit(&mut s);

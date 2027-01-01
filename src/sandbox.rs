@@ -313,7 +313,7 @@ impl LocalSandboxExecutor {
     }
 
     fn prepare(&self, home: &Path, name: &str, args: &Value) -> Result<Access<'_>> {
-        let digest = name == "_digest";
+        let digest = matches!(name, "_digest" | "_nonempty");
         let mut access = Access {
             path: PATH.into(),
             read_only: self.read_only || digest,
@@ -518,6 +518,17 @@ impl LocalSandboxExecutor {
     }
 
     pub(crate) async fn run(&self, name: &str, args: &Value) -> Result<ToolOutput> {
+        self.run_guarded(name, args, None)
+            .await?
+            .context("unexpected reservation")
+    }
+
+    async fn run_guarded(
+        &self,
+        name: &str,
+        args: &Value,
+        once: Option<&crate::epistemic::OneShotLedger>,
+    ) -> Result<Option<ToolOutput>> {
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
         // Why: Keep dot-prefixed temporary files out of the home root, where allowed() treats them as private workspaces.
@@ -525,7 +536,7 @@ impl LocalSandboxExecutor {
         fs::create_dir(&tmpdir)?;
         let access = match self.prepare(&home, name, args) {
             Ok(access) => access,
-            Err(error) => return Ok(ToolOutput::failure(format!("{error:#}"))),
+            Err(error) => return Ok(Some(ToolOutput::failure(format!("{error:#}")))),
         };
         let mut input = tempfile::tempfile()?;
         let request = match &access.git {
@@ -557,13 +568,25 @@ impl LocalSandboxExecutor {
         {
             child.env("CARGO_HOME", dir.path());
         }
+        if let Some(once) = once
+            && !once.admit()?
+        {
+            return Ok(None);
+        }
         let mut child = child.spawn().context("cannot start sandbox")?;
         let group = Group {
             pid: child.id().context("missing sandbox pid")? as i32,
             #[cfg(target_os = "macos")]
             scan_descendants: !matches!(
                 name,
-                "read" | "edit" | "write" | "ls" | "todolist" | "_digest" | "_project_skills"
+                "read"
+                    | "edit"
+                    | "write"
+                    | "ls"
+                    | "todolist"
+                    | "_digest"
+                    | "_nonempty"
+                    | "_project_skills"
             ),
         };
         // Why: The boxed tool stops at the limit itself; the extra seconds let it write its partial output.
@@ -579,9 +602,10 @@ impl LocalSandboxExecutor {
                 stdout: String::new(),
                 stderr: "command timed out".into(),
                 read_only: false,
+                revision: None,
             });
             output.read_only = access.read_only;
-            return Ok(output);
+            return Ok(Some(output));
         };
         let status = status?;
         // Why: The worker itself exits with 0 or 1. A signal, which bwrap reports as 128+n, means the command killed it.
@@ -589,14 +613,15 @@ impl LocalSandboxExecutor {
             .map(|signal| 128 + signal)
             .or(status.code().filter(|code| *code > 128));
         if let Some(code) = killed {
-            return Ok(ToolOutput {
+            return Ok(Some(ToolOutput {
                 code,
                 stdout: String::new(),
                 stderr:
                     "the command terminated its own execution environment before producing output"
                         .into(),
                 read_only: access.read_only,
-            });
+                revision: None,
+            }));
         }
         ensure!(
             status.success(),
@@ -609,7 +634,7 @@ impl LocalSandboxExecutor {
         }
         let mut output: ToolOutput = serde_json::from_slice(&captured(out, CAP * 6)?)?;
         output.read_only = access.read_only;
-        Ok(output)
+        Ok(Some(output))
     }
 }
 
@@ -661,6 +686,15 @@ impl Drop for Group {
 }
 
 impl ToolExecutor for LocalSandboxExecutor {
+    async fn execute_bash(
+        &self,
+        args: &Value,
+        once: &crate::epistemic::OneShotLedger,
+    ) -> Result<Option<ToolOutput>> {
+        let _guard = self.gate.lock().await;
+        self.run_guarded("bash", args, Some(once)).await
+    }
+
     async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         if matches!(name, "write" | "edit" | "bash") {
             let _guard = self.gate.lock().await;

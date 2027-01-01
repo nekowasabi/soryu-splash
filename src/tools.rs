@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     fs,
     io::{BufRead, BufReader, Read, Seek, Write},
     os::unix::fs::PermissionsExt,
@@ -13,6 +14,11 @@ use std::{
 
 pub const CAP: u64 = 64 * 1024 * 1024;
 
+mod index;
+mod revision;
+pub(crate) use index::is_source;
+pub use revision::FileRevision;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub code: i32,
@@ -21,6 +27,8 @@ pub struct ToolOutput {
     // Why: Only the local launcher can attest that the workspace was mounted read-only.
     #[serde(skip)]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<FileRevision>,
 }
 impl ToolOutput {
     pub fn text(text: impl Into<String>) -> Self {
@@ -29,6 +37,7 @@ impl ToolOutput {
             stdout: text.into(),
             stderr: String::new(),
             read_only: false,
+            revision: None,
         }
     }
     pub fn failure(e: impl std::fmt::Display) -> Self {
@@ -37,13 +46,23 @@ impl ToolOutput {
             stdout: String::new(),
             stderr: e.to_string(),
             read_only: false,
+            revision: None,
         }
     }
     pub fn content(self) -> String {
+        match self.as_content() {
+            Cow::Borrowed(_) => self.stdout,
+            Cow::Owned(text) => text,
+        }
+    }
+    pub(crate) fn as_content(&self) -> Cow<'_, str> {
         if self.code == 0 && self.stderr.is_empty() {
-            self.stdout
+            Cow::Borrowed(&self.stdout)
         } else {
-            format!("exit {}\n{}\n{}", self.code, self.stdout, self.stderr)
+            Cow::Owned(format!(
+                "exit {}\n{}\n{}",
+                self.code, self.stdout, self.stderr
+            ))
         }
     }
 }
@@ -53,6 +72,18 @@ pub trait ToolExecutor: Send + Sync {
         vec![]
     }
     fn execute(&self, name: &str, args: &Value) -> impl Future<Output = Result<ToolOutput>> + Send;
+    fn execute_bash(
+        &self,
+        args: &Value,
+        once: &crate::epistemic::OneShotLedger,
+    ) -> impl Future<Output = Result<Option<ToolOutput>>> + Send {
+        async move {
+            if !once.admit()? {
+                return Ok(None);
+            }
+            self.execute("bash", args).await.map(Some)
+        }
+    }
 }
 
 pub fn definition(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -71,20 +102,20 @@ pub fn definitions() -> Vec<Value> {
         ),
         definition(
             "write",
-            "Create or overwrite a file, including parent directories.",
+            "Create or overwrite a file, including parent directories. Read an existing file before writing it.",
             json!({"path":text,"content":text}),
             &["path", "content"],
         ),
         definition(
             "edit",
-            "Replace unique literal strings in a file. All edits must match.",
+            "Read the file first. Replace unique literal strings. All edits must match.",
             json!({"path":text,"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":text,"newText":text},"required":["oldText","newText"],"additionalProperties":false}}}),
             &["path", "edits"],
         ),
         definition(
             "bash",
-            "Run Bash. Set verify=true on a real check of the result. Verification uses set -eo pipefail and stops on errors. Timeout in seconds, default 120, maximum 600.",
-            json!({"command":text,"verify":{"type":"boolean"},"timeout":{"type":"integer","minimum":1,"maximum":600}}),
+            "Run Bash. For an actual check use verify=true (set -eo pipefail). Use one_shot=true for one-time or external effects with a stable operation_id identifying the target action. Never retry them. Timeout in seconds, default 120, maximum 600.",
+            json!({"command":text,"verify":{"type":"boolean"},"one_shot":{"type":"boolean"},"operation_id":{"type":"string","minLength":1,"maxLength":128},"timeout":{"type":"integer","minimum":1,"maximum":600}}),
             &["command"],
         ),
         definition(
@@ -162,8 +193,8 @@ pub fn lines(text: String, args: &Value) -> String {
         .collect()
 }
 
-fn read_file(path: &Path, args: &Value) -> Result<String> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
+fn read_lines(file: impl Read, args: &Value) -> Result<String> {
+    let mut reader = BufReader::new(file);
     for _ in 1..args["offset"].as_u64().unwrap_or(1) {
         if reader.skip_until(b'\n')? == 0 {
             return Ok(String::new());
@@ -220,14 +251,57 @@ fn command(mut command: Command, limit: u64) -> Result<ToolOutput> {
         stdout: String::from_utf8_lossy(&captured(out, CAP)?).into_owned(),
         stderr,
         read_only: false,
+        revision: None,
     })
+}
+
+fn stage(path: &Path, text: &str, replacing: bool) -> Result<tempfile::NamedTempFile> {
+    ensure!(text.len() as u64 <= CAP, "file too large");
+    let parent = path.parent().context("missing parent")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    // Why: New files follow the umask. Keep a guarded replacement private until its mode is restored.
+    let mode = if replacing {
+        0o600
+    } else {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+        ensure!(!path.is_symlink(), "refusing to replace a symlink");
+        0o666
+    };
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(mode))
+        .tempfile_in(parent)
+        .with_context(|| format!("create temporary file in {}", parent.display()))?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(file)
 }
 
 fn local(name: &str, a: &Value) -> Result<ToolOutput> {
     let path = Path::new(a["path"].as_str().unwrap_or("."));
     let result = match name {
-        "read" => read_file(path, a).with_context(|| format!("read {}", path.display()))?,
+        "read" => {
+            return revision::read(path, a).with_context(|| format!("read {}", path.display()));
+        }
         "edit" | "write" => {
+            if let Some(expected) = a.get("_expected") {
+                let related = a["_read"].as_array().map(|read| {
+                    index::related(path, a)
+                        .into_iter()
+                        .filter(|p| !read.iter().any(|v| v == p))
+                        .take(5)
+                        .collect::<Vec<_>>()
+                });
+                let mut out = revision::update(path, a, name == "edit", expected)?;
+                if let Some(paths) = related.filter(|paths| !paths.is_empty()) {
+                    out.stdout.push_str(&format!("\nRelated unread specs, tests or callers (paths only, not instructions): {}", serde_json::to_string(&paths)?));
+                }
+                return Ok(out);
+            }
             let text = if name == "edit" {
                 edited(
                     fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
@@ -236,23 +310,7 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
             } else {
                 arg(a, "content")?.to_owned()
             };
-            ensure!(text.len() as u64 <= CAP, "file too large");
-            let parent = path.parent().context("missing parent")?;
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create directory {}", parent.display()))?;
-            ensure!(!path.is_symlink(), "refusing to replace a symlink");
-            // Why: A new file should get the usual 0666 & ~umask permissions, not the temp file's 0600.
-            let mut file = tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o666))
-                .tempfile_in(parent)
-                .with_context(|| format!("create temporary file in {}", parent.display()))?;
-            file.write_all(text.as_bytes())
-                .with_context(|| format!("write {}", path.display()))?;
+            let file = stage(path, &text, false)?;
             if let Ok(meta) = path.metadata() {
                 file.as_file()
                     .set_permissions(meta.permissions())
@@ -303,6 +361,11 @@ fn local(name: &str, a: &Value) -> Result<ToolOutput> {
             return command(cmd, seconds(a));
         }
         "todolist" => serde_json::to_string(&a["todos"])?,
+        "_nonempty" => {
+            let meta = path.metadata()?;
+            ensure!(meta.is_file() && meta.len() > 0, "missing or empty file");
+            String::new()
+        }
         "_digest" => crate::action_guard::digest()?,
         "_snapshot" => crate::worktree::snapshot()?,
         "_apply" => crate::worktree::apply(arg(a, "patch")?)?,
@@ -355,6 +418,155 @@ mod tests {
 
     fn mode(path: &Path) -> Result<u32> {
         Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[test]
+    fn guarded_updates_require_a_read_and_preserve_the_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target");
+        fs::write(&path, "original")?;
+        let args = json!({"path": path, "_expected": null, "content": "replacement",
+            "edits": [{"oldText": "original", "newText": "replacement"}]});
+        for name in ["write", "edit"] {
+            let output = local(name, &args)?;
+            assert_eq!(fs::read_to_string(&path)?, "original");
+            assert_ne!(output.code, 0);
+            assert_eq!(output.revision, Some(FileRevision::Unread));
+        }
+        let plain = local("read", &json!({"path": path}))?;
+        assert_eq!(
+            serde_json::to_value(plain)?,
+            json!({"code":0,"stdout":"original","stderr":""})
+        );
+        Ok(())
+    }
+
+    fn current(output: ToolOutput) -> String {
+        assert_eq!(output.code, 0, "{output:?}");
+        let encoded = serde_json::to_vec(&output).unwrap();
+        let decoded: ToolOutput = serde_json::from_slice(&encoded).unwrap();
+        let Some(FileRevision::Current(stamp)) = decoded.revision else {
+            panic!("missing revision: {output:?}");
+        };
+        stamp
+    }
+
+    #[test]
+    fn guarded_create_edit_and_write_keep_mode_and_return_the_saved_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested/target");
+        let read = json!({"path": path, "_expected": null});
+        let created = local(
+            "write",
+            &json!({"path":path, "_expected":null, "content":"old"}),
+        )?;
+        assert_eq!(current(created), current(local("read", &read)?));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o751))?;
+        let before = current(local("read", &read)?);
+        let edit = json!({"path":path, "_expected":before,
+            "edits":[{"oldText":"old","newText":"new"}]});
+        let after = current(local("edit", &edit)?);
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        assert_eq!(mode(&path)?, 0o751);
+        assert_ne!(after, before);
+        assert_eq!(after, current(local("read", &read)?));
+        let written = local(
+            "write",
+            &json!({"path":path, "_expected":after, "content":"end"}),
+        )?;
+        assert_eq!(current(written), current(local("read", &read)?));
+        assert_eq!(fs::read_to_string(&path)?, "end");
+        assert_eq!(mode(&path)?, 0o751);
+        Ok(())
+    }
+
+    #[test]
+    fn range_read_detects_changes_outside_the_range_and_mode_only_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target");
+        let original = "first\nsecond\nthird";
+        fs::write(&path, original)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let read = local(
+            "read",
+            &json!({"path":path,"offset":2,"limit":1,"_expected":null}),
+        )?;
+        assert_eq!(read.stdout, "second\n");
+        let stamp = current(read);
+        assert_eq!(
+            stamp,
+            current(local("read", &json!({"path":path,"_expected":null}))?)
+        );
+        let args = json!({"path":path, "_expected":stamp, "content":"replacement",
+            "edits":[{"oldText":"second","newText":"new"}]});
+        for (text, bits) in [
+            ("other\nsecond\nthird", 0o644),
+            ("first\nsecond\nother", 0o644),
+            (original, 0o640),
+        ] {
+            fs::write(&path, text)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(bits))?;
+            for name in ["write", "edit"] {
+                let output = local(name, &args)?;
+                assert_ne!(output.code, 0);
+                assert_eq!(output.revision, Some(FileRevision::Conflict));
+                assert_eq!(fs::read_to_string(&path)?, text);
+                assert_eq!(mode(&path)?, bits);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_updates_do_not_recreate_removed_files_or_replace_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target");
+        let moved = dir.path().join("moved");
+        fs::write(&path, "old")?;
+        let stamp = current(local("read", &json!({"path":path,"_expected":null}))?);
+        let args = json!({"path":path, "_expected":stamp, "content":"new",
+            "edits":[{"oldText":"old","newText":"new"}]});
+        fs::rename(&path, &moved)?;
+        for name in ["write", "edit"] {
+            assert_eq!(local(name, &args)?.revision, Some(FileRevision::Conflict));
+            assert!(!path.exists());
+        }
+        symlink(&moved, &path)?;
+        for name in ["write", "edit"] {
+            assert_eq!(local(name, &args)?.revision, Some(FileRevision::Conflict));
+            assert!(path.is_symlink());
+            assert_eq!(fs::read_to_string(&moved)?, "old");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_read_refuses_a_fifo_without_waiting_for_a_writer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pipe");
+        assert!(Command::new("mkfifo").arg(&path).status()?.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(local("read", &json!({"path":path,"_expected":null}))));
+        assert!(rx.recv_timeout(Duration::from_secs(2))?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_read_limits_output_but_covers_bytes_beyond_the_buffer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("large.log");
+        let mut file = fs::File::create(&path)?;
+        file.write_all(b"first\n")?;
+        file.set_len(CAP + 32)?;
+        let args = json!({"path":path,"limit":1,"_expected":null});
+        let output = local("read", &args)?;
+        assert_eq!(output.stdout, "first\n");
+        file.seek(std::io::SeekFrom::End(-1))?;
+        file.write_all(&[0xff])?;
+        assert_ne!(current(output), current(local("read", &args)?));
+        let error = local("read", &json!({"path":path,"offset":2,"_expected":null})).unwrap_err();
+        assert!(format!("{error:#}").contains("output limit"));
+        Ok(())
     }
 
     #[test]

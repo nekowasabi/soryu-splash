@@ -160,11 +160,12 @@ impl Fixture {
                 serde_json::Value::Object(map).to_string()
             }else if last.ends_with("show input"){last.to_owned()}
             else{format!("history {}",body["messages"].as_array().unwrap().len())};
-            let command=last.split_once("run bash: ").map(|(_,cmd)|cmd)
-                .or_else(||last.contains("require approval").then_some("touch unexpected"));
+            let one_shot=last.split_once("once bash: ").map(|(_,cmd)|cmd);
+            let command=one_shot.or_else(||last.split_once("run bash: ").map(|(_,cmd)|cmd))
+                .or_else(||last.contains("require approval").then_some("touch unexpected && test -f unexpected"));
             let tool=command.is_some();
             let delta=if let Some(command)=command{
-                json!({"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"bash","arguments":json!({"command":command,"verify":true}).to_string()}}]})
+                json!({"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"bash","arguments":json!({"command":command,"verify":true,"one_shot":one_shot.is_some() || last.contains("require approval")}).to_string()}}]})
             }else{json!({"content":text})};
             let chunk=json!({"choices":[{"delta":delta}]});
             let finish=json!({"choices":[{"delta":{},"finish_reason":if tool{"tool_calls"}else{"stop"}}],"timings":{"prompt_ms":1,"predicted_ms":5}});
@@ -1043,6 +1044,11 @@ echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'
         .await?;
     assert!(retry.status.success());
     assert!(f.work.join("unexpected").exists());
+    let duplicate = f
+        .client(&["--resume", &id, "-p", "require approval"])
+        .await?;
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert!(String::from_utf8(duplicate.stdout)?.contains("One-shot"));
     Ok(())
 }
 
@@ -1364,3 +1370,97 @@ mod sampling;
 
 #[path = "cutover/gpu_wait.rs"]
 mod gpu_wait;
+
+fn saved_session(f: &Fixture, id: &str) -> Result<PathBuf> {
+    fs::read_dir(&f.state)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join(format!("{id}.json")))
+        .find(|p| p.is_file())
+        .context("missing saved session")
+}
+
+#[tokio::test]
+async fn interrupted_one_shot_is_not_dispatched_again_on_resume() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.socket = f.state.join("api.sock");
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    let cmd = "echo run >> receipts; sleep 3";
+    let mut cli = tokio::process::Command::from(f.command())
+        .args(["--session-id", &id, "-p", &format!("once bash: {cmd}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let receipts = f.work.join("receipts");
+    timeout(Duration::from_secs(8), async {
+        while fs::read_to_string(&receipts).as_deref().ok() != Some("run\n") {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    f.server.as_mut().unwrap().kill()?;
+    f.server.take().unwrap().wait()?;
+    timeout(Duration::from_secs(8), cli.wait()).await??;
+    let data: Value = serde_json::from_slice(&fs::read(saved_session(&f, &id)?)?)?;
+    assert!(
+        data["evidence"]["pending"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+    );
+    f.start().await?;
+    timeout(Duration::from_secs(8), async {
+        while tokio::net::UnixStream::connect(&f.socket).await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let retry = f
+        .client(&["--resume", &id, "-p", &format!("run bash: {cmd}")])
+        .await?;
+    assert_eq!(retry.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(receipts)?, "run\n");
+    assert!(String::from_utf8(retry.stdout)?.contains("One-shot"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_sessions_resume_but_missing_new_evidence_is_not_treated_as_legacy() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.upstream()?;
+    f.start().await?;
+    let id = Uuid::new_v4().to_string();
+    assert!(
+        f.client(&["--session-id", &id, "-p", "run bash: test 7 -eq 7"])
+            .await?
+            .status
+            .success()
+    );
+    f.stop();
+    let path = saved_session(&f, &id)?;
+    let mut data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let obj = data.as_object_mut().unwrap();
+    obj.remove("evidence");
+    fs::write(&path, serde_json::to_vec(obj)?)?;
+    f.start().await?;
+    assert!(
+        !f.client(&["--resume", &id, "-p", "hello"])
+            .await?
+            .status
+            .success()
+    );
+    f.stop();
+    obj.remove("schema");
+    fs::write(&path, serde_json::to_vec(obj)?)?;
+    f.start().await?;
+    assert!(
+        f.client(&["--resume", &id, "-p", "hello"])
+            .await?
+            .status
+            .success()
+    );
+    let data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(data["evidence"]["checks"].as_object().unwrap().is_empty());
+    Ok(())
+}

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{env, fs, io::ErrorKind, path::Path};
 
 #[derive(Deserialize)]
@@ -89,6 +89,34 @@ impl Config {
         }
         Ok(None)
     }
+}
+
+pub(crate) fn git_commit(line: &str) -> bool {
+    shlex::split(line).is_some_and(|argv| matches!(argv.as_slice(), [git, sub, ..] if git == "git" && sub == "commit" && git_write(&argv[1..])))
+}
+
+pub(crate) fn nonempty_target(command: &str) -> Option<String> {
+    let (steps, literal) = commands(command, ";&|\n");
+    if !literal
+        || steps
+            .iter()
+            .any(|s| matches!(s.split_whitespace().next(), Some("cd" | "pushd" | "popd")))
+    {
+        return None;
+    }
+    let mut target = None;
+    for step in steps {
+        let words = shlex::split(step)?;
+        if let [test, flag, path] = words.as_slice()
+            && test == "test"
+        {
+            if flag != "-s" || target.is_some() {
+                return None;
+            }
+            target = Some(path.clone());
+        }
+    }
+    target
 }
 
 fn git_write(args: &[String]) -> bool {
@@ -198,7 +226,190 @@ fn git_inspection(mut args: &[String]) -> Option<GitInspection> {
     None
 }
 
-pub(crate) fn has_check(line: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CheckStrength {
+    DisplayOnly,
+    Existence,
+    Syntax,
+    Assertion,
+    Behavioral,
+    Unknown,
+}
+
+fn python_assertion(source: &str, subjects: &mut Vec<String>) -> CheckStrength {
+    let mut strength = CheckStrength::Unknown;
+    // Why: An indented assert or a one-line suite may never execute.
+    for line in commands(source, "\n").0 {
+        let code = commands(line, "#").0[0];
+        if code.contains("exit(") || code.contains("quit(") {
+            return CheckStrength::Unknown;
+        }
+        let first = code.split([' ', '\t', '(', ':']).next().unwrap_or_default();
+        if first.is_empty()
+            || [
+                "if", "elif", "else", "while", "for", "try", "except", "finally", "with", "def",
+                "class", "async",
+            ]
+            .contains(&first)
+        {
+            continue;
+        }
+        for stmt in commands(code, ";").0 {
+            let stmt = stmt.trim_start();
+            if let Some(expr) = stmt
+                .strip_prefix("assert ")
+                .or_else(|| stmt.strip_prefix("assert("))
+            {
+                let expr = expr.trim_start_matches(['(', ' ']);
+                let name = expr
+                    .strip_prefix("not ")
+                    .unwrap_or(expr)
+                    .trim_start_matches(['(', ' '])
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default();
+                if name.starts_with(char::is_alphabetic)
+                    && !matches!(name, "True" | "False" | "None")
+                {
+                    let target = expr.split_once("==").map_or(expr, |(left, _)| left).trim();
+                    if [
+                        ".exists(",
+                        ".is_file(",
+                        ".is_dir(",
+                        ".isfile(",
+                        ".isdir(",
+                        ".st_size",
+                        ".getsize(",
+                    ]
+                    .iter()
+                    .any(|op| target.contains(op))
+                    {
+                        if strength != CheckStrength::Behavioral {
+                            strength = CheckStrength::Existence;
+                        }
+                    } else {
+                        strength = CheckStrength::Behavioral;
+                        subjects.push(format!("assert {}", expr.trim()));
+                    }
+                }
+            }
+        }
+    }
+    strength
+}
+
+fn classify_command(name: &str, args: &[String], subjects: &mut Vec<String>) -> CheckStrength {
+    use CheckStrength::*;
+    let first = args.first().map_or("", String::as_str);
+    let has = |flags: &[&str]| args.iter().any(|arg| flags.contains(&arg.as_str()));
+    match (name, first) {
+        (
+            ":" | "true" | "false" | "echo" | "printf" | "pwd" | "cd" | "set" | "ls" | "cat"
+            | "head" | "tail" | "wc" | "sed",
+            _,
+        ) => DisplayOnly,
+        ("git", _) => match git_inspection(args) {
+            Some(GitInspection::Display) => DisplayOnly,
+            Some(GitInspection::Check) => Assertion,
+            None => Unknown,
+        },
+        ("test", _) if args.len() < 2 => Unknown,
+        ("[" | "[[", _) if args.len() < 3 => Unknown,
+        ("test" | "[" | "[[", "-s" | "-e" | "-d" | "-f" | "-L") => Existence,
+        ("test" | "[" | "[[", _) => Assertion,
+        ("rg", _) if has(&["--files", "--type-list"]) => DisplayOnly,
+        _ if has(&["--help", "--version"]) => DisplayOnly,
+        ("grep" | "rg" | "diff" | "cmp", _) if !args.is_empty() => Assertion,
+        _ if has(&["-h", "--list", "--collect-only", "--co", "--dry-run"]) => DisplayOnly,
+        ("cargo", "test") if has(&["--no-run"]) => Syntax,
+        ("go", "test") if has(&["-c"]) => Syntax,
+        ("go", "test") if has(&["-list", "-n"]) => DisplayOnly,
+        ("cargo", "check" | "build") | ("sh" | "bash", "-n") => Syntax,
+        ("cargo" | "go" | "npm", "test") | ("pytest", _) => Behavioral,
+        ("python" | "python3", "-m") => match args.get(1).map(String::as_str) {
+            Some("pytest" | "unittest") => Behavioral,
+            Some("py_compile" | "compileall") => Syntax,
+            _ => Unknown,
+        },
+        ("python" | "python3", "-c") if args.len() == 2 => python_assertion(&args[1], subjects),
+        _ => Unknown,
+    }
+}
+
+fn python_heredoc(line: &str) -> Option<String> {
+    let (cmd, body) = line.split_once("<<")?;
+    let (tag, body) = body.split_once('\n')?;
+    let cmd = cmd.trim_end().strip_suffix(" -").unwrap_or(cmd.trim_end());
+    let prefix = cmd
+        .strip_suffix("python3")
+        .or_else(|| cmd.strip_suffix("python"))?;
+    if !prefix.is_empty()
+        && !prefix
+            .trim_end_matches([' ', '\t'])
+            .ends_with([';', '&', '|', '\n'])
+    {
+        return None;
+    }
+    let (source, end) = body.rsplit_once('\n')?;
+    if !(tag.trim().trim_matches(['\'', '"']) == end
+        && !end.is_empty()
+        && end.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !source.lines().any(|l| l == end))
+    {
+        return None;
+    }
+    Some(format!("{cmd} -c {}", shlex::try_quote(source).ok()?))
+}
+
+pub(crate) struct BashCheck {
+    pub strength: CheckStrength,
+    pub subjects: Vec<String>,
+}
+
+pub(crate) fn classify_bash(line: &str) -> BashCheck {
+    let mut subjects = Vec::new();
+    let strength = classify_steps(line, &mut subjects);
+    if subjects.is_empty()
+        || !matches!(
+            strength,
+            CheckStrength::Behavioral | CheckStrength::Assertion
+        )
+    {
+        subjects = vec![line.trim().to_owned()];
+    }
+    BashCheck { strength, subjects }
+}
+
+fn recheck_subject(name: &str, words: &[String]) -> Result<String> {
+    let runner = matches!(name, "pytest" | "cargo" | "python" | "python3");
+    let mut flags = runner;
+    let parts = words.iter().map(String::as_str).filter(|word| {
+        if *word == "--" {
+            flags = false;
+        }
+        !(flags && matches!(*word, "-v" | "-q" | "--verbose" | "--quiet" | "2>"))
+    });
+    Ok(shlex::try_join(parts)?)
+}
+
+fn classify_steps(line: &str, subjects: &mut Vec<String>) -> CheckStrength {
+    use CheckStrength::*;
+    let line = line.trim();
+    let normalized;
+    let line = if line.contains("<<") {
+        let Some(script) = python_heredoc(line) else {
+            return Unknown;
+        };
+        normalized = script;
+        normalized.as_str()
+    } else {
+        line
+    };
+    if commands(line, "#(){}").0.len() != 1 {
+        return Unknown;
+    }
+    let mut strongest = DisplayOnly;
+    let mut cwd = String::new();
     let is_nonzero_exit = |part: &str| -> bool {
         match shlex::split(part).as_deref() {
             Some([cmd, arg]) if matches!(cmd.as_str(), "exit" | "return") => {
@@ -223,22 +434,37 @@ pub(crate) fn has_check(line: &str) -> bool {
             owned.push_str(next);
         }
         let or_parts = commands(&step, "|").0;
+        let and_parts = commands(&step, "&").0;
         let blocked = (or_parts.contains(&"")
-            && !matches!(or_parts.as_slice(), [_, "", right] if is_nonzero_exit(right)))
-            || (steps.peek().is_some() && commands(&step, "&").0.contains(&""));
+            && !matches!(or_parts.as_slice(), [left @ .., "", right] if !left.contains(&"") && is_nonzero_exit(right)))
+            || (steps.peek().is_some() && and_parts.contains(&""))
+            || step.trim_end().ends_with('&')
+            || and_parts.windows(2).any(|pair| {
+                !pair[0].is_empty()
+                    && !pair[1].is_empty()
+                    && !pair[0].ends_with('>')
+                    && !pair[1].starts_with('>')
+            });
         // Why: A check inside a control structure may not run, so it does not prove verification.
         for part in commands(&step, "&|")
             .0
             .into_iter()
             .filter(|part| !part.trim().is_empty())
         {
-            let mut words = shlex::Shlex::new(part);
-            while let Some(word) = words.next() {
+            let Some(words) = shlex::split(part) else {
+                return Unknown;
+            };
+            let mut rest = words.as_slice();
+            while let Some((word, args)) = rest.split_first() {
+                rest = args;
+                if word.starts_with("PYTHONOPTIMIZE=") || word.starts_with("PYTEST_ADDOPTS=") {
+                    return Unknown;
+                }
                 if word.contains('=') {
                     continue;
                 }
                 let name = word.rsplit('/').next().unwrap_or_default();
-                match name {
+                let check = match name {
                     "if" | "while" | "until" | "for" | "select" | "case" => {
                         depth += 1;
                         continue;
@@ -248,27 +474,52 @@ pub(crate) fn has_check(line: &str) -> bool {
                         break;
                     }
                     "then" | "else" | "do" | "elif" => continue,
-                    "exit" | "return" => match words.next() {
+                    "exit" | "return" => match args.first() {
                         Some(arg) if arg.parse::<u8>().is_ok_and(|code| code != 0) => break,
-                        _ => return false,
+                        _ => return Unknown,
                     },
-                    ":" | "true" | "false" | "echo" | "printf" | "set" | "pwd" | "cd" => break,
-                    _ if !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()) => break,
-                    _ if blocked || depth > 0 => break,
-                    "git" => {
-                        let inspection = git_inspection(&words.collect::<Vec<_>>());
-                        if matches!(inspection, Some(GitInspection::Display)) {
-                            break;
-                        }
-                        return true;
+                    "set"
+                        if args.iter().any(|a| {
+                            a.starts_with('+')
+                                || a == "noexec"
+                                || a.starts_with('-') && a.contains('n')
+                        }) =>
+                    {
+                        return Unknown;
                     }
-                    "head" | "tail" | "sed" if display_only_filter(part) => break,
-                    _ => return true,
+                    "!" | "exec" | "eval" | "trap" | "source" | "." => return Unknown,
+                    _ if !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()) => break,
+                    _ if blocked || depth > 0 => Unknown,
+                    _ => classify_command(name, args, subjects),
+                };
+                if name == "cd" {
+                    cwd.push_str(part.trim());
+                    cwd.push_str(" && ");
                 }
+                if matches!(check, Behavioral | Assertion)
+                    && !matches!(
+                        (name, args.first().map(String::as_str)),
+                        ("python" | "python3", Some("-c"))
+                    )
+                {
+                    let Ok(label) = recheck_subject(name, &words) else {
+                        return Unknown;
+                    };
+                    subjects.push(format!("{cwd}{label}"));
+                }
+                strongest = match (strongest, check) {
+                    (Behavioral, _) | (_, Behavioral) => Behavioral,
+                    (Assertion, _) | (_, Assertion) => Assertion,
+                    (Syntax, _) | (_, Syntax) => Syntax,
+                    (Existence, _) | (_, Existence) => Existence,
+                    (Unknown, _) | (_, Unknown) => Unknown,
+                    _ => DisplayOnly,
+                };
+                break;
             }
         }
     }
-    false
+    strongest
 }
 
 // Why: Check literal commands before side effects. The OS also blocks denied executables in descendants.
@@ -374,37 +625,139 @@ mod tests {
             "if true; then\n  exit 0\nfi\ntest -s file",
             "echo value=x cargo test",
             "if true; then exit 0; fi; test -s file",
+            "echo ok # ; cargo test",
+            "cargo test ||\n echo FAILED",
+            "false && cargo test; echo done",
+            "cargo test & echo done",
+            "set +e; cargo test; echo done",
+            "set +o pipefail; cargo test | tail",
+            "if false; then cargo test; fi",
+            "cat <<'TEXT'\ncargo test\nTEXT",
+            "python3 <<'PY' || true\nassert result == 2\nPY",
+            "python3 -c 'print(\"ok\")' # ; cargo test",
         ] {
-            assert!(!has_check(cmd), "{cmd}");
+            assert!(
+                matches!(
+                    classify_bash(cmd).strength,
+                    CheckStrength::DisplayOnly | CheckStrength::Unknown
+                ),
+                "{cmd}"
+            );
         }
-        assert!(has_check("echo progress; cargo test"));
-        assert!(has_check("printf 'data' | grep data"));
-        assert!(has_check("test 'a||b' = 'a||b'"));
-        assert!(has_check("grep optional log || true; cargo test"));
-        assert!(has_check("git diff --check"));
-        assert!(has_check("git --no-pager status; test -s file"));
-        assert!(has_check("git diff --quiet -- src"));
-        assert!(has_check("git status --short | grep modified"));
-        assert!(has_check("pwd | grep target"));
-        assert!(has_check("cargo test 2>&1 | tail -20"));
-        assert!(has_check("head -20 file"));
-        assert!(has_check("tail -20 file"));
-        assert!(has_check("pwd\nhead -n 3 file"));
-        assert!(has_check("true && tail -1 file"));
-        assert!(has_check("git diff --check | head -20"));
-        assert!(has_check("cd . || exit 1\ncargo test"));
-        assert!(has_check("cargo test || exit 1"));
-        assert!(has_check("cargo test && echo done"));
-        assert!(has_check("test -s file && echo checked >> check.log"));
-        assert!(has_check(
-            "if false; then\n  test -s surely_missing\nfi\ntest -s file"
-        ));
-        assert!(has_check(
-            "while false; do\n  test -s surely_missing\ndone\ntest -s file"
-        ));
-        assert!(has_check("test -s if"));
-        assert!(has_check("test -s while"));
-        assert!(has_check("echo if; test -s file"));
+    }
+
+    #[test]
+    fn check_strength_tracks_what_a_successful_command_proves() {
+        use CheckStrength::*;
+        for (cmd, want) in [
+            ("head -20 file", DisplayOnly),
+            ("tail -20 file", DisplayOnly),
+            ("pwd\nhead -n 3 file", DisplayOnly),
+            ("true && tail -1 file", DisplayOnly),
+            ("cat result.txt", DisplayOnly),
+            ("git status --short | head -20", DisplayOnly),
+            ("test -s file", Existence),
+            ("test -s", Unknown),
+            ("[ -s ]", Unknown),
+            ("cargo test || true", Unknown),
+            ("cargo test &", Unknown),
+            ("exec true; cargo test", Unknown),
+            ("trap 'exit 0' ERR; cargo test", Unknown),
+            ("rg --hidden --files", DisplayOnly),
+            ("[ -f file ]", Existence),
+            ("[[ -e file ]]", Existence),
+            ("test -s file && echo checked >> check.log", Existence),
+            ("git --no-pager status; test -s file", Existence),
+            (
+                "if false; then\n  test -s surely_missing\nfi\ntest -s file",
+                Existence,
+            ),
+            (
+                "while false; do\n  test -s surely_missing\ndone\ntest -s file",
+                Existence,
+            ),
+            ("test -s if", Existence),
+            ("test -s while", Existence),
+            ("echo if; test -s file", Existence),
+            ("cargo check --all-targets", Syntax),
+            ("cargo test --no-run", Syntax),
+            ("cargo test --help", DisplayOnly),
+            ("cargo test -- --list", DisplayOnly),
+            ("pytest --collect-only", DisplayOnly),
+            ("pytest --co", DisplayOnly),
+            ("go test -c", Syntax),
+            ("python3 -m pytest --collect-only -q", DisplayOnly),
+            ("python3 -m unittest --help", DisplayOnly),
+            ("bash -n work.sh", Syntax),
+            ("python3 -m py_compile source.py", Syntax),
+            ("printf 'data' | grep data", Assertion),
+            ("test 'a||b' = 'a||b'", Assertion),
+            ("test 7 -eq 7", Assertion),
+            ("git diff --check", Assertion),
+            ("git diff --quiet -- src", Assertion),
+            ("git status --short | grep modified", Assertion),
+            ("pwd | grep target", Assertion),
+            ("rg --quiet abc output", Assertion),
+            ("git diff --check | head -20", Assertion),
+            ("echo progress; cargo test", Behavioral),
+            ("grep optional log || true; cargo test", Behavioral),
+            ("cargo test 2>&1 | tail -20", Behavioral),
+            ("cd . || exit 1\ncargo test", Behavioral),
+            ("cargo test || exit 1", Behavioral),
+            ("cargo test | tail || exit 1", Behavioral),
+            ("cargo test && echo done", Behavioral),
+            ("test -s file && cargo test --locked", Behavioral),
+            ("cargo check; cargo test", Behavioral),
+            ("python3 -m unittest discover -s tests", Behavioral),
+            ("python3 -m pytest -q", Behavioral),
+            ("pytest tests/test_api.py", Behavioral),
+            (
+                "python3 -c 'from lib import run; assert run(3) == 2'",
+                Behavioral,
+            ),
+            (
+                "python3 - <<'PY'\nfrom lib import run\nassert run(3) == 2\nPY",
+                Behavioral,
+            ),
+            ("python3 <<'PY'\nassert len(results) == 2\nPY", Behavioral),
+            ("./opaque-script", Unknown),
+            ("git add -- file", Unknown),
+            ("cargo run", Unknown),
+            ("python3 test_something.py", Unknown),
+            (
+                "python3 -c 'rows = [{\"id\": 5}]; assert len(merge(rows)) == 1'",
+                Behavioral,
+            ),
+            ("python3 -c 'if False: pass; assert run()'", Unknown),
+            ("python3 -c 'if True: exit(0)\nassert run()'", Unknown),
+            ("python3 -c 'assert not False'", Unknown),
+            (
+                "python3 -c 'import sys; sys.exit(0); assert run()'",
+                Unknown,
+            ),
+            ("PYTHONOPTIMIZE=1 python3 -c 'assert run()'", Unknown),
+            ("python3 -c 'print(\"assert run()\")'", Unknown),
+            ("python3 -c 'assert True'", Unknown),
+            ("python3 -O -c 'assert run()'", Unknown),
+            ("python3 -c 'if False: assert run()'", Unknown),
+            ("python3 <<'PY'\nif False:\n    assert run()\nPY", Unknown),
+            ("python3 <<'PY'\nprint('ok') # assert run()\nPY", Unknown),
+        ] {
+            assert_eq!(classify_bash(cmd).strength, want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_test_before_a_multiline_script_keeps_its_subject() {
+        let check = classify_bash(
+            "python3 -m unittest -v test_api 2>&1; echo exit:$?\npython3 - <<'PY'\nprint('assert 1')\nPY",
+        );
+        assert_eq!(check.strength, CheckStrength::Behavioral);
+        assert_eq!(check.subjects, ["python3 -m unittest test_api"]);
+        assert_ne!(
+            classify_bash("cat <<'PY'\npython3 -m unittest test_api\nPY").strength,
+            CheckStrength::Behavioral
+        );
     }
 
     #[test]
@@ -416,8 +769,15 @@ mod tests {
         ] {
             let display = format!("git {options} diff -- --check");
             assert!(read_only_inspection(&display), "{display}");
-            assert!(!has_check(&display), "{display}");
-            assert!(has_check(&format!("git {options} diff --check")));
+            assert_eq!(
+                classify_bash(&display).strength,
+                CheckStrength::DisplayOnly,
+                "{display}"
+            );
+            assert_eq!(
+                classify_bash(&format!("git {options} diff --check")).strength,
+                CheckStrength::Assertion
+            );
         }
     }
 
@@ -504,6 +864,8 @@ mod tests {
 
     #[test]
     fn only_literal_git_commands_get_write_access() {
+        assert!(git_commit("git  commit -m 'release notes'"));
+        assert!(!git_commit("git status"));
         let config = Config {
             allow_git_commit: true,
             ..Config::default()

@@ -114,6 +114,7 @@ impl HarborBridgeExecutor {
         let path = quote(a["path"].as_str().unwrap_or("."));
         let cmd = match name {
             "bash" => bash_script(a)?,
+            "_nonempty" => format!("test -f {path} && test -s {path}"),
             "_digest" => "set -o pipefail; find . -type d \\( -name .git -o -name .audit -o -name .worktree -o -name target -o -name __pycache__ -o -name .pytest_cache -o -name node_modules \\) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum".into(),
             "ls" => format!("ls -A -- {path}"),
             "glob" => format!("find {path} -type f -name {}", quote(arg(a, "pattern")?)),
@@ -418,28 +419,36 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn glob_keeps_empty_success() -> Result<()> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
-        let fake = async {
-            let (mut c, _) = listener.accept().await.unwrap();
-            let mut bytes = [0; 4096];
-            let n = c.read(&mut bytes).await.unwrap();
-            assert!(String::from_utf8_lossy(&bytes[..n]).contains("find"));
-            let body = json!({"code": 0, "stdout": "", "stderr": ""}).to_string();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            c.write_all(reply.as_bytes()).await.unwrap();
-        };
-        let args = json!({"pattern": "zzz*", "path": "."});
-        let (r, ()) = tokio::join!(bridge.execute("glob", &args), fake);
-        let output = r?;
-        assert_eq!(output.code, 0);
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
-        assert!(!output.stdout.contains("No matches."));
+    async fn glob_and_nonempty_keep_empty_success() -> Result<()> {
+        for (tool, args, expected) in [
+            ("glob", json!({"pattern": "zzz*", "path": "."}), "find"),
+            (
+                "_nonempty",
+                json!({"path":"my file"}),
+                "test -f 'my file' && test -s 'my file'",
+            ),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
+            let fake = async {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let n = c.read(&mut bytes).await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes[..n]).contains(expected));
+                let body = json!({"code": 0, "stdout": "", "stderr": ""}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let (r, ()) = tokio::join!(bridge.execute(tool, &args), fake);
+            let output = r?;
+            assert_eq!(output.code, 0);
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            assert!(!output.stdout.contains("No matches."));
+        }
         Ok(())
     }
 }

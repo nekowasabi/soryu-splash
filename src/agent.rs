@@ -1,9 +1,10 @@
 use crate::{
-    action_guard::{Action, ActionLoopGuard},
+    action_guard::ActionLoopGuard,
+    epistemic::{Decision, EvidenceLedger, Proposal, decide},
     scheduler::TurnScheduler,
     splash::{InferenceBackend, Observer, emit},
     stream_guard::ToolCall,
-    tools::{self, ToolExecutor, ToolOutput},
+    tools::{self, ToolExecutor},
     types::{Effort, HistoryVersion, Priority, Sampling, SessionId, TurnEnvelope},
     vcm::{self, HIGH_WATER, OUTPUT, VcmStore, WINDOW, WorkingMemory},
 };
@@ -21,7 +22,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod inspections;
+mod operations;
 use inspections::{REPEAT_INSTRUCTION, compact_repeat};
+use operations::workspace_digest;
 // Why: Reserve headroom so a summary request can be appended to the counted body without overflowing the window.
 const HANDOFF_HEADROOM: u32 = 4096;
 const THINKING_BUDGET: u32 = 12288;
@@ -147,7 +150,7 @@ impl History {
             self.instruct(note);
         }
     }
-    fn instruct(&mut self, text: &str) {
+    pub(crate) fn instruct(&mut self, text: &str) {
         self.messages
             .push(json!({"role":"user","content":text,"internal":true}))
     }
@@ -222,8 +225,27 @@ impl History {
 pub struct Snapshot {
     pub history: History,
     pub memory: VcmStore,
+    pub evidence: EvidenceLedger,
 }
 impl Snapshot {
+    pub(crate) fn new(history: History, memory: VcmStore) -> Self {
+        let mut evidence = EvidenceLedger::new(history.id.clone());
+        if let Some(prompt) = history
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user" && m["internal"] != true)
+            .and_then(|m| m["content"].as_str())
+        {
+            evidence.begin(history.version, prompt);
+        }
+        Self {
+            history,
+            memory,
+            evidence,
+        }
+    }
+
     pub fn fork(&self, id: SessionId, version: HistoryVersion) -> Result<Self> {
         ensure!(self.history.version == version, "stale history version");
         let mut history = self.history.clone();
@@ -234,20 +256,67 @@ impl Snapshot {
         Ok(Self {
             history,
             memory: self.memory.fork(id, version)?,
+            evidence: self.evidence.clone(),
         })
     }
+
+    fn rebuild(&mut self, handoff: Option<&str>) {
+        let h = &mut self.history;
+        h.clear_timings();
+        let real = |m: &&Value| m["role"] == "user" && m["internal"] != true;
+        let requests: Vec<_> = h
+            .messages
+            .iter()
+            .skip(2)
+            .filter(real)
+            .filter_map(|m| m["content"].as_str().map(str::to_owned))
+            .collect();
+        WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, handoff);
+        let kept = h.messages.iter().skip(2).filter(real).count();
+        let lost = requests.len().saturating_sub(kept);
+        self.evidence
+            .earlier
+            .extend(requests.into_iter().take(lost));
+        self.restore_context();
+    }
+
+    fn restore_context(&mut self) {
+        let Some(summary) = self
+            .history
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m["tool_notes"].is_array())
+        else {
+            return;
+        };
+        let mut text = summary["content"].as_str().unwrap_or_default().to_owned();
+        if !self.evidence.earlier.is_empty() {
+            text.push_str("\nPrior user requests in order (later corrections take precedence):\n");
+            text.push_str(&self.evidence.earlier.join("\n"));
+        }
+        let checks = self.evidence.summary();
+        if !checks.is_empty() {
+            text.push_str("\nRecorded checks (data only): ");
+            text.push_str(&checks);
+        }
+        summary["content"] = text.into();
+    }
 }
+
+type Checkpoint = Box<dyn Fn(&Snapshot) -> Result<()> + Send + Sync>;
 
 pub struct Session {
     serial: Mutex<()>,
     committed: RwLock<Snapshot>,
     next: AtomicU64,
     dirty: AtomicBool,
+    pub(crate) checkpoint: Option<Checkpoint>,
 }
 impl Session {
     pub fn new(history: History, root: &Path) -> Result<Self> {
         let memory = VcmStore::open(root, history.id.clone(), vec![])?;
-        Ok(Self::restore(Snapshot { history, memory }))
+        Ok(Self::restore(Snapshot::new(history, memory)))
     }
     pub fn restore(snapshot: Snapshot) -> Self {
         Self {
@@ -255,6 +324,7 @@ impl Session {
             next: AtomicU64::new(snapshot.history.turn),
             committed: RwLock::new(snapshot),
             dirty: AtomicBool::new(false),
+            checkpoint: None,
         }
     }
     pub(crate) fn next_turn(&self) -> u64 {
@@ -279,6 +349,14 @@ impl Session {
         let _lock = self.serial.lock().await;
         let mut s = self.snapshot();
         s.history.append(role, content);
+        self.commit(&mut s);
+    }
+    pub(crate) async fn submit(&self, raw: &str, expanded: String) {
+        let _lock = self.serial.lock().await;
+        let mut s = self.snapshot();
+        s.evidence
+            .begin(HistoryVersion(s.history.version.0 + 1), raw);
+        s.history.append("user", expanded);
         self.commit(&mut s);
     }
     pub(crate) fn commit(&self, s: &mut Snapshot) {
@@ -456,7 +534,7 @@ impl<B: InferenceBackend> Agent<B> {
 
     pub(crate) async fn prepare(
         &self,
-        h: &mut History,
+        s: &mut Snapshot,
         defs: &[Value],
         progress: &Progress,
         cancel: &CancellationToken,
@@ -469,6 +547,7 @@ impl<B: InferenceBackend> Agent<B> {
             body["thinking_token_budget"] = json!(progress.episode.thinking_token_budget);
             body
         };
+        let h = &s.history;
         let available = WINDOW - OUTPUT.max(progress.episode.max_tokens);
         let mut body = request(h);
         let mut tokens = self.count_with_cancel(&body, cancel).await?;
@@ -501,8 +580,7 @@ impl<B: InferenceBackend> Agent<B> {
                         Value::Null,
                     )
                 };
-                h.clear_timings();
-                WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, handoff.as_deref());
+                s.rebuild(handoff.as_deref());
                 emit(
                     turn,
                     observer,
@@ -510,11 +588,27 @@ impl<B: InferenceBackend> Agent<B> {
                     json!({"reason": reason, "handoff": handoff_reason, "usage": usage, "timings": timings, "error": error}),
                 );
             }
+            let h = &mut s.history;
             body = request(h);
             tokens = self.count_with_cancel(&body, cancel).await?;
             if tokens > available && h.messages.len() > 4 {
-                // Why: Only intervening requests are optional between the system/goal and latest request/summary.
-                h.messages.drain(2..h.messages.len() - 2);
+                let removed = h
+                    .messages
+                    .drain(2..h.messages.len() - 2)
+                    .filter_map(|m| {
+                        (m["role"] == "user" && m["internal"] != true)
+                            .then(|| m["content"].as_str().unwrap_or_default().to_owned())
+                    })
+                    .collect::<Vec<_>>();
+                s.evidence.earlier.extend(removed.iter().cloned());
+                if let Some(summary) = h.messages.iter_mut().find(|m| m["tool_notes"].is_array()) {
+                    summary["content"] = format!(
+                        "{}\n{}",
+                        summary["content"].as_str().unwrap_or_default(),
+                        removed.join("\n")
+                    )
+                    .into();
+                }
                 body = request(h);
                 tokens = self.count_with_cancel(&body, cancel).await?;
             }
@@ -605,8 +699,25 @@ impl<B: InferenceBackend> Agent<B> {
         };
         let mut s = session.snapshot();
         s.history.guard.begin_request();
+        if uniform {
+            s.evidence = s.evidence.independent();
+        }
         if let Some(text) = prompt {
+            s.evidence
+                .begin(HistoryVersion(s.history.version.0 + 1), &text);
             s.history.append("user", text);
+        }
+        if let Some(previous) = s.evidence.previous_tree() {
+            let current = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("cancelled"),
+                result = workspace_digest(tools) => result?
+            };
+            if previous != current {
+                let last = s.history.messages.len().saturating_sub(1);
+                s.history.messages.insert(last,json!({"role":"user","internal":true,
+                    "content":"The workspace changed since the previous verification. Its results are stale. Recheck any claim that depends on them."}));
+            }
         }
         if let Some(roles) = episode.shared_roles {
             s.history.set_roles(roles);
@@ -618,6 +729,7 @@ impl<B: InferenceBackend> Agent<B> {
         }
         let mut progress = Progress {
             episode,
+            search: uniform,
             ..Default::default()
         };
         let mut turns = 0;
@@ -677,8 +789,9 @@ impl<B: InferenceBackend> Agent<B> {
             }
             progress.public_observations = episode.shared_roles.is_some() && anchor.is_some();
             let prepared = self
-                .prepare(h, &defs, &progress, cancel, &mut turn, observer)
+                .prepare(&mut s, &defs, &progress, cancel, &mut turn, observer)
                 .await?;
+            let h = &mut s.history;
             let reply = self
                 .infer_turn(
                     cancel,
@@ -697,9 +810,8 @@ impl<B: InferenceBackend> Agent<B> {
                 {
                     progress.rebuilt = true;
                     progress.penalty = true;
-                    WorkingMemory::rebuild(&mut h.messages, &h.todos);
-                    h.clear_timings();
-                    h.instruct("Do not reproduce long sequences. Inspect the workspace and use a program to derive the answer. No interrupted tool call was executed.");
+                    s.rebuild(None);
+                    s.history.instruct("Do not reproduce long sequences. Inspect the workspace and use a program to derive the answer. No interrupted tool call was executed.");
                     emit(
                         &mut turn,
                         observer,
@@ -783,42 +895,45 @@ impl<B: InferenceBackend> Agent<B> {
                 }).collect();
                 message = json!({"role":"assistant","content":"","tool_calls":observations});
             }
-            h.messages.push(message);
             if calls.is_empty() {
-                // Why: Independent writes in a shared worktree must not invalidate other clients' verification at final answer.
-                if h.require_verification
-                    && let Some(verified) = &progress.verified_tree
-                {
-                    let current = tokio::select! {
+                h.messages.push(message);
+                if s.evidence.verified() {
+                    tokio::select! {
                         biased;
                         _ = cancel.cancelled() => bail!("cancelled"),
-                        result = workspace_digest(tools) => result?
-                    };
-                    if current != *verified {
-                        progress.verified_tree = None;
+                        result = operations::recheck(&mut s.evidence, tools, h.require_verification || uniform) => result?
                     }
                 }
-                let unverified =
-                    (h.require_verification || progress.changed || progress.task_failed)
-                        && progress.verified_tree.is_none();
-                if unverified && progress.unverified < 2 {
+                let decision = decide(
+                    &s.evidence,
+                    Proposal::Answer {
+                        required: h.require_verification,
+                        retries: progress.unverified,
+                    },
+                );
+                if matches!(decision, Decision::Reobserve) {
                     progress.unverified += 1;
                     if progress.public_observations {
                         h.messages.pop();
                     }
-                    h.instruct(
-                        "Before finishing, respect all user constraints. Never repeat a one-shot command. \
+                    h.instruct(&format!(
+                        "{}\nBefore finishing, respect all user constraints. Never repeat a one-shot command. \
                          If the user forbids additional tools, commands, or verification, call no additional tools and return the final answer immediately from the results already observed, even if unverified, preserving the specified format. \
                          Otherwise, use bash with verify=true for an independent check. To report an observed result, \
                          corroborate the recorded exit status by inspecting the script, logs or artifacts without rerunning it. \
                          For changes, test actual behavior and edge cases against the requirements and fix failures. \
                          Unrelated search is not verification. A printed claim or a build alone is insufficient. The previous answer was not delivered to the user. \
                          After verification, give a self-contained answer including all requested details and failures.",
-                    );
+                        s.evidence.summary(),
+                    ));
                     session.commit(&mut s);
                     continue;
                 }
-                let (status, text) = {
+                let Decision::Finish(status) = decision else {
+                    unreachable!()
+                };
+                let unverified = status == Status::Partial;
+                let text = {
                     let last = h.messages.last_mut().context("empty final reply")?;
                     let text = last["content"]
                         .as_str()
@@ -828,9 +943,9 @@ impl<B: InferenceBackend> Agent<B> {
                     if unverified {
                         let prefixed = format!("【未検証】{text}");
                         last["content"] = json!(prefixed);
-                        (Status::Partial, prefixed)
+                        prefixed
                     } else {
-                        (Status::Complete, text)
+                        text
                     }
                 };
                 session.commit(&mut s);
@@ -840,11 +955,20 @@ impl<B: InferenceBackend> Agent<B> {
                     text,
                 ));
             }
+            let checkpoint = session
+                .checkpoint
+                .as_ref()
+                .filter(|_| calls.iter().any(may_mutate));
+            s.evidence.watch(&turn, &calls)?;
+            if let Some(save) = checkpoint {
+                save(&s)?;
+            }
+            s.history.messages.push(message);
             let mut error = None;
             let mut read_tree = None;
             progress.executed = false;
             for call in &calls {
-                let result = if error.is_some() {
+                let result = if error.is_some() || progress.blocked.is_some() {
                     Ok("Skipped after tool failure.".to_owned())
                 } else {
                     tokio::select! {
@@ -853,7 +977,11 @@ impl<B: InferenceBackend> Agent<B> {
                         result=progress.execute(&mut s,tools,call,&mut turn,observer,&mut read_tree)=>result
                     }
                 };
+                s.evidence.receive(&turn, call)?;
                 let text = result.unwrap_or_else(|e| {
+                    if may_mutate(call) && !e.is::<crate::tasks::Approval>() {
+                        s.evidence.unverified_action();
+                    }
                     error = Some(e);
                     "Tool interrupted. Check the workspace before retrying.".to_owned()
                 });
@@ -875,6 +1003,12 @@ impl<B: InferenceBackend> Agent<B> {
                 s.history.instruct("Switch strategy. Do not repeat blocked operations. Make progress using a different hypothesis, change, or test.");
             }
             session.commit(&mut s);
+            if let Some(save) = checkpoint {
+                save(&s)?;
+            }
+            if let Some(reason) = progress.blocked {
+                return Ok(s.outcome(Status::Blocked, "blocked", reason));
+            }
             if let Some(e) = error {
                 return Err(e);
             }
@@ -886,9 +1020,8 @@ impl<B: InferenceBackend> Agent<B> {
 pub(crate) struct Progress {
     episode: Episode,
     public_observations: bool,
-    verified_tree: Option<String>,
-    changed: bool,
-    task_failed: bool,
+    search: bool,
+    blocked: Option<String>,
     penalty: bool,
     cuts: u32,
     unverified: u32,
@@ -896,152 +1029,6 @@ pub(crate) struct Progress {
     warning: u8,
     rebuilt: bool,
     executed: bool,
-}
-
-async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
-    let scan = executor.execute("_digest", &Value::Null).await?;
-    ensure!(
-        scan.code == 0 && !scan.stdout.trim().is_empty(),
-        "workspace digest failed: {}",
-        scan.stderr
-    );
-    Ok(scan.stdout.trim().to_owned())
-}
-
-impl Progress {
-    async fn execute<E: ToolExecutor>(
-        &mut self,
-        s: &mut Snapshot,
-        executor: &E,
-        call: &ToolCall,
-        turn: &mut TurnEnvelope,
-        observer: &mut Observer<'_>,
-        read_tree: &mut Option<String>,
-    ) -> Result<String> {
-        let name = call.name.as_str();
-        let args = &call.arguments;
-        let read = matches!(name, "read" | "grep" | "glob" | "ls");
-        if !read {
-            *read_tree = None;
-        }
-        if matches!(name, "mem_read" | "mem_grep") {
-            return Ok(s
-                .memory
-                .recall(name, args)
-                .unwrap_or_else(|e| format!("memory error: {e}")));
-        }
-        let id = s.memory.next_id()?;
-        let h = &mut s.history;
-        let mut digest = None;
-        if self.verified_tree.is_none()
-            && let Some(tree) = read_tree.as_deref()
-            && h.guard.share_read(h.turn, name, args, tree, id)
-        {
-            digest = Some(tree.to_owned());
-        } else if read || name == "bash" || matches!(name, "edit" | "write") {
-            let tree = workspace_digest(executor).await?;
-            if read {
-                *read_tree = Some(tree.clone());
-            }
-            digest = Some(tree.clone());
-            if self.verified_tree.is_some() && self.verified_tree != digest {
-                self.verified_tree = None;
-            }
-            if let Action::Block { source, escalate } = h.guard.check(h.turn, name, args, tree, id)
-            {
-                self.penalty |= escalate;
-                emit(
-                    turn,
-                    observer,
-                    "blocked_repeat",
-                    json!({"name":name,"source":source,"escalate":escalate}),
-                );
-                return Ok(format!(
-                    "Unchanged workspace. Call blocked before execution. See #{} and use a different hypothesis or test.",
-                    source.0
-                ));
-            }
-        }
-        emit(
-            turn,
-            observer,
-            "tool_start",
-            json!({"name":name,"segment":id,"tree_digest":digest,"args_hash":blake3::hash(args.to_string().as_bytes()).to_hex().as_str(),"verify":args["verify"] == true}),
-        );
-        let output = executor.execute(name, args).await.inspect_err(|e| {
-            if e.is::<crate::tasks::Approval>() {
-                h.guard.unexecuted(id);
-            }
-        })?;
-        self.executed = true;
-        self.observe(name, args, &output, digest, executor).await?;
-        if !self.public_observations && name == "todolist" && output.code == 0 {
-            h.todos = args["todos"].clone()
-        }
-        let code = output.code;
-        // Why: The blind fork can also call mem_read, so hiding private data only in the preview is insufficient.
-        let data = if !self.public_observations {
-            output.content()
-        } else if read && code == 0 {
-            output.stdout
-        } else if name == "todolist" {
-            "Continue implementation without repeating the plan.".into()
-        } else {
-            "No public observation. Use read, ls, grep or glob for input data.".into()
-        };
-        let (_, preview) = s
-            .memory
-            .save(HistoryVersion(h.version.0 + 1), data.as_bytes())?;
-        emit(
-            turn,
-            observer,
-            "tool_end",
-            json!({"name":name,"segment":id,"code":code,"verified":self.verified_tree.is_some()}),
-        );
-        Ok(preview)
-    }
-
-    async fn observe(
-        &mut self,
-        name: &str,
-        args: &Value,
-        output: &ToolOutput,
-        digest: Option<String>,
-        executor: &impl ToolExecutor,
-    ) -> Result<()> {
-        if name == "task" {
-            // Why: Workers verify their own worktrees. A successful collection neither edits nor checks the parent.
-            self.task_failed = output.code != 0;
-            if self.task_failed {
-                self.verified_tree = None;
-            }
-        }
-        // Why: A failed edit/write leaves the file unchanged, so only a success or a timeout (code 124, where a write may have completed) invalidates verification.
-        if matches!(name, "edit" | "write") && (output.code == 0 || output.code == 124) {
-            self.changed = true;
-            self.verified_tree = None;
-        }
-        if name == "bash" {
-            let cmd = args["command"].as_str().unwrap_or_default().trim();
-            let check = args["verify"] == true && crate::commands::has_check(cmd);
-            if output.read_only && !check {
-                return Ok(());
-            }
-            self.changed = true;
-            if check && output.code == 0 {
-                // Why: Logs written by a check belong to its verified state. Later edits invalidate it.
-                self.verified_tree = if output.read_only {
-                    digest
-                } else {
-                    Some(workspace_digest(executor).await?)
-                };
-                self.unverified = 0;
-            } else {
-                self.verified_tree = None;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1083,7 +1070,7 @@ mod tests {
             top_k: Some(64),
         };
         let memory = VcmStore::open(dir.path(), SessionId("parent".to_owned()), vec![]).unwrap();
-        let snap = Snapshot { history, memory };
+        let snap = Snapshot::new(history, memory);
         let child = snap
             .fork(SessionId("child".to_owned()), HistoryVersion(0))
             .unwrap();
@@ -1094,7 +1081,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history = History::new(SessionId("test".to_owned()), "salt".to_owned(), vec![]);
         let memory = VcmStore::open(dir.path(), SessionId("test".to_owned()), vec![]).unwrap();
-        let session = Session::restore(Snapshot { history, memory });
+        let session = Session::restore(Snapshot::new(history, memory));
         assert!(!session.is_dirty());
         let mut s = session.snapshot();
         session.commit(&mut s);
