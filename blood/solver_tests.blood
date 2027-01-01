@@ -1,0 +1,40 @@
+namespace soryu.solver
+
+test "a review holds exactly one complete value" {
+    let object = r#"{"command":"printf '}{[]'","checks":[1]}"#
+    let want = soryu.json.parse(object)?
+    for reply in ["Answer follows.\n$object\nEnd.", "Answer follows.\n```json\n$object\n```\nEnd.", "```\n$object\n```"] { assert parse_review(reply)? == want }
+    for reply in ["no output", "{} {}", "[] or {}", "{} 42", "{} false 5", "true {}", "{} {", "before [{}", "```json\n{}", "```json\n{}\n```\n```json\n[]\n```"] {
+        std.test.assert_eq(reply, (try parse_review(reply)).is_err(), true)
+    }
+}
+
+priv fn check(tier: Tier, expected: Option<std.json.Value>) -> Check {
+    Check {
+        deterministic: false, id: "sum", tier, line: .Some(1), basis: "Write the sum to answer.txt", quoted: .None, calculation: "",
+        artifact: "answer.txt", python: .None, reference: .None, command: "true", timeout: 10,
+        control: .Some(Control { expected: expected.clone(), literal: false, broken: .None, present: false, passed: false, measurement: .None, diagnostic: "" }),
+    }
+}
+
+priv fn report(actual: u64, code: i32) -> soryu.tools.Ran {
+    let r = soryu.tools.Ran.text("{\"input\":\"n\",\"target\":\"sum\",\"expected\":6,\"actual\":$actual,\"relation\":\"eq\",\"unit\":\"1\",\"tolerance\":0}")
+    r.code = code
+    r
+}
+
+priv fn why(c: Check, exists: bool, out: soryu.tools.Ran) -> str { match try assess(c, exists, out) { .Ok(n) => if n == 1.0 { "passed" } else { "failed" }, .Err(e) => e.why } }
+
+test "a verdict needs evidence that agrees with the exit status" {
+    let six: Option<std.json.Value> = .Some(soryu.json.num(6))
+    let c = check(.HardInvariant, six)
+    assert why(c, true, report(6, 0)) == "passed"
+    assert why(c, true, report(7, 42)) == "failed"
+    assert why(c, true, report(7, 0)) == "exit status contradicts comparison"
+    assert why(c, true, report(6, 42)) == "exit status contradicts comparison"
+    assert why(c, true, report(6, 1)) == "checker execution failed"
+    assert why(c, false, report(6, 0)) == "missing measured artifact"
+    // The candidate cannot bring its own expectation.
+    assert why(check(.HardInvariant, .Some(soryu.json.num(5))), true, report(6, 0)) == "reported expectation differs from public reference"
+    assert why(check(.HardInvariant, .None), true, report(6, 0)).starts_with("compute expected in reference")
+}

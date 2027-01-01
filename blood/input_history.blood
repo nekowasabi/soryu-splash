@@ -1,0 +1,68 @@
+/// The input history file, in the format rustyline 19 writes: `#V2`, then one escaped entry per line.
+namespace soryu.lines
+
+const HEADER: str = "#V2"
+const MOST: u64 = 1000
+
+priv fn escape(entry: str) -> str { entry.replace("\\", "\\\\").replace("\n", "\\n") }
+
+/// An entry with an unknown escape stays as it is written.
+priv fn unescape(row: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < row.len() {
+        let c = row.byte(i)
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let next: u8 = if i + 1 < row.len() { row.byte(i + 1) } else { 0 }
+        if next != 'n' && next != '\\' { return row.clone() }
+        out.push_byte(if next == 'n' { '\n' } else { next })
+        i += 2
+    }
+    out.to_str() ?? row.clone()
+}
+
+/// Whether the entry is kept: not empty, not indented, not a repeat of the last one.
+pub fn add(mut all: Vec<str>, entry: str) -> bool {
+    if entry.is_empty() || soryu.text.trim_start(entry).len() != entry.len() { return false }
+    if !all.is_empty() { if all[all.len() - 1] == entry { return false } }
+    all.push(entry.clone())
+    if all.len() > MOST { all = all.slice(all.len() - MOST, all.len()) }
+    true
+}
+
+pub fn parse(text: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let rows = soryu.text.lines(text)
+    let v2 = !rows.is_empty() && rows[0] == HEADER
+    for i in 0..rows.len() {
+        if v2 && i == 0 { continue }
+        let _ = add(mut all, if v2 { unescape(rows[i]) } else { rows[i].clone() })
+    }
+    all
+}
+
+pub fn load(path: str) -> Vec<str> needs { std.sys.Fs } fails { soryu.Failure } { parse(soryu.paths.read_text(path)?) }
+
+/// Adds one entry for every client of the project, under the file's lock.
+pub fn append(path: str, entry: str) needs { std.sys.Fs } fails { soryu.Failure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { e => fail soryu.io_failure(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => fail soryu.io_failure(e) }
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail soryu.io_failure(e) }
+    let data = std.sys.Fs.read_exact_at(fd, 0, stat.len) catch { e => fail soryu.io_failure(e) }
+    let text = std.text.from_utf8(data) catch { _ => fail soryu.failure("stream did not contain valid UTF-8") }
+    let all = parse(text)
+    if !add(mut all, entry) { return }
+    if text.starts_with("$HEADER\n") && text.ends_with("\n") && soryu.text.lines(text).len() <= MOST {
+        let _ = std.sys.Fs.write_at(fd, stat.len, "${escape(entry)}\n") catch { e => fail soryu.io_failure(e) }
+        return
+    }
+    let out = "$HEADER\n"
+    for one in all { out.push("${escape(one)}\n") }
+    std.sys.Fs.truncate(fd, 0) catch { e => fail soryu.io_failure(e) }
+    let _ = std.sys.Fs.write_at(fd, 0, out) catch { e => fail soryu.io_failure(e) }
+}

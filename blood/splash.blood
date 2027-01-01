@@ -1,0 +1,334 @@
+/// Talks to Splash, the local inference server, over its Unix socket.
+namespace soryu.splash
+
+const CHAT: str = "/v1/chat/completions"
+const MAX_FRAME: u64 = 8 * 1024 * 1024
+const SECOND: u64 = 1_000_000_000
+const LIMIT: u64 = 1200 * SECOND
+const MAX_CONTINUATIONS: u64 = 2
+/// How often a silent stream looks at its deadlines.
+const TICK_MS: u64 = 50
+
+pub const RETRIES: [str; 2] = [
+    "Repeated or stalled output was interrupted. Change strategy and continue briefly without repeating earlier text.",
+    "No partial tool ran. Abandon the previous approach. Compute repeated data with a short script instead of listing it. Use a single small action and inspect its result before continuing.",
+]
+
+pub struct Splash { pub socket: str }
+
+enum Read { Data(Vec<u8>), End, Late }
+
+priv fn cancelled() -> soryu.Failure { soryu.failure("cancelled") }
+priv fn late() -> soryu.Failure { soryu.failure_of(.Timeout, "deadline has elapsed") }
+
+priv fn left_ms(until: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if until <= now { 0 } else { (until - now) / 1_000_000 + 1 }
+}
+
+/// Sends one request and returns the answer once its head has arrived.
+priv fn Splash.send(s: Splash, route: str, body: Option<str>, stop: std.tasks.CancelToken, until: u64) -> http.HttpStream
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, std.tasks.Tasks } fails { soryu.Failure } {
+    let retry: u64 = 0
+    loop {
+        if stop.is_cancelled() { fail cancelled() }
+        let left = left_ms(until)
+        if left == 0 { fail late() }
+        let fd = std.sys.Unix.connect(s.socket) catch { e => {
+            let why = soryu.io_failure(e)
+            fail why.context("Splash に接続できません ${s.socket}: ${why.message}")
+        } }
+        let request = if body is .Some(b) { http.ClientRequest.post("http://localhost$route").with_json_body(b) } else { http.ClientRequest.get("http://localhost$route") }
+        let timed = http.ClientRequest.with_timeout(move request, http.ClientTimeout { connect_ms: 0, headers_ms: left, total_ms: 0, idle_ms: TICK_MS })
+        let stream = http.HttpStream.open_fd_with_cancel(move fd, timed, http.StreamConfig { allow_http: true, allow_private_ips: true }, stop) catch { e => {
+            if stop.is_cancelled() { fail cancelled() }
+            if timed_out(e) { fail late() }
+            fail soryu.failure("connection closed before message completed")
+        } }
+        let code = stream.status()
+        if code >= 200 && code < 300 { return move stream }
+        defer http.HttpStream.close(move stream)
+        if code == 503 && retry < 5 {
+            retry += 1
+            if stop.wait_timeout(20_000_000 * retry) { fail cancelled() }
+            continue
+        }
+        let shown = match (try next(mut stream, stop, until)) { .Ok(.Data(b)) => std.text.from_utf8_lossy(b.slice(0, std.num.min(b.len(), 500))), _ => "" }
+        fail soryu.failure_of(.Http { code }, "Splash HTTP ${status_text(code)}: $shown")
+    }
+}
+
+pub fn status_text(code: u16) -> str {
+    let why = http.reason(code)
+    if why.is_empty() { "$code <unknown status code>" } else { "$code $why" }
+}
+
+priv fn timed_out(e: http.ClientError) -> bool {
+    match e { .Request { kind, .. } => match kind { .Timeout { .. } => true, _ => false }, _ => false }
+}
+
+/// The next piece of the body, waiting until `until` at most.
+priv fn next(mut stream: http.HttpStream, stop: std.tasks.CancelToken, until: u64) -> Read
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, std.tasks.Tasks } fails { soryu.Failure } {
+    loop {
+        if stop.is_cancelled() { fail cancelled() }
+        if std.sys.Clock.now() >= until { return .Late }
+        let chunk = http.HttpStream.next_chunk_with_cancel(mut stream, stop) catch { e => {
+            if timed_out(e) { continue }
+            if stop.is_cancelled() { fail cancelled() }
+            fail soryu.failure("error reading a body from connection")
+        } }
+        return if chunk is .Some(bytes) { .Data(bytes) } else { .End }
+    }
+}
+
+/// Asks for one JSON document, giving up after `limit_s` seconds.
+pub fn Splash.json(s: Splash, route: str, body: Option<std.json.Value>, limit_s: u64, stop: std.tasks.CancelToken) -> std.json.Value
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    s.fetch(route, body, std.sys.Clock.now() + limit_s * SECOND, stop) catch { e => {
+        if e.kind == .Timeout { fail e.context("$route への応答ボディを $limit_s 秒待ったが、ソケット ${s.socket} から応答が来なかった") }
+        fail e
+    } }
+}
+
+priv fn Splash.fetch(s: Splash, route: str, body: Option<std.json.Value>, until: u64, stop: std.tasks.CancelToken) -> std.json.Value
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    provide { http.TlsNone } {
+        let stream = s.send(route, if body is .Some(b) { .Some(soryu.json.encode(b)) } else { .None }, stop, until)?
+        defer http.HttpStream.close(move stream)
+        let all: Vec<u8> = []
+        loop {
+            match next(mut stream, stop, until)? {
+                .End => break,
+                .Late => fail late(),
+                .Data(b) => {
+                    if all.len() + b.len() > MAX_FRAME { fail soryu.failure("oversize response") }
+                    all.append_cloned(b)
+                },
+            }
+        }
+        let text = std.text.from_utf8(all) catch { _ => fail soryu.failure("invalid unicode code point") }
+        soryu.json.parse(text) catch { _ => fail soryu.failure("invalid JSON from Splash") }
+    }
+}
+
+/// How many tokens Splash counts in `body`.
+pub fn Splash.count(s: Splash, body: std.json.Value, stop: std.tasks.CancelToken) -> u32
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    let v = s.json("/v1/chat/completions/count_tokens", .Some(body.clone()), 120, stop)?
+    let n = soryu.json.uint(v, "input_tokens") ?? fail soryu.failure("invalid token count")
+    if n > std.u32.MAX.to_u64() { fail soryu.failure("out of range integral type conversion attempted") }
+    n.to_u32()
+}
+
+/// Waits briefly until Splash has let go of an interrupted request. The milliseconds it took.
+priv fn Splash.settle(s: Splash, stop: std.tasks.CancelToken) -> Option<f64>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let until = start + SECOND / 2
+    while std.sys.Clock.now() < until {
+        let status = s.fetch("/status", .None, until, stop) ?? return .None
+        let requests = soryu.json.field(status, "active_requests")
+        if !requests.is_array() { return .None }
+        if soryu.json.uint(soryu.json.field(status, "state"), "active_lanes") == .Some(0) && requests.len() == 0 { return .Some(since_ms(start)) }
+        if stop.wait_timeout(5_000_000) { return .None }
+    }
+    .None
+}
+
+priv fn since_ms(start: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - start).to_f64() / 1_000_000.0 }
+
+/// Bytes of a continued reply that the client already has.
+struct Skip { reasoning: u64, text: u64 }
+
+/// A continued reply replays the whole output, so the part already sent must not go out twice.
+priv fn unsent(text: str, mut skip: u64) -> str {
+    let at = std.num.min(text.len(), skip)
+    while !text.is_char_boundary(at) { at += 1 }
+    skip = if skip > text.len() { skip - text.len() } else { 0 }
+    text[at..text.len()].clone()
+}
+
+enum Attempt {
+    Done(soryu.stream.Reply),
+    Cut { trip: soryu.stream.Trip, at: u64, usage: std.json.Value, timings: std.json.Value },
+}
+
+priv fn Splash.stream(s: Splash, body: std.json.Value, mut turn: soryu.Turn, mut skip: Skip, stop: std.tasks.CancelToken, until: u64) -> Attempt
+    needs { soryu.Observe, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    provide { http.TlsNone } {
+        let stream = s.send(CHAT, .Some(soryu.json.encode(body)), stop, until)?
+        defer http.HttpStream.close(move stream)
+        if turn.attempt > 0 { turn.emit("retry_accepted", .Null) }
+        let guard = soryu.stream.Guard.new()
+        let buf: Vec<u8> = []
+        loop {
+            let quiet = guard.deadline() ?? std.u64.MAX
+            match next(mut stream, stop, std.num.min(quiet, until))? {
+                .End => fail soryu.failure("missing [DONE]"),
+                .Late => {
+                    if quiet > until { fail late() }
+                    return .Cut { trip: .Silence, at: std.sys.Clock.now(), usage: guard.usage, timings: guard.timings }
+                },
+                .Data(b) => buf.append_cloned(b),
+            }
+            let from: u64 = 0
+            loop {
+                let end = std.bytes.find_byte(buf, from, buf.len(), '\n')
+                if end == buf.len() { break }
+                if end - from > MAX_FRAME { fail soryu.failure("oversize SSE frame") }
+                let line = buf.slice(from, end)
+                from = end + 1
+                if !std.bytes.starts_with(line, "data:") { continue }
+                let data = std.text.trim(std.text.from_utf8(line.slice(5, line.len())) catch { _ => fail soryu.failure("invalid unicode code point") })
+                if data == "[DONE]" {
+                    let reply = guard.complete(soryu.json.field(body, "tools"))?
+                    if (soryu.json.uint(reply.usage, "completion_tokens") ?? 0) > (soryu.json.uint(body, "max_tokens") ?? 0) { fail soryu.failure("over output limit") }
+                    return .Done(reply)
+                }
+                let event = soryu.json.parse(data) catch { _ => fail soryu.failure("invalid JSON from Splash") }
+                if guard.push(event, std.sys.Clock.now())? is .Some(trip) {
+                    return .Cut { trip, at: std.sys.Clock.now(), usage: guard.usage, timings: guard.timings }
+                }
+                let delta = soryu.json.field(first(soryu.json.field(event, "choices")), "delta")
+                // Reasoning comes before the answer it leads to.
+                if soryu.json.text(delta, "reasoning_content") is .Some(t) {
+                    let fresh = unsent(t, mut skip.reasoning)
+                    if !fresh.is_empty() { turn.emit("reasoning", soryu.json.str(fresh)) }
+                }
+                if soryu.json.text(delta, "content") is .Some(t) {
+                    let fresh = unsent(t, mut skip.text)
+                    if !fresh.is_empty() { turn.emit("text", soryu.json.str(fresh)) }
+                }
+            }
+            buf.drop_front(from)
+            if buf.len() > MAX_FRAME { fail soryu.failure("unterminated SSE frame") }
+        }
+    }
+}
+
+priv fn first(v: std.json.Value) -> std.json.Value { if v.at_view(0) is .Some(x) { x.to_owned() } else { .Null } }
+
+priv fn Splash.attempt(s: Splash, body: std.json.Value, mut turn: soryu.Turn, skip: Skip, stop: std.tasks.CancelToken, until: u64) -> Attempt
+    needs { soryu.Observe, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    let left = Skip { reasoning: skip.reasoning, text: skip.text }
+    let got = s.stream(body, mut turn, mut left, stop, until)?
+    if got is .Cut { trip, at, usage, timings } {
+        let disconnect = since_ms(at)
+        let settled: std.json.Value = if s.settle(stop) is .Some(ms) { std.json.Value.from_f64(ms) } else { .Null }
+        // What was measured before the cut still counts, so the turn is not recorded as free.
+        turn.emit("guard", soryu.json.object([
+            ("trip", soryu.json.str(trip.wire())), ("usage_incomplete", .Bool(true)), ("disconnect_ms", std.json.Value.from_f64(disconnect)),
+            ("settle_ms", settled), ("usage", usage.clone()), ("timings", timings.clone()),
+        ]))
+    }
+    got
+}
+
+priv fn default(body: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if body.get_view(key).is_some() { body.clone() } else { soryu.json.with(body, key, .Some(value.clone())) }
+}
+
+priv fn prepare(body: std.json.Value, turn: soryu.Turn) -> std.json.Value fails { soryu.Failure } {
+    if turn.salt.is_empty() { fail soryu.failure("empty trust scope") }
+    let messages = soryu.json.field(body, "messages")
+    if !messages.is_array() || messages.len() == 0 { fail soryu.failure("messages required") }
+    let out = soryu.json.with(body, "cache_salt", .Some(soryu.json.str(turn.salt)))
+    out = soryu.json.with(out, "stream", .Some(.Bool(true)))
+    out = soryu.json.with(out, "stream_options", .Some(soryu.json.object([("include_usage", .Bool(true))])))
+    out = default(out, "model", soryu.json.str("glimmer_1_5"))
+    out = default(out, "reasoning_effort", soryu.json.str("high"))
+    out = default(out, "temperature", soryu.json.num(0))
+    out = default(out, "max_tokens", soryu.json.num(16384))
+    let max = soryu.json.uint(out, "max_tokens") ?? fail soryu.failure("invalid output limit")
+    if max < 1 || max > 16384 { fail soryu.failure("invalid output limit") }
+    let effort = soryu.json.text(out, "reasoning_effort") ?? ""
+    if max == 16384 && (effort == "high" || effort == "xhigh") { out = default(out, "thinking_token_budget", soryu.json.num(12288)) }
+    out
+}
+
+/// `body` with one more user message and a penalty on what was just repeated.
+pub fn intervene(body: std.json.Value, note: str) -> std.json.Value fails { soryu.Failure } {
+    let messages = soryu.json.field(body, "messages")
+    if !messages.is_array() { fail soryu.failure("messages required") }
+    let all: Vec<std.json.Value> = []
+    for i in 0..messages.len() { if messages.at_view(i) is .Some(m) { all.push(m.to_owned()) } }
+    all.push(soryu.json.object([("role", soryu.json.str("user")), ("content", soryu.json.str(note))]))
+    let out = soryu.json.with(body, "messages", .Some(soryu.json.list(all)))
+    soryu.json.with(out, "repetition_penalty", .Some(std.json.Value.from_f64(1.08)))
+}
+
+/// Only a refusal of the request itself. Timeouts, server errors and broken streams are not one.
+priv fn refused(e: soryu.Failure) -> bool {
+    match e.kind { .Http { code } => code >= 400 && code <= 499 && code != 408, .InvalidRequest => true, _ => false }
+}
+
+priv fn in_time<T>(move r: Result<T, soryu.Failure>, until: u64) -> T needs { std.sys.Clock } fails { soryu.Failure } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == .Timeout && std.sys.Clock.now() >= until { fail soryu.failure_of(.Timeout, "deadline has elapsed").context("turn timed out") }
+            fail e
+        },
+    }
+}
+
+/// One reply, continued when it was cut by the output limit and restarted when it looped.
+pub fn Splash.infer(s: Splash, request: std.json.Value, mut turn: soryu.Turn, stop: std.tasks.CancelToken) -> soryu.stream.Reply
+    needs { soryu.Observe, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { soryu.Failure } {
+    let body = prepare(request, turn)?
+    let max = soryu.json.uint(body, "max_tokens") ?? 0
+    let window = soryu.memory.WINDOW.to_u64()
+    let continuations: u64 = 0
+    let skip = Skip { reasoning: 0, text: 0 }
+    let until = std.sys.Clock.now() + LIMIT
+    // A reply that was already delivered, for when its continuation is refused.
+    let delivered: Option<soryu.stream.Reply> = .None
+    loop {
+        let tried = try s.attempt(body, mut turn, skip, stop, until)
+        let got = in_time(move tried, until) catch { e => {
+            if !stop.is_cancelled() && refused(e) { if delivered is .Some(old) { return old.clone() } }
+            turn.emit("incomplete", soryu.json.object([("usage_incomplete", .Bool(true))]))
+            fail e
+        } }
+        match got {
+            .Done(reply) => {
+                turn.emit("usage", soryu.json.object([
+                    ("usage", reply.usage.clone()), ("timings", reply.timings.clone()), ("finish_reason", soryu.json.str(reply.finish_reason)),
+                    ("effort", soryu.json.field(body, "reasoning_effort")), ("max_tokens", soryu.json.field(body, "max_tokens")),
+                    ("thinking_token_budget", soryu.json.field(body, "thinking_token_budget")),
+                ]))
+                if reply.finish_reason != "length" || turn.attempt != 0 || continuations >= MAX_CONTINUATIONS { return reply }
+                let tokens = if reply.continuation is .Some(t) { t.clone() } else { return reply }
+                let base = soryu.json.with(body, "continuation", .None)
+                let counted = try s.count(base, stop)
+                if counted is .Err(e) { if stop.is_cancelled() { fail e.clone() } }
+                let fits = if counted is .Ok(n) { n.to_u64() + tokens.len() + max <= window } else { false }
+                if !fits { return reply }
+                turn.emit("continuation", soryu.json.object([("count", soryu.json.num(continuations + 1)), ("tokens", soryu.json.num(tokens.len()))]))
+                body = soryu.json.with(body, "continuation", .Some(soryu.json.list(tokens.map { t => soryu.json.num(t.to_u64()) })))
+                skip = Skip {
+                    reasoning: (soryu.json.text(reply.message, "reasoning_content") ?? "").len(),
+                    text: (soryu.json.text(reply.message, "content") ?? "").len(),
+                }
+                delivered = .Some(reply)
+                continuations += 1
+                until = std.sys.Clock.now() + LIMIT
+            },
+            .Cut { trip, .. } => {
+                body = soryu.json.with(body, "continuation", .None)
+                delivered = .None
+                if turn.attempt.to_u64() >= RETRIES.len() {
+                    if trip == .Repetition { fail soryu.failure_of(.RepeatedGeneration, "repetition persisted after intervention") }
+                    fail soryu.failure("stream guard repeated: ${std.text.show(trip)}")
+                }
+                body = intervene(body, RETRIES[turn.attempt.to_u64()])?
+                turn.attempt += 1
+                let recounted = try s.count(body, stop)
+                let tokens = in_time(move recounted, until)?
+                if tokens.to_u64() + max > window { fail soryu.failure("retry would overflow context") }
+                skip = Skip { reasoning: 0, text: 0 }
+            },
+        }
+    }
+}

@@ -1,0 +1,177 @@
+/// The workspace inside a Harbor container, reached through a local HTTP bridge.
+namespace soryu.harbor
+
+const SECOND: u64 = 1_000_000_000
+const CHUNK: u64 = 1024 * 1024
+
+pub struct Bridge {
+    priv port: u16
+    priv token: str
+    /// Set for a copy of a checkpoint.
+    priv isolated: Option<str>
+}
+
+pub fn bridge(port: u64, token: str) -> Bridge fails { soryu.Failure } {
+    let good = port > 0 && port < 65536 && port != 8080 && port != 5800 && token.len() >= 32 && std.slice.all(std.bytes.of_str(token).view_of(), { c => c > 0x20 && c < 0x7F })
+    if !good { fail soryu.failure("invalid bridge endpoint or token") }
+    Bridge { port: port.to_u16(), token: token.clone(), isolated: .None }
+}
+
+priv fn quote(s: str) -> str { "'${s.replace("'", "'\"'\"'")}'" }
+priv fn deadline(s: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + s * SECOND }
+
+priv fn Bridge.request(b: Bridge, command: str, limit: u64, transaction: bool, until: u64, stop: std.tasks.CancelToken) -> soryu.tools.Ran needs { soryu.Machine } fails { soryu.Failure } {
+    let isolated: std.json.Value = if b.isolated is .Some(id) { soryu.json.str(id) } else { .Null }
+    let body = soryu.json.object([
+        ("command", soryu.json.str(command)), ("bash", .Bool(true)), ("timeout", soryu.json.num(limit)), ("transaction", .Bool(transaction)), ("isolated", isolated),
+    ])
+    let now = std.sys.Clock.now()
+    if stop.is_cancelled() { fail soryu.failure("cancelled") }
+    if now >= until { fail soryu.failure("Harbor deadline") }
+    let left = (until - now) / 1_000_000 + 1
+    provide { http.TlsNone } {
+        let plain = http.ClientRequest.post("http://127.0.0.1:${b.port}/tool").with_json_body(soryu.json.encode(body))
+        let signed = http.ClientRequest.with_bearer(move plain, b.token) catch { _ => fail soryu.failure("invalid bridge endpoint or token") }
+        let timed = http.ClientRequest.with_timeout(move signed, http.ClientTimeout { connect_ms: 0, headers_ms: left, total_ms: left, idle_ms: 0 })
+        let asked = http.ClientRequest.with_max_response_bytes(move timed, soryu.process.CAP * 6)
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(b.port), .None) catch { e => fail soryu.io_failure(e).context("Harbor bridge unavailable") }
+        let stream = http.HttpStream.open_fd_with_cancel(move fd, asked, http.StreamConfig { allow_http: true, allow_private_ips: true }, stop) catch { e => fail lost("Harbor request failed", e, until, stop) }
+        defer http.HttpStream.close(move stream)
+        let code = stream.status()
+        if code < 200 || code > 299 { fail soryu.failure("Harbor HTTP ${soryu.splash.status_text(code)}") }
+        let all: Vec<u8> = []
+        loop {
+            let chunk = http.HttpStream.next_chunk_with_cancel(mut stream, stop) catch { e => fail lost("Harbor response", e, until, stop) }
+            if chunk is .Some(bytes) {
+                if all.len() + bytes.len() > soryu.process.CAP * 6 { fail soryu.failure("Harbor response: length limit exceeded") }
+                all.append_cloned(bytes)
+            } else { break }
+        }
+        let v = soryu.json.parse(std.text.from_utf8_lossy(all)) catch { _ => fail soryu.failure("invalid Harbor response") }
+        let status = soryu.json.field(v, "code").as_i64() ?? fail soryu.failure("invalid Harbor response")
+        if status < -2147483648 || status > 2147483647 { fail soryu.failure("invalid Harbor response") }
+        soryu.tools.Ran {
+            code: status.to_i32(), stdout: soryu.json.text(v, "stdout") ?? fail soryu.failure("invalid Harbor response"),
+            stderr: soryu.json.text(v, "stderr") ?? fail soryu.failure("invalid Harbor response"), read_only: false,
+        }
+    }
+}
+
+priv fn lost(what: str, e: http.ClientError, until: u64, stop: std.tasks.CancelToken) -> soryu.Failure needs { std.sys.Clock, std.tasks.Tasks } {
+    if stop.is_cancelled() { return soryu.failure("cancelled") }
+    if std.sys.Clock.now() >= until { return soryu.failure("Harbor deadline") }
+    soryu.failure("$e").context(what)
+}
+
+priv fn Bridge.write(b: Bridge, path: str, text: str, limit: u64, until: u64, stop: std.tasks.CancelToken) -> soryu.tools.Ran needs { soryu.Machine } fails { soryu.Failure } {
+    let start = b.request("mkdir -p -- \"$$(dirname -- $path)\" && mktemp -- $path.soryu.XXXXXXXX", limit, false, until, stop)?
+    if start.code != 0 { return start }
+    let name = start.stdout.clone()
+    while name.ends_with("\n") { name = name[0..name.len() - 1].clone() }
+    let tmp = quote(name)
+    let data = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + 60000, data.len())
+        let out = b.request("printf %s ${std.enc.base64_str(data.view_of()[at..to], .Standard)} | base64 -d >> $tmp", limit, false, until, stop)?
+        if out.code != 0 { return out }
+        at = to
+    }
+    b.request("if [ -e $path ]; then chmod --reference=$path $tmp || exit 1; fi; mv -fT -- $tmp $path", limit, false, until, stop)?
+}
+
+const DIGEST: str = "set -o pipefail; find . -type d \\( -name .git -o -name .audit -o -name .worktree -o -name target -o -name __pycache__ -o -name .pytest_cache -o -name node_modules \\) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum"
+
+/// Runs one tool. The search never uses one workspace from two tasks at once.
+pub fn Bridge.execute(b: Bridge, name: str, args: std.json.Value, stop: std.tasks.CancelToken) -> soryu.tools.Ran needs { soryu.Machine } fails { soryu.Failure } {
+    let limit = soryu.tools.seconds(args)
+    let until = deadline(limit + 8)
+    let path = quote(soryu.json.text(args, "path") ?? ".")
+    let command = match name {
+        "bash" => soryu.tools.bash_script(args)?,
+        "_digest" => DIGEST,
+        "ls" => "ls -A -- $path",
+        "glob" => "find $path -type f -name ${quote(soryu.tools.arg(args, "pattern")?)}",
+        "grep" => "grep -rnE -- ${quote(soryu.tools.arg(args, "pattern")?)} $path",
+        "todolist" => "printf %s ${quote(soryu.json.encode(soryu.json.field(args, "todos")))}",
+        "write" => return b.write(path, soryu.tools.arg(args, "content")?, limit, until, stop)?,
+        "read" | "edit" => {
+            let now = b.request("cat -- $path", limit, false, until, stop)?
+            if now.code != 0 { return now }
+            if name == "read" {
+                now.stdout = soryu.tools.lines(now.stdout, args)
+                return now
+            }
+            if now.stdout.contains("[Output truncated") || now.stdout.contains("\0") || now.stdout.contains("�") { return soryu.tools.Ran.failure("refusing edit of incomplete or binary file") }
+            let text = soryu.tools.edited(now.stdout, args) catch { e => return soryu.tools.Ran.failure(e.full()) }
+            return b.write(path, text, limit, until, stop)?
+        },
+        _ => fail soryu.failure("unknown remote tool $name"),
+    }
+    let out = b.request(command, limit, false, until, stop)?
+    if name == "grep" && out.code == 1 && out.stdout.is_empty() && out.stderr.is_empty() { out.stdout = "No matches." }
+    out
+}
+
+priv fn key(id: str) -> str fails { soryu.Failure } {
+    let good = id.len() == 36 && std.slice.all(std.bytes.of_str(id).view_of(), { c => c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
+    if !good { fail soryu.failure("invalid checkpoint") }
+    id.clone()
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { soryu.Failure } { std.Uuid.text(std.Uuid.v4() catch { e => fail soryu.failure("no randomness: $e") }) }
+
+priv fn Bridge.transaction(b: Bridge, operation: str, id: str, parameters: str, stop: std.tasks.CancelToken) -> str needs { soryu.Machine } fails { soryu.Failure } {
+    let command = "operation=$operation\nkey=${key(id)?}\n$parameters\n${soryu.workspace.TRANSACTION}"
+    let out = b.request(command, 120, true, deadline(128), stop)?
+    if out.code != 0 { fail soryu.failure("workspace $operation failed: ${out.stderr} ${out.stdout}") }
+    out.stdout
+}
+
+pub fn Bridge.checkpoint(b: Bridge, stop: std.tasks.CancelToken) -> str needs { soryu.Machine } fails { soryu.Failure } {
+    let id = new_id()?
+    let _ = b.transaction("checkpoint", id, "", stop)?
+    id
+}
+
+pub fn Bridge.restore(b: Bridge, id: str, stop: std.tasks.CancelToken) needs { soryu.Machine } fails { soryu.Failure } {
+    let _ = b.transaction("restore", id, "", stop)?
+}
+
+pub fn Bridge.isolate(b: Bridge, id: str, stop: std.tasks.CancelToken) -> Bridge needs { soryu.Machine } fails { soryu.Failure } {
+    let copy = new_id()?
+    let _ = b.transaction("spawn", id, "dest=$$store/iso-$copy\nmkdir -p \"$$dest/root/tmp\" || exit 1", stop)?
+    Bridge { port: b.port, token: b.token.clone(), isolated: .Some(copy) }
+}
+
+pub fn Bridge.diff(b: Bridge, base: str, target: str, stop: std.tasks.CancelToken) -> str needs { soryu.Machine } fails { soryu.Failure } {
+    soryu.workspace.normalize(b.transaction("diff", base, "other=${key(target)?}", stop)?, base, target)
+}
+
+/// The changes between two checkpoints. They can exceed one response, so they come in pieces.
+pub fn Bridge.patch(b: Bridge, base: str, target: str, stop: std.tasks.CancelToken) -> Vec<u8> needs { soryu.Machine } fails { soryu.Failure } {
+    let file = "$$store/patch-${new_id()?}"
+    let told = b.transaction("stats", base, "other=${key(target)?}\ndest=$file", stop)?
+    let size = std.num.parse_u64(soryu.text.trim(told)) catch { _ => fail soryu.failure("invalid patch size") }
+    let all: Vec<u8> = []
+    let index: u64 = 0
+    while all.len() < size {
+        let out = b.request("set -o pipefail; dd if=$file bs=$CHUNK skip=$index count=1 2>/dev/null | base64 | tr -d '\\n'", 22, true, deadline(30), stop)?
+        if out.code != 0 { fail soryu.failure("reading patch failed: ${out.stderr}") }
+        let data = std.enc.base64_decode_vec(std.bytes.of_str(soryu.text.trim(out.stdout)), .Standard) catch { _ => fail soryu.failure("invalid workspace patch") }
+        if data.len() != std.num.min(CHUNK, size - all.len()) { fail soryu.failure("short workspace patch") }
+        all.append_cloned(data)
+        index += 1
+    }
+    let _ = try b.request("rm -f -- $file", 2, true, deadline(10), stop)
+    all
+}
+
+/// Removes the copy, also after the search was cancelled.
+pub fn Bridge.close(b: Bridge) needs { soryu.Machine } {
+    if b.isolated is .Some(id) {
+        let late = std.tasks.CancelSource.new()
+        defer late.close()
+        let _ = try b.request("rm -rf -- \"$$store/iso-$id\"", 10, true, deadline(15), late.token())
+    }
+}

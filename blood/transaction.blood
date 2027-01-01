@@ -1,0 +1,146 @@
+namespace soryu.workspace
+
+/// Copies, restores and compares a workspace. Harbor runs the same script inside its container.
+pub const TRANSACTION: str = """
+set -eo pipefail
+shopt -s nullglob dotglob
+export LC_ALL=C
+[[ "$$PWD" != / && "$$store" != "$$PWD"/* && -d "$$store" && ! -L "$$store" ]]
+if [[ "$$OSTYPE" == darwin* ]]; then
+    copy=(/bin/cp -cRpP)
+else
+    copy=(cp --reflink=auto -a)
+fi
+entries() {
+    files=()
+    for path in "$$1"/*; do
+        case "$${path##*/}" in .git|.audit|.worktree) continue ;; esac
+        files+=("$$path")
+    done
+}
+snapshot() {
+    mkdir "$$2"
+    entries "$$1"
+    if (($${#files[@]})); then "$${copy[@]}" "$${files[@]}" "$$2/"; fi
+}
+src="$$store/$$key"
+case "$$operation" in
+    checkpoint)
+        mkdir "$$src"
+        snapshot "$$PWD" "$$src/work"
+        if [[ -n "$$results" && -d "$$results" ]]; then
+            [[ ! -L "$$results" ]]
+            snapshot "$$results" "$$src/results"
+        fi
+        touch "$$src/ready"
+        ;;
+    spawn)
+        [[ -f "$$src/ready" ]]
+        "$${copy[@]}" "$$src/work" "$$dest/work"
+        if [[ -d "$$src/results" ]]; then
+            "$${copy[@]}" "$$src/results" "$$dest/root/results"
+        fi
+        ;;
+    restore)
+        [[ -f "$$src/ready" && -d "$$src/work" ]]
+        stage=$$(mktemp -d "$$store/stage.XXXXXXXX")
+        "$${copy[@]}" "$$src/work" "$$stage/work"
+        roots=("$$PWD")
+        names=(work)
+        if [[ -n "$$results" && ( -d "$$src/results" || -d "$$results" ) ]]; then
+            [[ ! -L "$$results" ]]
+            if [[ -d "$$src/results" ]]; then
+                "$${copy[@]}" "$$src/results" "$$stage/results"
+            else
+                mkdir "$$stage/results"
+            fi
+            mkdir -p "$$results"
+            roots+=("$$results")
+            names+=(results)
+        fi
+        mkdir "$$stage/old"
+        old=()
+        new=()
+        rollback() {
+            trap - EXIT
+            for ((j=$${#new[@]}-1; j>=0; j--)); do mv "$${new[j]}" "$$stage/new$$j"; done
+            for ((j=$${#old[@]}-1; j>=0; j--)); do mv "$$stage/old/$$j" "$${old[j]}"; done
+        }
+        trap rollback EXIT
+        for i in "$${!roots[@]}"; do
+            root=$${roots[i]}
+            entries "$$root"
+            for path in "$${files[@]}"; do
+                mv "$$path" "$$stage/old/$${#old[@]}"
+                old+=("$$path")
+            done
+            for path in "$$stage/$${names[i]}"/*; do
+                mv "$$path" "$$root/"
+                new+=("$$root/$${path##*/}")
+            done
+        done
+        if [[ -n "$$results" && ! -d "$$src/results" && -d "$$results" ]]; then
+            rmdir "$$results"
+        fi
+        trap - EXIT
+        rm -rf "$$stage"
+        ;;
+    diff|stats)
+        cd "$$store"
+        [[ -f "$$key/ready" && -f "$$other/ready" ]]
+        manifest() (
+            cd "$$1"
+            if [[ "$$OSTYPE" == darwin* ]]; then
+                find . ! -type d -exec stat -f '%p %N' {} +
+            else
+                find . ! -type d -exec stat -c '%f %n' {} +
+            fi
+        )
+        stage=$$(mktemp -d "$$store/diff.XXXXXXXX")
+        trap 'rm -rf "$$stage"' EXIT
+        manifest "$$key" | sort > "$$stage/a"
+        manifest "$$other" | sort > "$$stage/b"
+        modes() {
+            { diff -U0 "$$stage/a" "$$stage/b" || [[ $$? == 1 ]]; } | sed -n 's/^\\([-+][0-9a-f]*\\) \\.\\//mode \\1 /p'
+        }
+        if [[ "$$operation" == stats ]]; then
+            modes > "$$dest"
+            # Why: Normalize headers before compression so timestamps and UUIDs cannot break a tie.
+            { diff -rauN --no-dereference "$$key" "$$other" || [[ $$? == 1 ]]; } |
+                sed -e '/^diff /{' -e "s|^diff .* $$key/\\(.*\\) $$other/.*|file \\1|" \\
+                    -e n -e N -e d -e '}' -e "s|^Symbolic links $$key/\\(.*\\) and $$other/.*|file \\1|" >> "$$dest"
+            wc -c < "$$dest"
+        else
+            { modes; diff -ruN --no-dereference "$$key" "$$other" || [[ $$? == 1 ]]; } |
+                { head -c 4194304; cat >/dev/null; }
+        fi
+        ;;
+esac
+"""
+
+/// A diff without timestamps and checkpoint names, so that equal changes give equal text.
+pub fn normalize(diff: str, base: str, target: str) -> str {
+    let out = ""
+    let prefix = "$base/"
+    let separator = " $target/"
+    let headers: u64 = 0
+    for line in soryu.text.lines(diff) {
+        let changed = line.starts_with("diff ")
+        if changed || line.starts_with("Binary files ") || line.starts_with("Symbolic links ") || line.starts_with("Files ") {
+            if (try line.find(prefix)).ok() is .Some(at) {
+                let rest: str = line[at + prefix.len()..line.len()].clone()
+                let end = rest.find(separator) ?? rest.len()
+                let path: str = rest[0..end].clone()
+                if !changed && path.ends_with(" and") { path = path[0..path.len() - 4].clone() }
+                out.push("file $path\n")
+            }
+            headers = if changed { 2 } else { 0 }
+            if !changed { out.push("${line[0..soryu.text.word_end(line)]} differ\n") }
+        } else if headers > 0 && (line.starts_with("+++ ") || line.starts_with("--- ")) {
+            headers -= 1
+        } else {
+            out.push("$line\n")
+        }
+    }
+    out
+}

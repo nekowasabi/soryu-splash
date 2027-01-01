@@ -1,0 +1,41 @@
+namespace soryu.action
+
+priv fn args(text: str) -> std.json.Value { soryu.json.object([("command", soryu.json.str(text))]) }
+
+test "the same action on an unchanged tree runs once" {
+    let g = Guard.new()
+    for n in 0..285 {
+        let got = g.check(n, "bash", args("cat a"), "same", n.to_u32() + 1)
+        if n == 0 { assert got is .Run } else { assert got is .Block { source: 1, escalate } && escalate == (n > 1) }
+    }
+    assert g.check(285, "bash", args("cat a"), "edited", 2) is .Run
+}
+
+test "sparse repeats are bounded until the user speaks again" {
+    let g = Guard.new()
+    let ran: u64 = 0
+    for i in [93u64, 101, 109, 114, 136, 141, 155, 160, 180, 185] {
+        let _ = g.check(i - 1, "read", args("file$i"), "same", i.to_u32() - 1)
+        if g.check(i, "bash", args("inspect"), "same", i.to_u32()) is .Run { ran += 1 }
+    }
+    assert ran == 3
+    g.begin_request()
+    assert g.check(186, "bash", args("inspect"), "same", 186) is .Run
+}
+
+test "alternating between two trees is still a loop" {
+    let g = Guard.new()
+    let ran: u64 = 0
+    for turn in 1..=7 {
+        let side = if turn % 2 == 1 { "a" } else { "b" }
+        if g.check(turn, "bash", args("inspect-$side"), side, turn.to_u32()) is .Run { ran += 1 }
+    }
+    assert ran == 4
+}
+
+test "a saved guard goes on where it was" {
+    let g = Guard.new()
+    let _ = g.check(1, "bash", args("x"), "t", 1)
+    let back = Guard.from_json(g.to_json())?
+    assert back.check(2, "bash", args("x"), "t", 2) is .Block { source: 1, .. }
+}

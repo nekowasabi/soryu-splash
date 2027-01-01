@@ -1,0 +1,53 @@
+/// Absolute, resolved paths compared by whole components.
+namespace soryu.paths
+
+pub fn within(path: str, root: str) -> bool { path == root || root == "/" || (path.starts_with(root) && path.byte(root.len()) == '/') }
+
+/// `path` and every directory above it, innermost first.
+pub fn ancestors(path: str) -> Vec<str> {
+    let all: Vec<str> = [path.clone()]
+    let at = path.clone()
+    while (try std.path.parent(at)).ok() is .Some(up) {
+        if up == at { break }
+        all.push(up.clone())
+        at = up
+    }
+    all
+}
+
+pub fn parent(path: str) -> Option<str> { try std.path.parent(path) }
+
+pub fn name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .File
+}
+
+pub fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .Symlink
+}
+
+pub fn resolve(path: str) -> str needs { std.sys.Fs } fails { soryu.Failure } {
+    let real = std.sys.Fs.resolve(path) catch { e => fail soryu.io_failure(e) }
+    // `resolve` lets missing names at the end through.
+    let _ = std.sys.Fs.lstat(real) catch { e => fail soryu.io_failure(e) }
+    real
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { soryu.Failure } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: at } => fail soryu.io_failure(std.sys.IoError { kind, path: at }),
+        std.Malformed { .. } => fail soryu.failure("stream did not contain valid UTF-8"),
+    }
+}

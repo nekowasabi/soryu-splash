@@ -1,0 +1,46 @@
+namespace soryu.memory
+
+priv fn message(role: str, text: str) -> std.json.Value { soryu.json.object([("role", soryu.json.str(role)), ("content", soryu.json.str(text))]) }
+priv fn said(m: std.json.Value) -> str { soryu.json.text(m, "content") ?? "" }
+
+test "a rebuild keeps the current request last and one summary" {
+    let all: Vec<std.json.Value> = [message("system", "system"), message("user", "original goal"), message("tool", "old tool result"), message("user", "earlier request"), message("user", "current request")]
+    for _ in 0..2 {
+        rebuild(mut all, .Null, .None)
+        assert all.len() == 5
+        assert said(all[4]) == "current request"
+        assert soryu.json.flag(all[3], "internal")
+        assert said(all[3]).contains("old tool result")
+    }
+    all.push(message("tool", "actual result"))
+    rebuild(mut all, .Null, .None)
+    assert said(all[3]) == "current request"
+    let summary = said(all[4])
+    assert summary.contains("Recent tool results")
+    assert summary.find("old tool result")? < summary.find("actual result")?
+}
+
+test "saved output is read in pieces that join without a gap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let m = open(dir.path(), "owner", [])?
+        let id = m.next_id()
+        let _ = m.save(1, "${"日".repeat(7000)}${"文".repeat(7000)}")?
+        let got = ""
+        let offset: u64 = 1
+        loop {
+            let piece = m.recall("mem_read", soryu.json.object([("id", soryu.json.num(id.to_u64())), ("offset", soryu.json.num(offset))]))?
+            let foot = piece.find("\nBytes ") ?? piece.len()
+            got.push(piece[0..foot])
+            if foot == piece.len() { break }
+            let at = piece.find("next offset ")? + 12
+            let next = std.num.parse_u64(piece[at..piece.len()])?
+            assert next > offset
+            offset = next
+        }
+        assert got.split("日").len() == 7000
+        assert got.split("文").len() == 7001
+        assert m.recall("mem_grep", soryu.json.object([("query", soryu.json.str("zzz")), ("id", soryu.json.num(id.to_u64()))]))? == "No matches."
+    }
+}

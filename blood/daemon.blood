@@ -1,0 +1,952 @@
+/// The local service: sessions, their files, and the HTTP routes in front of them.
+namespace soryu.daemon
+
+/// Resident sessions are capped, so a long-lived daemon does not keep every history it ever read.
+const SESSION_LIMIT: u64 = 64
+const IDLE_NS: u64 = 600_000_000_000
+const MOST_BODY: u64 = 8 * 1024 * 1024
+/// How soon a blocked wait notices a shutdown or a cancellation.
+const LOOK_NS: u64 = 20_000_000
+pub const IDLE_HEADER: str = "x-soryu-idle-shutdown"
+pub const WORKDIR_HEADER: str = "x-soryu-workdir"
+const INTERRUPTED: str = "[soryu] The previous request was interrupted. Do not resume it unless asked. Check the workspace before retrying."
+
+pub struct Endpoint { pub home: str, pub socket: str, pub token: str }
+
+priv fn private_dirs(path: str) needs { std.sys.Fs } fails { soryu.Failure } {
+    if soryu.paths.is_dir(path) { return }
+    if soryu.paths.parent(path) is .Some(up) { private_dirs(up)? }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { e => { if !soryu.paths.is_dir(path) { fail soryu.io_failure(e) } } }
+}
+
+/// The private state directory and the socket.
+pub fn endpoint_paths(create: bool) -> (str, str) needs { soryu.Machine } fails { soryu.Failure } {
+    let given = std.sys.Env.var("SORYU_HOME") ?? "${soryu.home()?}/.local/state/soryu"
+    if create { private_dirs(given)? }
+    let home = soryu.paths.resolve(given)?
+    let stat = std.sys.Fs.stat(home) catch { e => fail soryu.io_failure(e) }
+    if !(stat.kind is .Dir) || (stat.mode & 0o077) != 0 { fail soryu.failure("SORYU_HOME must be private (0700)") }
+    let socket = std.sys.Env.var("SORYU_SOCKET") ?? std.path.join(home, "api.sock")
+    (home, socket)
+}
+
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { soryu.Failure } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch { e => fail soryu.io_failure(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch { e => fail soryu.io_failure(e) }
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail soryu.io_failure(e) }
+}
+
+priv fn uuid() -> str needs { std.sys.Random } fails { soryu.Failure } { std.Uuid.text(std.Uuid.v4() catch { _ => fail soryu.failure("no random source") }) }
+
+pub fn endpoint(server: bool) -> Endpoint needs { soryu.Machine } fails { soryu.Failure } {
+    let (home, socket) = endpoint_paths(server)?
+    let path = std.path.join(home, "token")
+    let token = ""
+    if std.sys.Env.var("SORYU_TOKEN") is .Some(value) {
+        token = value
+    } else if server && !(std.sys.Fs.exists(path) ?? false) {
+        token = "${uuid()?}${uuid()?}".replace("-", "")
+        write_new(path, token)?
+    } else {
+        token = soryu.text.trim(soryu.paths.read_text(path)?)
+    }
+    let plain = true
+    for i in 0..token.len() { if token.byte(i) < 0x21 || token.byte(i) > 0x7E { plain = false } }
+    if token.len() < 32 || !plain { fail soryu.failure("bad SORYU_TOKEN") }
+    Endpoint { home, socket, token }
+}
+
+/// A resident session.
+struct Entry {
+    id: str
+    session: soryu.agent.Session
+    desk: soryu.tasks.Desk
+    /// Held by the request that works on the session.
+    serial: std.sync.Atomic<bool>
+    /// Raised by every cancellation. A request ends once it differs from its first value.
+    epoch: std.sync.Atomic<u64>
+}
+
+priv fn Entry.info(e: Entry) -> std.json.Value {
+    let h = e.session.snapshot().history
+    soryu.json.object([
+        ("id", soryu.json.str(h.id)), ("history_version", soryu.json.num(h.version)), ("workdir", soryu.json.str(e.desk.at.work)),
+        ("effort", soryu.json.str(h.effort.wire())), ("priority", soryu.json.str(h.priority.wire())),
+    ])
+}
+
+priv fn drop_entry(move e: Entry) {
+    let Entry { id: _, session, desk: _, serial: _, epoch: _ } = move e
+    soryu.agent.Session.close(move session)
+}
+
+priv fn let_go(move held: Option<std.sync.Shared<Entry>>) {
+    match move held {
+        .Some(e) => std.sync.Shared.release_with(move e) { move e => drop_entry(move e) },
+        .None => {},
+    }
+}
+
+/// One authorized root and the sessions under it.
+struct Project {
+    root: str
+    data: str
+    key: [u8; 32]
+    hook: Option<str>
+    global: soryu.skills.Catalog
+    sessions: std.sync.Mutex<Vec<std.sync.Shared<Entry>>>
+    /// Held by the one fixed task that may run at a time.
+    contracts: std.sync.Atomic<bool>
+}
+
+priv fn drop_project(move p: Project) {
+    let Project { root: _, data: _, key: _, hook: _, global: _, sessions, contracts: _ } = move p
+    let all = std.sync.Mutex.into_inner(move sessions)
+    all.drain_with { move s => std.sync.Shared.release_with(move s) { move e => drop_entry(move e) } }
+}
+
+priv fn Project.local(p: Project, core: soryu.Core, dir: str) -> soryu.sandbox.Sandbox needs { soryu.Machine } fails { soryu.Failure } {
+    let work = soryu.sandbox.allowed(dir)?
+    if !soryu.paths.within(work, p.root) { fail soryu.failure("workdir outside authorized root") }
+    let at = soryu.sandbox.open(core, work, p.global.roots(), false)?
+    if !soryu.paths.within(at.work, p.root) { fail soryu.failure("workdir outside authorized root") }
+    at
+}
+
+/// Ties a session's cache to the repository it works in.
+priv fn Project.scope(p: Project, at: soryu.sandbox.Sandbox) -> str { std.enc.hex_32(std.hash.blake3_keyed(p.key, at.trust_root())) }
+
+priv fn Project.path(p: Project, id: str) -> str { std.path.join(p.data, "$id.json") }
+
+priv fn Project.save(p: Project, e: Entry) needs { soryu.Machine } fails { soryu.Failure } {
+    let snap = e.session.snapshot()
+    let refs = snap.memory.segments.map { s => s.to_json() }
+    let saved = soryu.json.object([("workdir", soryu.json.str(e.desk.at.work)), ("history", snap.history.to_json()), ("refs", soryu.json.list(refs))])
+    let temp = std.path.join(p.data, ".${uuid()?}")
+    let done = try {
+        write_new(temp, soryu.json.encode(saved))?
+        std.sys.Fs.rename(temp, p.path(snap.history.id)) catch { e => fail soryu.io_failure(e) }
+    }
+    if done is .Err(why) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail why.clone()
+    }
+    if e.session.version() == snap.history.version { e.session.mark_saved() }
+}
+
+priv fn Project.entry(p: Project, id: str, at: soryu.sandbox.Sandbox, state: soryu.agent.Snapshot) -> std.sync.Shared<Entry> {
+    std.sync.Shared.new(Entry {
+        id: id.clone(), session: soryu.agent.restore(state), desk: soryu.tasks.Desk { at: at.clone(), hook: p.hook.clone() },
+        serial: std.sync.Atomic.new(false), epoch: std.sync.Atomic.new(0),
+    })
+}
+
+/// Where `id` is in `all`.
+priv fn position(all: Vec<std.sync.Shared<Entry>>, id: str) -> Option<u64> {
+    let seen = all.view_linear()
+    for i in 0..seen.len { if std.sync.Shared.with(seen[i], { e => e.id == id }) { return .Some(i) } }
+    .None
+}
+
+/// Lets go of idle, saved sessions until the limit holds.
+priv fn evict(mut all: Vec<std.sync.Shared<Entry>>, current: str) {
+    let i: u64 = 0
+    while all.len_linear() > SESSION_LIMIT && i < all.len_linear() {
+        let seen = all.view_linear()
+        let free = std.sync.Shared.strong_count(seen[i]) == 1 && std.sync.Shared.with(seen[i], { e => e.id != current && !e.session.is_dirty() })
+        if !free {
+            i += 1
+            continue
+        }
+        all.swap(i, all.len_linear() - 1)
+        let gone = all.pop_linear() ?? return
+        std.sync.Shared.release_with(move gone) { move e => drop_entry(move e) }
+    }
+}
+
+priv fn Project.insert(p: Project, at: soryu.sandbox.Sandbox, state: soryu.agent.Snapshot) -> std.sync.Shared<Entry> needs { soryu.Machine } fails { soryu.Failure } {
+    let id = state.history.id.clone()
+    p.sessions.with { mut all =>
+        if position(all, id).is_some() || (std.sys.Fs.exists(p.path(id)) ?? true) { fail soryu.failure("session already exists") }
+        let made = p.entry(id, at, state)
+        errdefer std.sync.Shared.release_with(move made) { move e => drop_entry(move e) }
+        std.sync.Shared.with(made, { e => try p.save(e) })?
+        all.push_linear(std.sync.Shared.share(made))
+        evict(mut all, id)
+        move made
+    }
+}
+
+priv fn Project.find(p: Project, core: soryu.Core, id: str) -> std.sync.Shared<Entry> needs { soryu.Machine } fails { soryu.Failure } {
+    let _ = std.Uuid.parse(id) catch { _ => fail soryu.failure("invalid session id") }
+    p.sessions.with { mut all =>
+        if position(all, id) is .Some(i) {
+            let known = std.sync.Shared.share(all.view_linear()[i])
+            evict(mut all, id)
+            return move known
+        }
+        let saved = soryu.json.parse(soryu.paths.read_text(p.path(id))?) catch { _ => fail soryu.failure("invalid session file") }
+        let at = p.local(core, soryu.json.text(saved, "workdir") ?? fail soryu.failure("missing field workdir"))?
+        let history = soryu.history.from_json(soryu.json.field(saved, "history"))?
+        if history.id != id || history.salt != p.scope(at) { fail soryu.failure("session scope mismatch") }
+        let refs: Vec<soryu.memory.Segment> = []
+        let list = soryu.json.field(saved, "refs")
+        for i in 0..if list.is_array() { list.len() } else { 0 } { if list.at_view(i) is .Some(r) { refs.push(soryu.memory.Segment.from_json(r.to_owned())?) } }
+        let made = p.entry(id, at, soryu.agent.Snapshot { memory: soryu.memory.open(p.data, id, refs)?, history })
+        all.push_linear(std.sync.Shared.share(made))
+        evict(mut all, id)
+        move made
+    }
+}
+
+@derive(Copy)
+struct Activity { working: u64, since: u64, stopping: bool }
+
+/// Everything the routes share.
+pub struct Server {
+    priv core: soryu.Core
+    priv secret: [u8; 32]
+    priv projects: Vec<Project>
+    priv activity: std.sync.Mutex<Activity>
+}
+
+priv fn Server.project(s: Server, i: u64) -> view Project from { s } { s.projects.items[i] }
+
+/// Admits one model request. False once the server is stopping for being idle.
+priv fn Server.begin(s: Server) -> bool {
+    s.activity.with { mut a =>
+        if !a.stopping { a.working += 1 }
+        !a.stopping
+    }
+}
+
+priv fn Server.finish(s: Server) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    s.activity.with { mut a =>
+        a.working -= 1
+        a.since = now
+    }
+}
+
+/// Whether nothing ran for `limit`. From then on no request is admitted.
+priv fn Server.expired(s: Server, limit: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    s.activity.with { mut a =>
+        if a.working == 0 && now - a.since >= limit { a.stopping = true }
+        a.stopping
+    }
+}
+
+struct Request {
+    method: http.Method
+    path: str
+    /// Names in lower case.
+    headers: Vec<(str, str)>
+    body: Vec<u8>
+}
+
+priv fn Request.values(r: Request, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for (key, value) in r.headers { if key == name { found.push(value.clone()) } }
+    found
+}
+
+struct Reply { status: u16, headers: str, body: str }
+
+priv fn answer(status: u16, v: std.json.Value) -> Reply { Reply { status, headers: "content-type: application/json\r\n", body: soryu.json.encode(v) } }
+priv fn problem(status: u16, message: str) -> Reply { answer(status, soryu.json.object([("error", soryu.json.object([("message", soryu.json.str(message))]))])) }
+priv fn plain(status: u16, text: str) -> Reply { Reply { status, headers: "content-type: text/plain; charset=utf-8\r\n", body: text.clone() } }
+priv fn stopping() -> Reply { Reply { status: 503, headers: "content-type: text/plain; charset=utf-8\r\n$IDLE_HEADER: 1\r\n", body: "soryu idle shutdown" } }
+
+priv fn Reply.write(r: Reply, client: std.os.Fd) needs { std.sys.Net } {
+    let head = "${http.status_line(r.status)}${r.headers}content-length: ${r.body.len()}\r\nconnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(client, "$head${r.body}")
+}
+
+/// Waits a moment for more input. None when there was none.
+priv fn receive(mut poller: std.sys.Poller, client: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Poll, std.sys.Net } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let n = std.sys.Poll.wait(mut poller, mut ready, .Some(LOOK_NS)) ?? return .Some(0)
+    if n == 0 { return .None }
+    .Some(std.sys.Net.recv(client, mut into) ?? 0)
+}
+
+priv fn watch(client: std.os.Fd) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    poller
+}
+
+/// Reads one request. None when the client left, or the server stops before a request began.
+priv fn read_request(client: std.os.Fd, halt: std.sync.Atomic<bool>) -> Result<Option<Request>, Reply> needs { soryu.Machine } {
+    let poller = watch(client) ?? return .Ok(.None)
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let end: u64 = 0
+    loop {
+        let found: Option<u64> = try http.scan_head(rx, mut scanned)
+        if found is .Some(at) {
+            end = at
+            break
+        }
+        if rx.len() > 1024 * 1024 { return .Err(plain(431, "")) }
+        match receive(mut poller, client, mut rx) {
+            .Some(0) => return .Ok(.None),
+            .Some(_) => {},
+            .None => if halt.load(.Relaxed) && rx.is_empty() { return .Ok(.None) },
+        }
+    }
+    let head = http.parse_head(rx, end) catch { e => return .Err(plain(e.status, "")) }
+    let headers: Vec<(str, str)> = []
+    let top = std.text.from_utf8_lossy(rx.view_of()[0..end])
+    let lines = top.split("\r\n")
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let value: str = lines[i][colon + 1..lines[i].len()].clone()
+        let key: str = lines[i][0..colon].clone()
+        let (low, trimmed) = (std.text.ascii_lower_str(key).clone(), value.trim().clone())
+        headers.push((low, trimmed))
+    }
+    let words = lines[0].split(" ")
+    let target = if words.len() > 1 { words[1].clone() } else { "" }
+    let path: str = target[0..target.find("?") ?? target.len()].clone()
+    if !head.chunked && head.content_length > MOST_BODY { return .Err(plain(413, "Failed to buffer the request body: length limit exceeded")) }
+    if head.expect_continue { let _ = try std.sys.Net.send(client, "HTTP/1.1 100 Continue\r\n\r\n") }
+    let body = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    let at = end
+    loop {
+        if head.chunked {
+            at += decoder.feed_bounded(rx.view_of()[at..rx.len()], mut body, MOST_BODY) catch {
+                http.BodyTooLarge { .. } => return .Err(plain(413, "Failed to buffer the request body: length limit exceeded")),
+                _ => return .Err(plain(400, "")),
+            }
+            if decoder.is_done() { break }
+        } else if rx.len() - end >= head.content_length {
+            body.push_bytes(rx.view_of()[end..end + head.content_length])
+            break
+        }
+        if receive(mut poller, client, mut rx) is .Some(0) { return .Ok(.None) }
+    }
+    .Ok(.Some(Request { method: head.method, path, headers, body: std.bytes.Bytes.into_vec(move body) }))
+}
+
+/// The body as JSON, or why it cannot be read.
+priv fn Request.json(r: Request) -> Result<std.json.Value, Reply> {
+    let kinds = r.values("content-type")
+    let kind = if kinds.is_empty() { "" } else { std.text.ascii_lower_str(kinds[0]) }
+    let name = kind[0..kind.find(";") ?? kind.len()].trim()
+    if name != "application/json" && !(name.starts_with("application/") && name.ends_with("+json")) {
+        return .Err(plain(415, "Expected request with `Content-Type: application/json`"))
+    }
+    let text = std.text.from_utf8(r.body) catch { _ => return .Err(plain(400, "Failed to parse the request body as JSON: invalid unicode code point")) }
+    let v = soryu.json.parse(text) catch { _ => return .Err(plain(400, "Failed to parse the request body as JSON")) }
+    .Ok(v)
+}
+
+priv fn mistyped(why: soryu.Failure) -> Reply {
+    if why.kind is .InvalidRequest { return plain(400, "Failed to parse the request body as JSON: ${why.message}") }
+    plain(422, "Failed to deserialize the JSON body into the target type: ${why.message}")
+}
+
+/// The project the headers name. None when they name none.
+priv fn Server.named(s: Server, r: Request) -> Option<u64> needs { soryu.Machine } fails { soryu.Failure } {
+    let values = r.values(WORKDIR_HEADER)
+    if values.is_empty() { return .None }
+    if values.len() > 1 { fail soryu.failure("duplicate workdir header") }
+    let raw = std.enc.base64_decode_vec(values[0], .UrlNoPad) catch { _ => fail soryu.failure("invalid workdir header") }
+    let path = std.text.from_utf8(raw) catch { _ => fail soryu.failure("invalid workdir header") }
+    if !path.starts_with("/") { fail soryu.failure("absolute workdir required") }
+    .Some(s.resolve(path)?)
+}
+
+priv fn Server.resolve(s: Server, dir: str) -> u64 needs { soryu.Machine } fails { soryu.Failure } {
+    let work = soryu.sandbox.allowed(dir)?
+    let all = s.projects.view_linear()
+    for i in 0..all.len { if soryu.paths.within(work, all[i].root) { return i } }
+    fail soryu.failure("workdir outside authorized root")
+}
+
+priv fn Server.selected(s: Server, r: Request) -> u64 needs { soryu.Machine } fails { soryu.Failure } {
+    if s.named(r)? is .Some(i) { return i }
+    if s.projects.len_linear() != 1 { fail soryu.failure("project workdir required") }
+    0
+}
+
+struct Create {
+    workdir: str
+    id: Option<str>
+    effort: soryu.Effort
+    priority: soryu.Priority
+    keep_reasoning: bool
+    require_verification: bool
+    sampling: soryu.Sampling
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool {
+    if v is .Object { keys, .. } { for i in 0..keys.len() { if keys[i] == key { return true } } }
+    false
+}
+
+/// The word under `key`, one of a fixed set. Rust reads any other type as a syntax error.
+priv fn choice(v: std.json.Value, key: str) -> Option<str> fails { soryu.Failure } {
+    if has(v, key) && soryu.json.text(v, key).is_none() { fail soryu.failure_of(.InvalidRequest, "expected value") }
+    word(v, key)?
+}
+
+/// The word under `key`. None when the key is absent.
+priv fn word(v: std.json.Value, key: str) -> Option<str> fails { soryu.Failure } {
+    if !has(v, key) { return .None }
+    .Some(soryu.json.text(v, key) ?? fail soryu.failure("invalid type for `$key`, expected a string"))
+}
+
+priv fn truth(v: std.json.Value, key: str) -> bool fails { soryu.Failure } {
+    if !has(v, key) { return false }
+    soryu.json.field(v, key).as_bool() ?? fail soryu.failure("invalid type for `$key`, expected a boolean")
+}
+
+priv fn create_of(v: std.json.Value) -> Create fails { soryu.Failure } {
+    let workdir = word(v, "workdir")? ?? fail soryu.failure("missing field `workdir`")
+    let id: Option<str> = if soryu.json.field(v, "session_id").is_null() { .None } else { word(v, "session_id")? }
+    let effort = choice(v, "effort")? ?? "high"
+    let priority = choice(v, "priority")? ?? "normal"
+    let reasoning = choice(v, "reasoning")? ?? "keep_recent_reasoning"
+    if reasoning != "keep_recent_reasoning" && reasoning != "lean" { fail soryu.failure("unknown variant `$reasoning`, expected `lean` or `keep_recent_reasoning`") }
+    Create {
+        workdir, id,
+        effort: soryu.Effort.parse(effort) ?? fail soryu.failure("unknown variant `$effort`, expected one of `low`, `medium`, `high`, `xhigh`"),
+        priority: soryu.Priority.parse(priority) ?? fail soryu.failure("unknown variant `$priority`, expected one of `foreground`, `normal`, `background`"),
+        keep_reasoning: reasoning != "lean", require_verification: truth(v, "require_verification")?, sampling: soryu.Sampling.from_json(v)?,
+    }
+}
+
+priv fn Server.create(s: Server, r: Request, ask: Create) -> std.json.Value needs { soryu.Machine } fails { soryu.Failure } {
+    let i = s.resolve(ask.workdir)?
+    if s.named(r)? is .Some(other) { if other != i { fail soryu.failure("session workdir belongs to a different project") } }
+    let p = s.project(i)
+    let at = p.local(s.core, ask.workdir)?
+    ask.sampling.validate()?
+    let id = if ask.id is .Some(text) { std.Uuid.text(std.Uuid.parse(text) catch { _ => fail soryu.failure("invalid session id") }) } else { uuid()? }
+    let system = soryu.json.object([("role", soryu.json.str("system")), ("content", soryu.json.str(soryu.skills.head(p.global)))])
+    let history = soryu.history.new(id, p.scope(at), [system])
+    history.effort = ask.effort
+    history.priority = ask.priority
+    history.keep_reasoning = ask.keep_reasoning
+    history.require_verification = ask.require_verification
+    history.sampling = ask.sampling
+    let made = p.insert(at, soryu.agent.Snapshot { memory: soryu.memory.open(p.data, id, [])?, history })?
+    defer std.sync.Shared.release_with(move made) { move e => drop_entry(move e) }
+    std.sync.Shared.with(made, { e => e.info() })
+}
+
+priv fn Project.list(p: Project) -> Reply needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(p.data) catch { e => return problem(500, soryu.io_failure(e).message) }
+    let ids: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let id: Option<std.Uuid> = try std.Uuid.parse(entry.name[0..entry.name.len() - 5])
+        if id is .Some(known) { ids.push(std.Uuid.text(known)) }
+    }
+    ids.sort()
+    answer(200, soryu.json.object([("sessions", soryu.json.list(ids.map { id => soryu.json.str(id) }))]))
+}
+
+priv fn Project.fork_session(p: Project, core: soryu.Core, parent: Entry, body: std.json.Value) -> Reply needs { soryu.Machine } {
+    let version = soryu.json.uint(body, "history_version") ?? return mistyped(soryu.failure("missing field `history_version`"))
+    let sampling = soryu.Sampling.from_json(body) catch { e => return mistyped(e) }
+    sampling.validate() catch { e => return problem(400, e.message) }
+    let made = try {
+        let child = parent.session.snapshot().fork(uuid()?, version)?
+        child.history.sampling = child.history.sampling.overlay(sampling)
+        p.insert(parent.desk.at, child)?
+    }
+    match move made {
+        .Ok(e) => {
+            let shown = std.sync.Shared.with(e, { e => e.info() })
+            std.sync.Shared.release_with(move e) { move e => drop_entry(move e) }
+            answer(201, shown)
+        },
+        .Err(e) => problem(409, e.message),
+    }
+}
+
+priv fn Project.input(p: Project, core: soryu.Core, e: Entry) -> Reply needs { soryu.Machine } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let own = e.desk.at.catalog(core, never.token()) catch { why => return problem(500, why.message) }
+    let all = p.global.merged(own)
+    let skills: Vec<std.json.Value> = []
+    for name in all.names() { if all.get(name) is .Some(s) { skills.push(soryu.json.object([("name", soryu.json.str(s.name)), ("description", soryu.json.str(s.description))])) } }
+    answer(200, soryu.json.object([("skills", soryu.json.list(skills)), ("history", soryu.json.str(std.path.join(p.data, "input_history")))]))
+}
+
+struct Message { content: str, base: Option<u64>, contract: bool }
+
+priv fn message_of(v: std.json.Value) -> Message fails { soryu.Failure } {
+    let content = word(v, "content")? ?? fail soryu.failure("missing field `content`")
+    let base: Option<u64> = .None
+    if !soryu.json.field(v, "base_version").is_null() { base = .Some(soryu.json.uint(v, "base_version") ?? fail soryu.failure("invalid type for `base_version`, expected u64")) }
+    Message { content, base, contract: truth(v, "contract")? }
+}
+
+/// Waits for `flag` and takes it.
+priv fn take(flag: std.sync.Atomic<bool>, stop: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { soryu.Failure } {
+    while !flag.compare_exchange(false, true, .AcqRel, .Acquire).1 { if stop.wait_timeout(3_000_000) { fail soryu.failure("cancelled") } }
+}
+
+enum Kind { Arena { sampling: soryu.Sampling, task: str }, Interrogate { task: str }, Normal }
+
+/// The skill a message asks for. The workspace's own skills come first.
+priv fn Project.command(p: Project, own: soryu.skills.Catalog, text: str) -> Option<soryu.skills.Skill> {
+    let mine = own.command(text)
+    if mine.is_some() { mine } else { p.global.command(text) }
+}
+
+/// Runs one message to its outcome.
+priv fn Project.drive(p: Project, core: soryu.Core, e: Entry, ask: Message, feed: soryu.tasks.Feed, cursors: soryu.tasks.Cursors, stop: std.tasks.CancelToken) -> soryu.agent.Outcome
+    needs { soryu.Machine } fails { soryu.Failure } {
+    if stop.is_cancelled() { fail soryu.failure("cancelled") }
+    take(e.serial, stop)?
+    defer e.serial.store(false, .Release)
+    let h = e.session.snapshot().history
+    if ask.base is .Some(v) { if v != h.version { fail soryu.failure("stale history version") } }
+    if soryu.text.blank(ask.content) { fail soryu.failure("empty message") }
+    feed.send(soryu.json.object([("type", soryu.json.str("session")), ("data", e.info())]))
+    if ask.contract {
+        take(p.contracts, stop)?
+        defer p.contracts.store(false, .Release)
+        let turn = soryu.Turn.new(h.id, h.version, 0, h.salt)
+        let (status, text) = provide { soryu.Observe.Forward(feed, cursors) } { soryu.contracts.run(core, e.desk.at, ask.content, mut turn, stop)? }
+        return soryu.agent.Outcome { session: h.id, version: h.version, status, text }
+    }
+    let first = h.messages.len() == 1
+    let own = if first || soryu.text.trim_start(ask.content).starts_with("/") { e.desk.at.catalog(core, stop)? } else { soryu.skills.Catalog.empty() }
+    // The kind is settled before anything is saved, so a bad option leaves no trace in the history.
+    let kind: Kind = .Normal
+    let content = ask.content.clone()
+    if p.command(own, content) is .Some(chosen) {
+        if chosen.name == "arena" {
+            let (sampling, task) = soryu.tasks.arena_prefix(content)?
+            content = if task.is_empty() { "/arena" } else { "/arena $task" }
+            kind = .Arena { sampling, task }
+        } else if chosen.name == "interrogate" {
+            let text = soryu.text.trim_start(content)
+            let at = soryu.text.word_end(text)
+            kind = .Interrogate { task: if at < text.len() { text[soryu.text.chars_end(text[at..text.len()], 1) + at..text.len()].clone() } else { "" } }
+        }
+    }
+    let skill = p.command(own, content)
+    let expanded = e.desk.at.prompt(core, skill, content, stop)?
+    let text = if first { "Working directory: ${e.desk.at.work}\nProject skills:\n${own.advertised()}\n$expanded" } else { expanded }
+    e.session.append("user", text, stop)?
+    p.save(e)?
+    let guide: Option<str> = .None
+    if p.global.get("poteto-mode") is .Some(s) { guide = .Some(std.path.join(soryu.paths.parent(s.path) ?? "", "worker.md")) }
+    let lead = soryu.tasks.Lead { desk: e.desk.clone(), guide, crew: soryu.tasks.Crew.new() }
+    defer soryu.tasks.Lead.close(move lead)
+    let (result, remaining) = scope {
+        let crew = fork { lead.serve(core, feed, stop) }
+        let result = provide { soryu.Observe.Forward(feed, cursors) } { try lead.act(core, e.session, feed, kind, stop) }
+        let remaining = try lead.collect()
+        lead.crew.dismiss()
+        std.tasks.Task.join_ok(move crew)
+        (result, remaining)
+    }
+    if stop.is_cancelled() && result is .Err(_) {
+        // The request was saved before the model ran, so its interruption must be saved too.
+        let late = std.tasks.CancelSource.new()
+        defer late.close()
+        e.session.append("user", INTERRUPTED, late.token())?
+    }
+    p.save(e)?
+    match result {
+        .Err(why) => {
+            if !(why.kind is .Approval) { fail why.clone() }
+            soryu.agent.Outcome { session: h.id, version: e.session.version(), status: .Blocked, text: why.message.clone() }
+        },
+        .Ok(done) => {
+            let outcome = done.clone()
+            let children = remaining?
+            if !children.is_empty() {
+                if (children.any { c => !soryu.json.has_text(c, "status", "complete") }) { outcome.status = .Partial }
+                outcome.text.push("\n${soryu.json.encode(soryu.json.list(children))}")
+            }
+            outcome
+        },
+    }
+}
+
+priv fn soryu.tasks.Lead.act(l: soryu.tasks.Lead, core: soryu.Core, parent: soryu.agent.Session, feed: soryu.tasks.Feed, kind: Kind, stop: std.tasks.CancelToken) -> soryu.agent.Outcome
+    needs { soryu.Machine, soryu.Observe } fails { soryu.Failure } {
+    match kind {
+        .Interrogate { task } => l.interrogate(core, parent, task, stop)?,
+        .Arena { sampling, task } => l.arena(core, parent, feed, task, sampling, stop)?,
+        .Normal => {
+            let anchor: Option<soryu.agent.Anchor> = .None
+            provide { soryu.Tools.Lead(core, l, parent) } { soryu.agent.run(core, parent, .None, soryu.agent.Episode.default(), mut anchor, stop)? }
+        },
+    }
+}
+
+/// Sends the text and the reasoning of one reply as chat chunks.
+pub layer soryu.Observe.Chat(feed: soryu.tasks.Feed, id: str): soryu.Observe {
+    fn see(_turn: soryu.Turn, kind: str, data: std.json.Value) {
+        let key = match kind { "text" => "content", "reasoning" => "reasoning_content", _ => return }
+        feed.send(chunk(id, soryu.json.object([(key, data.clone())]), .Null))
+    }
+}
+
+priv fn chunk(id: str, delta: std.json.Value, reason: std.json.Value) -> std.json.Value {
+    let choice = soryu.json.object([("index", soryu.json.num(0)), ("delta", delta.clone()), ("finish_reason", reason.clone())])
+    soryu.json.object([
+        ("id", soryu.json.str(id)), ("object", soryu.json.str("chat.completion.chunk")), ("model", soryu.json.str("glimmer_1_5")), ("choices", soryu.json.list([choice])),
+    ])
+}
+
+/// One chat request without a session. A streamed reply goes to `feed` piece by piece.
+priv fn Server.complete(s: Server, ask: std.json.Value, feed: soryu.tasks.Feed, streamed: bool, stop: std.tasks.CancelToken) -> std.json.Value
+    needs { soryu.Machine } fails { soryu.Failure } {
+    if !soryu.json.field(ask, "messages").is_array() { fail soryu.failure("expected chat messages") }
+    let max = if has(ask, "max_tokens") { soryu.json.uint(ask, "max_tokens") ?? fail soryu.failure("bad output limit") } else { 16384 }
+    if max < 1 || max > 16384 { fail soryu.failure("output limit exceeded") }
+    let salt = std.enc.hex_32(std.hash.blake3_keyed(s.secret, soryu.json.text(ask, "cache_salt") ?? "chat"))
+    let body = soryu.json.with(ask, "cache_salt", .Some(soryu.json.str(salt)))
+    if soryu.json.field(body, "reasoning_effort").is_null() { body = soryu.json.with(body, "reasoning_effort", .Some(soryu.json.str("high"))) }
+    let priority: soryu.Priority = .Normal
+    if !soryu.json.field(body, "priority").is_null() {
+        let word = soryu.json.text(body, "priority") ?? fail soryu.failure("invalid type: expected a string")
+        priority = soryu.Priority.parse(word) ?? fail soryu.failure("unknown variant `$word`, expected one of `foreground`, `normal`, `background`")
+    }
+    let tokens = s.core.splash.count(body, stop)?
+    if tokens > soryu.memory.WINDOW - max.to_u32() { fail soryu.failure("input too long") }
+    let lane = s.core.scheduler.admit(priority, tokens, max.to_u32(), stop)? ?? fail soryu.failure("cancelled")
+    defer s.core.scheduler.release(lane)
+    let id = uuid()?
+    let turn = soryu.Turn.new(id, 0, 1, salt)
+    if streamed { feed.send(chunk(id, soryu.json.object([("role", soryu.json.str("assistant"))]), .Null)) }
+    let reply = if streamed {
+        provide { soryu.Observe.Chat(feed, id) } { s.core.splash.infer(body, mut turn, stop)? }
+    } else {
+        provide { soryu.Observe.Quiet } { s.core.splash.infer(body, mut turn, stop)? }
+    }
+    if reply.finish_reason == "empty" || reply.finish_reason == "invalid_tool" { fail soryu.failure("empty or invalid response") }
+    if streamed {
+        let calls = soryu.json.field(reply.message, "tool_calls")
+        if calls.is_array() {
+            let all: Vec<std.json.Value> = []
+            for i in 0..calls.len() { if calls.at_view(i) is .Some(c) { all.push(soryu.json.with(c.to_owned(), "index", .Some(soryu.json.num(i)))) } }
+            feed.send(chunk(id, soryu.json.object([("tool_calls", soryu.json.list(all))]), .Null))
+        }
+        feed.send(soryu.json.with(chunk(id, soryu.json.object([]), soryu.json.str(reply.finish_reason)), "timings", .Some(reply.timings.clone())))
+        if soryu.json.flag(soryu.json.field(body, "stream_options"), "include_usage") {
+            let last = soryu.json.with(chunk(id, .Null, .Null), "choices", .Some(soryu.json.list([])))
+            feed.send(soryu.json.with(soryu.json.with(last, "usage", .Some(reply.usage.clone())), "metrics", .Some(reply.metrics.clone())))
+        }
+        return .Null
+    }
+    let choice = soryu.json.object([("index", soryu.json.num(0)), ("message", reply.message.clone()), ("finish_reason", soryu.json.str(reply.finish_reason))])
+    soryu.json.object([
+        ("id", soryu.json.str(id)), ("object", soryu.json.str("chat.completion")), ("model", soryu.json.str("glimmer_1_5")), ("choices", soryu.json.list([choice])),
+        ("usage", reply.usage.clone()), ("timings", reply.timings.clone()), ("metrics", reply.metrics.clone()),
+    ])
+}
+
+/// What a streaming request does.
+enum Work {
+    Drive { project: u64, id: str, ask: Message },
+    Chat { ask: std.json.Value },
+}
+
+priv fn Server.work(s: Server, work: Work, entry: Option<std.sync.Shared<Entry>>, feed: soryu.tasks.Feed, stop: std.tasks.CancelToken) needs { soryu.Machine } {
+    match work {
+        .Drive { project, ask, .. } => {
+            if entry is .Some(shared) {
+                let cursors = soryu.tasks.Cursors.new()
+                defer soryu.tasks.Cursors.close(move cursors)
+                let done = std.sync.Shared.with(shared, { e => try s.project(project).drive(s.core, e, ask, feed, cursors, stop) })
+                match done {
+                    .Ok(outcome) => feed.send(soryu.json.object([("type", soryu.json.str("result")), ("data", outcome.to_json())])),
+                    .Err(why) => feed.send(soryu.json.object([("type", soryu.json.str("error")), ("message", soryu.json.str(why.message))])),
+                }
+            }
+        },
+        .Chat { ask } => {
+            let done = try s.complete(ask, feed, true, stop)
+            if done is .Err(why) { feed.send(soryu.json.object([("error", soryu.json.object([("message", soryu.json.str(why.message))]))])) }
+        },
+    }
+    let _ = std.sync.Channel.send(feed.frames, "data: [DONE]\n\n")
+}
+
+/// Streams a request's events until it ends. The request stops when its client leaves or its
+/// session is cancelled.
+priv fn Server.stream(s: Server, client: std.os.Fd, work: Work, entry: Option<std.sync.Shared<Entry>>) needs { soryu.Machine } {
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let feed = soryu.tasks.Feed.new()
+    defer soryu.tasks.Feed.close(move feed)
+    let over = std.sync.Atomic.new(false)
+    let began = if entry is .Some(e) { std.sync.Shared.with(e, { e => e.epoch.load(.Acquire) }) } else { 0 }
+    let _ = try std.sys.Net.send(client, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")
+    scope {
+        let writer = fork {
+            loop {
+                let frame = std.sync.Channel.recv(feed.frames) ?? break
+                if (try std.sys.Net.send(client, frame)) is .Err(_) {
+                    source.cancel()
+                    break
+                }
+            }
+        }
+        let watcher = fork {
+            if (try watch(client)) is .Ok(poller) {
+                let ignored = std.bytes.Bytes.new()
+                while !over.load(.Acquire) {
+                    if receive(mut poller, client, mut ignored) is .Some(0) {
+                        source.cancel()
+                        break
+                    }
+                    ignored.clear()
+                    if entry is .Some(e) { if std.sync.Shared.with(e, { e => e.epoch.load(.Acquire) }) != began { source.cancel() } }
+                }
+                let _ = try std.sys.Poll.close(mut poller)
+            }
+        }
+        s.work(work, entry, feed, source.token())
+        std.sync.Channel.close(feed.frames)
+        std.tasks.Task.join_ok(move writer)
+        over.store(true, .Release)
+        std.tasks.Task.join_ok(move watcher)
+    }
+}
+
+/// Answers one request on `client`.
+priv fn Server.handle(s: Server, client: std.os.Fd, halt: std.sync.Atomic<bool>) needs { soryu.Machine } {
+    let request = match read_request(client, halt) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return,
+        .Err(refused) => {
+            refused.write(client)
+            return
+        },
+    }
+    let bearer = request.values("authorization")
+    let known = false
+    if !bearer.is_empty() { if bearer[0].starts_with("Bearer ") {
+        let key: str = bearer[0][7..bearer[0].len()].clone()
+        known = std.crypto.ct_eq(std.hash.blake3(key), s.secret)
+    } }
+    if !known {
+        problem(401, "unauthorized").write(client)
+        return
+    }
+    if s.route(client, request, halt) is .Some(reply) { reply.write(client) }
+}
+
+/// The reply, or None when the route wrote its own.
+priv fn Server.route(s: Server, client: std.os.Fd, r: Request, halt: std.sync.Atomic<bool>) -> Option<Reply> needs { soryu.Machine } {
+    let parts = r.path.split("/")
+    let post = r.method is .Post
+    let get = r.method is .Get
+    let refused = Reply { status: 405, headers: "", body: "" }
+    if r.path == "/v1/shutdown" {
+        if !post { return .Some(refused) }
+        halt.store(true, .Release)
+        return .Some(answer(200, soryu.json.object([("stopping", .Bool(true))])))
+    }
+    if r.path == "/v1/chat/completions" {
+        if !post { return .Some(refused) }
+        return s.chat(client, r)
+    }
+    if parts.len() < 3 || parts[1] != "v1" || parts[2] != "sessions" || parts.len() > 5 { return .Some(Reply { status: 404, headers: "", body: "" }) }
+    if parts.len() == 3 && post {
+        let body = match r.json() { .Ok(v) => v, .Err(e) => return .Some(e) }
+        let ask = create_of(body) catch { e => return .Some(mistyped(e)) }
+        return .Some(match (try s.create(r, ask)) { .Ok(v) => answer(201, v), .Err(e) => problem(400, e.message) })
+    }
+    let verb = if parts.len() == 5 { parts[4].clone() } else { "" }
+    let wants_post = match verb { "fork" | "messages" | "cancel" => true, "" | "input" => false, _ => return .Some(Reply { status: 404, headers: "", body: "" }) }
+    if wants_post != post || (!wants_post && !get) { return .Some(refused) }
+    let i = s.selected(r) catch { e => return .Some(problem(400, e.message)) }
+    let p = s.project(i)
+    if parts.len() == 3 { return .Some(p.list()) }
+    let body: std.json.Value = .Null
+    if verb == "fork" || verb == "messages" { body = match r.json() { .Ok(v) => v, .Err(e) => return .Some(e) } }
+    let message: Option<Message> = .None
+    if verb == "messages" { message = .Some(message_of(body) catch { e => return .Some(mistyped(e)) }) }
+    let shared = p.find(s.core, parts[3]) ?? return .Some(problem(404, "session not found"))
+    if message is .Some(ask) {
+        if !s.begin() {
+            std.sync.Shared.release_with(move shared) { move e => drop_entry(move e) }
+            return .Some(stopping())
+        }
+        defer s.finish()
+        let held: Option<std.sync.Shared<Entry>> = .Some(move shared)
+        s.stream(client, .Drive { project: i, id: parts[3].clone(), ask }, held)
+        let_go(move held)
+        return .None
+    }
+    defer std.sync.Shared.release_with(move shared) { move e => drop_entry(move e) }
+    .Some(std.sync.Shared.with(shared, { e =>
+        match verb {
+            "" => answer(200, e.info()),
+            "fork" => p.fork_session(s.core, e, body),
+            "input" => p.input(s.core, e),
+            _ => {
+                let _ = e.epoch.fetch_add(1, .AcqRel)
+                answer(200, soryu.json.object([("cancelled", .Bool(true))]))
+            },
+        }
+    }))
+}
+
+priv fn Server.chat(s: Server, client: std.os.Fd, r: Request) -> Option<Reply> needs { soryu.Machine } {
+    let body = match r.json() { .Ok(v) => v, .Err(e) => return .Some(e) }
+    if !s.begin() { return .Some(stopping()) }
+    defer s.finish()
+    if soryu.json.flag(body, "stream") {
+        let nobody: Option<std.sync.Shared<Entry>> = .None
+        s.stream(client, .Chat { ask: body }, nobody)
+        let_go(move nobody)
+        return .None
+    }
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let unused = soryu.tasks.Feed.new()
+    defer soryu.tasks.Feed.close(move unused)
+    .Some(match (try s.complete(body, unused, false, source.token())) { .Ok(v) => answer(200, v), .Err(e) => problem(502, e.message) })
+}
+
+/// The roots the daemon may work in. None may hold another or the private state.
+pub fn allowed_roots(home: str, roots: Vec<str>) -> Vec<str> needs { soryu.Machine } fails { soryu.Failure } {
+    if roots.is_empty() { fail soryu.failure("at least one authorized root required") }
+    let checked: Vec<str> = []
+    for path in roots {
+        let root = soryu.sandbox.allowed(path)?
+        if soryu.paths.within(home, root) || soryu.paths.within(root, home) { fail soryu.failure("private state and workspace must be separate") }
+        if (checked.any { other => soryu.paths.within(root, other) || soryu.paths.within(other, root) }) { fail soryu.failure("authorized roots must not overlap: $root") }
+        checked.push(root)
+    }
+    checked
+}
+
+/// Whether `path` itself is a socket, and its inode.
+pub fn socket_inode(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return .None
+    if (stat.mode & 0o170000) == 0o140000 { .Some(stat.inode) } else { .None }
+}
+
+/// Whether nobody answers at the socket.
+priv fn abandoned(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    match move (try std.sys.Unix.connect(path)) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        },
+        .Err(e) => e.kind is .Other(61) || e.kind is .Other(111),
+    }
+}
+
+pub fn serve(at: Endpoint, roots: Vec<str>, splash: str) needs { soryu.Machine, std.sys.Signals } fails { soryu.Failure } {
+    let allowed = allowed_roots(at.home, roots)?
+    let lock = std.sys.Fs.open(std.path.join(at.home, "daemon.lock"), .Truncate) catch { e => fail soryu.io_failure(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { e => fail soryu.io_failure(e).context("another daemon holds this state directory") }
+    if (try std.sys.Fs.lstat(at.socket)) is .Ok(_) {
+        if socket_inode(at.socket).is_none() || soryu.paths.parent(at.socket) != .Some(at.home.clone()) || !abandoned(at.socket) { fail soryu.failure("address in use") }
+        std.sys.Fs.remove(at.socket) catch { e => fail soryu.io_failure(e) }
+    }
+    let hook = std.sys.Env.var("SORYU_PRE_TOOL_USE")
+    if hook is .Some(path) {
+        let real = soryu.paths.resolve(path)?
+        if !path.starts_with("/") || (allowed.any { r => soryu.paths.within(real, r) }) { fail soryu.failure("hook must be trusted and outside the worktree") }
+        hook = .Some(real)
+    }
+    private_dirs("${soryu.home()?}/.soryu/skills")?
+    let global = soryu.skills.global()?
+    let secret = std.hash.blake3(at.token)
+    let core = soryu.Core.new(splash, soryu.self_exe()?)
+    let idle = Activity { working: 0, since: std.sys.Clock.now(), stopping: false }
+    let server = Server { core: move core, secret, projects: Vec.new_linear<Project>(), activity: std.sync.Mutex.new(idle) }
+    defer drop_server(move server)
+    for root in allowed {
+        let data = std.path.join(at.home, std.enc.hex_32(std.hash.blake3_keyed(secret, root)))
+        std.sys.Fs.make_dir_all(data) catch { e => fail soryu.io_failure(e) }
+        server.projects.push_linear(Project {
+            root: root.clone(), data, key: secret, hook: hook.clone(), global: global.clone(),
+            sessions: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Entry>>()), contracts: std.sync.Atomic.new(false),
+        })
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail soryu.io_failure(e) }
+    defer std.sys.SignalWatcher.close(move signals) ?? ()
+    let listener = std.sys.Unix.listen_with_mode(at.socket, 1024, 0o600) catch { e => fail soryu.io_failure(e) }
+    defer std.sys.Net.close_quiet(move listener)
+    let inode = socket_inode(at.socket)
+    std.sys.Stdio.eprintln("soryu ready: ${at.socket}")
+    let ended = try server.accept(listener, signals)
+    if inode.is_some() && socket_inode(at.socket) == inode { std.sys.Fs.remove(at.socket) catch { e => fail soryu.io_failure(e) } }
+    ended?
+}
+
+priv fn drop_server(move s: Server) needs { std.sys.Fs } {
+    let Server { core, secret: _, projects, activity } = move s
+    let _ = std.sync.Mutex.into_inner(move activity)
+    projects.drain_with { move p => drop_project(move p) }
+    soryu.Core.close(move core)
+}
+
+/// Takes connections until a signal, a shutdown request or the idle limit, then lets the running
+/// requests end.
+priv fn Server.accept(s: Server, listener: std.os.Fd, signals: std.sys.SignalWatcher) needs { soryu.Machine, std.sys.Signals } fails { soryu.Failure } {
+    let halt = std.sync.Atomic.new(false)
+    let poller = watch(listener) catch { e => fail soryu.io_failure(e) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let inbox = std.sync.Channel.unbounded<std.os.Fd>()
+    defer std.sync.Channel.close_drain(move inbox) { move fd => std.sys.Net.close_quiet(move fd) }
+    scope {
+        let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !halt.load(.Acquire) {
+            if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { break }
+            if s.expired(IDLE_NS) {
+                std.sys.Stdio.eprintln("soryu idle shutdown")
+                break
+            }
+            reap(mut open)
+            let ready: Vec<std.sys.PollEvent> = []
+            if (std.sys.Poll.wait(mut poller, mut ready, .Some(LOOK_NS)) ?? 0) == 0 { continue }
+            let client = std.sys.Net.accept(listener) ?? continue
+            match move std.sync.Channel.send(inbox, move client) {
+                .Ok(_) => {},
+                .Err(e) => match move e {
+                    .Full { item } => std.sys.Net.close_quiet(move item),
+                    .Closed { item } => std.sys.Net.close_quiet(move item),
+                },
+            }
+            let task = fork { s.connection(inbox, halt) }
+            open.push_linear(move task)
+        }
+        halt.store(true, .Release)
+        open.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn reap(mut open: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < open.len_linear() {
+        if !open.view_linear()[i].is_finished() {
+            i += 1
+            continue
+        }
+        open.swap(i, open.len_linear() - 1)
+        let done = open.pop_linear() ?? return
+        std.tasks.Task.join_ok(move done)
+    }
+}
+
+priv fn Server.connection(s: Server, inbox: std.sync.Channel<std.os.Fd>, halt: std.sync.Atomic<bool>) needs { soryu.Machine } {
+    let client = std.sync.Channel.recv(inbox) ?? return
+    defer std.sys.Net.close_quiet(move client)
+    s.handle(client, halt)
+}

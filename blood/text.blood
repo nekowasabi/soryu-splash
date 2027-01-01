@@ -1,0 +1,86 @@
+/// Text rules of Rust's `str` that `std.text` does not have: trimming is by Unicode whitespace,
+/// and limits count characters.
+namespace soryu.text
+
+pub fn trim_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    s[at..].clone()
+}
+
+pub fn trim_end(s: str) -> str {
+    let to = s.len()
+    while to > 0 {
+        let from = to - 1
+        while !s.is_char_boundary(from) { from -= 1 }
+        if !std.text.is_whitespace(std.text.decode_char(s, from).c) { break }
+        to = from
+    }
+    s[0..to].clone()
+}
+
+pub fn trim(s: str) -> str { trim_start(trim_end(s)) }
+pub fn blank(s: str) -> bool { trim_end(s).is_empty() }
+
+/// Where the first word of `s` ends.
+pub fn word_end(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// The byte just past the first `n` characters.
+pub fn chars_end(s: str, n: u64) -> u64 {
+    if s.len() <= n { return s.len() }
+    let at: u64 = 0
+    let left = n
+    while at < s.len() && left > 0 {
+        at += std.text.decode_char(s, at).len
+        left -= 1
+    }
+    at
+}
+
+pub fn take_chars(s: str, n: u64) -> str { s[0..chars_end(s, n)].clone() }
+
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len { if b[i] & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Lines without their `\n` or `\r\n`; a final newline adds no empty line.
+pub fn lines(s: str) -> Vec<str> {
+    let out = s.split("\n")
+    if s.is_empty() || s.ends_with("\n") { let _ = try out.pop() }
+    out.map { l => if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() } }
+}
+
+pub fn digits(s: str) -> bool {
+    let b: [u8] = s
+    b.len > 0 && std.slice.all(b, { c => c >= '0' && c <= '9' })
+}
+
+pub fn control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) }
+
+/// `s` on one line of a terminal: control characters become spaces.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let one = std.text.decode_char(s, at)
+        let c: u32 = one.c
+        out.push(if control(c) { " " } else { s[at..at + one.len] })
+        at += one.len
+    }
+    trim(out)
+}

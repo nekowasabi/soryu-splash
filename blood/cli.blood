@@ -1,0 +1,319 @@
+/// The command line: the server's options, and the client that talks to it.
+namespace soryu.cli
+
+/// The roots of the server. Without `--root` they come from projects.json, then from the current directory.
+pub fn project_roots(home: str, explicit: Vec<str>, cwd: str) -> Vec<str> needs { soryu.Machine, std.os.Libc } fails { soryu.Failure } {
+    if !explicit.is_empty() { return soryu.daemon.allowed_roots(home, explicit)? }
+    let path = std.path.join(home, "projects.json")
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    match move opened {
+        .Err(e) => {
+            if e.kind is .NotFound { return soryu.daemon.allowed_roots(home, [cwd.clone()])? }
+            fail soryu.io_failure(e).context(path)
+        },
+        .Ok(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            let stat = std.sys.Fs.stat_fd(fd) catch { e => fail soryu.io_failure(e) }
+            let raw = std.os.Fd.fstat(fd) catch { _ => fail soryu.failure("cannot read projects.json") }
+            if !(stat.kind is .File) || stat.nlink != 1 || std.sys.stat_uid(raw) != (std.os.current_euid() ?? 0) || (stat.mode & 0o022) != 0 { fail soryu.failure("projects.json must be a trusted regular file") }
+            let data = std.sys.Fs.read_exact_at(fd, 0, stat.len) catch { e => fail soryu.io_failure(e) }
+            let text = std.text.from_utf8(data) catch { _ => fail soryu.failure(path) }
+            let list = soryu.json.parse(text) catch { _ => fail soryu.failure(path) }
+            if !list.is_array() { fail soryu.failure(path) }
+            let roots: Vec<str> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(v) { roots.push(v.as_str() ?? fail soryu.failure(path)) } }
+            if (roots.any { r => !r.starts_with("/") }) { fail soryu.failure("projects.json requires absolute paths") }
+            soryu.daemon.allowed_roots(home, roots)?
+        },
+    }
+}
+
+pub const HELP: str = """
+soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
+      [--priority foreground|normal|background] [--reasoning keep_recent_reasoning|lean]
+      [--temperature VALUE] [--top-p VALUE] [--top-k VALUE]
+soryu --print [--priority foreground|normal|background] [--temperature VALUE] [--top-p VALUE] [--top-k VALUE] < 指示.txt
+soryu code-N  (1〜15)
+soryu serve [--root DIR]... [--splash-socket PATH]
+soryu stop
+
+対話中は ↑↓ で入力履歴を呼び出せます。実行中の Ctrl+C で中断し、/exit で対話を終了します。
+自動起動時は状態ディレクトリの projects.json の登録先を使います。未設定時の作業範囲は現在のディレクトリです。
+"""
+
+/// What the command line asks for.
+struct Options {
+    roots: Vec<str>
+    splash: Option<str>
+    json: bool
+    contract: bool
+    print: bool
+    resume: Option<str>
+    session: Option<str>
+    prompt: Option<str>
+    effort: str
+    priority: Option<str>
+    reasoning: str
+    sampling: soryu.Sampling
+}
+
+priv fn one_of(value: str, flag: str, known: Vec<str>) -> str fails { soryu.Failure } {
+    if !known.contains(value) { fail soryu.failure("$flag の値が不正です") }
+    value.clone()
+}
+
+priv fn uuid(value: str) -> str fails { soryu.Failure } { std.Uuid.text(std.Uuid.parse(value) catch { _ => fail soryu.failure("invalid session id") }) }
+
+fn options(args: Vec<str>, server: bool, splash: Option<str>) -> Options fails { soryu.Failure } {
+    let o = Options {
+        roots: [], splash: splash.clone(), json: false, contract: false, print: false, resume: .None, session: .None, prompt: .None,
+        effort: "high", priority: .None, reasoning: "keep_recent_reasoning", sampling: soryu.Sampling.none(),
+    }
+    let legacy = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let known = if server { arg == "--root" || arg == "--splash-socket" } else {
+            let flags: Vec<str> = ["--mode", "--effort", "--priority", "--reasoning", "--resume", "--session-id", "--temperature", "--top-p", "--top-k", "--engine", "--port"]
+            flags.contains(arg) || (arg == "-p" && o.prompt.is_none())
+        }
+        if !known {
+            if server { fail soryu.failure("不明な引数 $arg") }
+            if arg == "--print" { o.print = true } else if o.prompt.is_none() && arg.starts_with("code-") {
+                let _ = soryu.contracts.number(arg)?
+                o.contract = true
+                o.prompt = .Some(arg)
+            } else { fail soryu.failure("不明な引数 $arg") }
+            continue
+        }
+        let value = args.get_cloned(i) ?? fail soryu.failure("$arg の値が必要です")
+        i += 1
+        match arg {
+            "--root" => o.roots.push(value),
+            "--splash-socket" => o.splash = .Some(value),
+            "--mode" => {
+                if value != "json" { fail soryu.failure("--mode json のみ指定可能です") }
+                o.json = true
+            },
+            "--effort" => o.effort = one_of(value, arg, ["low", "medium", "high", "xhigh"])?,
+            "--priority" => o.priority = .Some(one_of(value, arg, ["foreground", "normal", "background"])?),
+            "--reasoning" => o.reasoning = one_of(value, arg, ["keep_recent_reasoning", "lean"])?,
+            "--resume" => o.resume = .Some(uuid(value)?),
+            "--session-id" => o.session = .Some(uuid(value)?),
+            "-p" => o.prompt = .Some(value),
+            "--temperature" => o.sampling.temperature = .Some(std.num.parse_f64(value) catch { _ => fail soryu.failure("invalid temperature") }),
+            "--top-p" => o.sampling.top_p = .Some(std.num.parse_f64(value) catch { _ => fail soryu.failure("invalid top_p") }),
+            "--top-k" => {
+                let n = std.num.parse_u64(value) catch { std.Malformed { .. } => fail soryu.failure("invalid top_k"), std.Overflow { .. } => fail soryu.failure("invalid top_k") }
+                if n > 0xFFFF_FFFF { fail soryu.failure("invalid top_k") }
+                o.sampling.top_k = .Some(n.to_u32())
+            },
+            "--engine" => {
+                if value != "pi" { fail soryu.failure("unsupported legacy engine") }
+                legacy = true
+            },
+            _ => {
+                let n = std.num.parse_u64(value) catch { std.Malformed { .. } => fail soryu.failure("invalid port"), std.Overflow { .. } => fail soryu.failure("invalid port") }
+                if n > 0xFFFF { fail soryu.failure("invalid port") }
+                legacy = true
+            },
+        }
+    }
+    if legacy && !o.contract { fail soryu.failure("--engine と --port は code-N 互換用です") }
+    if o.resume.is_some() && o.session.is_some() { fail soryu.failure("--resume と --session-id は同時指定できません") }
+    o.sampling.validate()?
+    if !o.sampling.is_empty() && (o.resume.is_some() || o.contract) { fail soryu.failure("--temperature・--top-p・--top-k は --resume や code-N と同時指定できません") }
+    if o.print && (o.prompt.is_some() || o.resume.is_some() || o.session.is_some()) { fail soryu.failure("--print は標準入力用です") }
+    o
+}
+
+priv fn set(env: std.sys.EnvMap) -> Vec<str> {
+    let all: Vec<str> = []
+    for e in env.entries_bytes() { all.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+    all
+}
+
+/// The launcher that starts Splash and then this server. It lies in the source tree above the program.
+priv fn launcher(exe: str) -> str needs { std.sys.Fs } fails { soryu.Failure } {
+    for dir in soryu.paths.ancestors(exe) {
+        let path = std.path.join(dir, "scripts/start-splash-soryu.sh")
+        if soryu.paths.is_file(path) { return path }
+    }
+    fail soryu.failure("scripts/start-splash-soryu.sh が見つかりません")
+}
+
+/// `soryu serve`: runs the daemon in the foreground, behind its own Splash unless one is named.
+priv fn serve(o: Options, cwd: str) needs { soryu.Machine, std.sys.Signals, std.os.Libc } fails { soryu.Failure } {
+    soryu.startup.hold_log()
+    let at = soryu.daemon.endpoint(true)?
+    let roots = project_roots(at.home, o.roots, cwd)?
+    if o.splash is .Some(socket) {
+        std.sys.Stdio.eprintln("soryu は指定された Splash ソケットを使用します $socket")
+        return soryu.daemon.serve(at, roots, socket)?
+    }
+    std.sys.Stdio.eprintln("soryu 専用 Splash を起動します")
+    let exe = soryu.self_exe()?
+    let script = launcher(exe)?
+    let args: Vec<str> = [script.clone(), "--resident", "--cache-dir", std.path.join(at.home, "splash-cache"), "--", exe, "serve"]
+    args.append_cloned(soryu.startup.root_args(roots))
+    provide { std.sys.ProcSys } {
+        std.sys.exec_replace(script, args, std.sys.Env.snapshot()) catch { e => fail soryu.failure("${e.message()} (os error ${e.code})").context(script) }
+    }
+}
+
+priv fn stdin_text() -> str needs { std.sys.Stdio } fails { soryu.Failure } {
+    let most: u64 = 1024 * 1024
+    let all = std.bytes.Bytes.new()
+    while all.len() <= most { if (std.sys.Stdio.read_in(mut all) catch { e => fail soryu.io_failure(e) }) == 0 { break } }
+    let text = all.to_str() catch { _ => fail soryu.failure("stream did not contain valid UTF-8") }
+    if all.len() > most || soryu.text.blank(text) { fail soryu.failure("入力が空または長すぎます") }
+    text
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { soryu.Failure } { std.sys.Stdio.write_out("$text\n") catch { e => fail soryu.io_failure(e) } }
+
+/// `--print`: one question without a session.
+priv fn once(at: soryu.daemon.Endpoint, o: Options, prompt: str, signals: std.sys.SignalWatcher) -> u8 needs { soryu.Machine, std.sys.Signals } fails { soryu.Failure } {
+    let ask = soryu.json.object([
+        ("messages", soryu.json.list([soryu.json.object([("role", soryu.json.str("user")), ("content", soryu.json.str(prompt))])])),
+        ("reasoning_effort", soryu.json.str(o.effort)), ("priority", soryu.json.str(o.priority ?? "normal")),
+    ])
+    let v = soryu.client.api(at, "/v1/chat/completions", .Some(o.sampling.apply(ask)), signals)?
+    let choices = soryu.json.field(v, "choices")
+    let c: std.json.Value = if choices.at_view(0) is .Some(x) { x.to_owned() } else { .Null }
+    let done = soryu.json.has_text(c, "finish_reason", "stop")
+    let content = soryu.json.text(soryu.json.field(c, "message"), "content")
+    if o.json { print(soryu.json.encode(v))? } else if content is .Some(text) { print(text)? } else if done { fail soryu.failure("empty response") }
+    // A cut answer is still usable, so its reason is reported without discarding the text.
+    if !done { std.sys.Stdio.eprintln("応答が途中で終わりました（finish_reason: ${soryu.json.text(c, "finish_reason") ?? "unknown"}）") }
+    if done { 0 } else { 1 }
+}
+
+/// The lines of a conversation: from the one editor on a terminal, plain lines when there is none.
+struct Prompter { editors: Vec<soryu.lines.Editor>, rest: std.bytes.Bytes }
+
+priv fn Prompter.close(move p: Prompter) needs { std.sys.Fs } {
+    let Prompter { editors, rest: _ } = move p
+    editors.drain_with { move e => soryu.lines.Editor.close(move e) }
+}
+
+/// One line of standard input with its end, empty at the end of input.
+priv fn plain_line(mut rest: std.bytes.Bytes) -> str needs { std.sys.Stdio } fails { soryu.Failure } {
+    std.sys.Stdio.write_err_bytes("soryu> ") catch { e => fail soryu.io_failure(e) }
+    let end = rest.len()
+    loop {
+        let at = std.bytes.find_byte(rest.view_of(), 0, rest.len(), '\n')
+        if at < rest.len() {
+            end = at + 1
+            break
+        }
+        if (std.sys.Stdio.read_in(mut rest) catch { e => fail soryu.io_failure(e) }) == 0 {
+            end = rest.len()
+            break
+        }
+    }
+    let line = std.text.from_utf8(rest.view_of()[0..end].to_vec()) catch { _ => fail soryu.failure("stream did not contain valid UTF-8") }
+    rest = std.bytes.Bytes.from_vec(rest.view_of()[end..rest.len()].to_vec())
+    line
+}
+
+priv fn Prompter.next(mut p: Prompter, signals: std.sys.SignalWatcher) -> soryu.lines.Line needs { soryu.Machine, std.sys.Signals, std.os.Libc, soryu.lines.Termios } fails { soryu.Failure } {
+    if p.editors.len_linear() > 0 { return p.editors.items[0].read(signals)? }
+    let line = plain_line(mut p.rest)?
+    if line.is_empty() { .End } else { .Text(line) }
+}
+
+/// Everything after the first argument says what to do.
+pub fn run(args: Vec<str>) -> u8 needs { soryu.Machine, std.sys.Signals, std.os.Libc, soryu.lines.Termios } fails { soryu.Failure } {
+    let stop = args.len() == 1 && args[0] == "stop"
+    let server = !args.is_empty() && args[0] == "serve"
+    let cwd = soryu.paths.resolve(".")?
+    let o = if stop { options([], false, .None)? } else { options(if server { args.slice(1, args.len()) } else { args.clone() }, server, std.sys.Env.var("SORYU_SPLASH_SOCKET"))? }
+    if server {
+        serve(o, cwd)?
+        return 0
+    }
+    if !stop {
+        if o.prompt.is_none() && (o.print || !std.sys.Stdio.is_tty(0)) { o.prompt = .Some(stdin_text()?) }
+        if o.prompt is .Some(p) { if soryu.text.blank(p) {
+            if o.json { print("{\"message\":\"empty message\",\"type\":\"error\"}")? }
+            fail soryu.failure("empty message")
+        } }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail soryu.io_failure(e) }
+    defer { let _ = try std.sys.SignalWatcher.close(move signals) }
+    let code: Result<u8, soryu.Failure> = if stop { try halt(signals) } else { try converse(o, cwd, signals) }
+    match code {
+        .Ok(n) => n,
+        .Err(e) => if e.kind is .Stopped { code: n } { n } else { fail e },
+    }
+}
+
+priv fn halt(signals: std.sys.SignalWatcher) -> u8 needs { soryu.Machine, std.sys.Signals } fails { soryu.Failure } {
+    soryu.startup.stop(signals)?
+    0
+}
+
+priv fn converse(o: Options, cwd: str, signals: std.sys.SignalWatcher) -> u8 needs { soryu.Machine, std.sys.Signals, std.os.Libc, soryu.lines.Termios } fails { soryu.Failure } {
+    soryu.startup.ensure(cwd, o.splash, signals)?
+    let at = soryu.daemon.endpoint(false)?
+    if o.print { return once(at, o, o.prompt ?? "", signals)? }
+    let interactive = o.prompt.is_none()
+    let info = if o.resume is .Some(id) { soryu.client.api(at, "/v1/sessions/$id", .None, signals)? } else {
+        let ask = soryu.json.object([
+            ("workdir", soryu.json.str(cwd)), ("session_id", if o.session is .Some(id) { soryu.json.str(id) } else { .Null }),
+            ("priority", soryu.json.str(o.priority ?? if interactive && !o.json { "foreground" } else { "normal" })),
+            ("effort", soryu.json.str(o.effort)), ("reasoning", soryu.json.str(o.reasoning)),
+        ])
+        soryu.client.api(at, "/v1/sessions", .Some(o.sampling.apply(ask)), signals)?
+    }
+    let id = soryu.json.text(info, "id") ?? fail soryu.failure("missing session")
+    if !o.json && !o.contract { std.sys.Stdio.eprintln("soryu --resume $id") }
+    if !interactive { return soryu.client.message(at, id, o.prompt ?? "", soryu.client.Show { json: o.json, contract: o.contract, live: false }, signals)? }
+    let history: Option<str> = .None
+    match (try soryu.client.api(at, "/v1/sessions/$id/input", .None, signals)) {
+        .Ok(v) => history = soryu.json.text(v, "history"),
+        .Err(e) => std.sys.Stdio.eprintln("入力履歴の取得に失敗しました: ${soryu.text.one_line(e.message)}"),
+    }
+    let editors: Vec<soryu.lines.Editor> = Vec.new_linear()
+    match move (soryu.lines.open(history)) { .Some(e) => editors.push_linear(move e), .None => {} }
+    let input = Prompter { editors: move editors, rest: std.bytes.Bytes.new() }
+    defer Prompter.close(move input)
+    let show = soryu.client.Show { json: o.json, contract: o.contract, live: input.editors.len_linear() > 0 && !o.json }
+    if show.live { std.sys.Stdio.eprintln(soryu.progress.hints()) }
+    let last: u8 = 0
+    loop {
+        let line = match input.next(signals)? {
+            .Text(text) => text,
+            .End => return last,
+            .Interrupted => return 130,
+        }
+        let word = soryu.text.trim(line)
+        if word == "/exit" { return last }
+        if word.is_empty() { continue }
+        last = send(mut at, id, line, show, cwd, o.splash, signals)?
+    }
+}
+
+/// Sends one line of a conversation. A server that stopped before taking it is started again.
+priv fn send(mut at: soryu.daemon.Endpoint, id: str, line: str, show: soryu.client.Show, cwd: str, splash: Option<str>, signals: std.sys.SignalWatcher) -> u8
+    needs { soryu.Machine, std.sys.Signals, std.os.Libc } fails { soryu.Failure } {
+    let until = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        let e = match (try soryu.client.message(at, id, line, show, signals)) { .Ok(code) => return code, .Err(e) => e }
+        if e.kind is .Stopped { code } {
+            let limit = std.sys.Clock.now() + 2_000_000_000
+            let done = try soryu.client.api(at, "/v1/sessions/$id/cancel", .Some(soryu.json.object([])), signals, limit)
+            let agreed = if done is .Ok(v) { soryu.json.flag(v, "cancelled") } else { false }
+            if !show.live || code != 130 || !agreed { fail e }
+            std.sys.Stdio.eprintln("中断しました。")
+            return code
+        }
+        // A lost answer can follow a finished turn, so only a message nobody took is sent again.
+        if !(e.kind is .NotAccepted) || std.sys.Clock.now() >= until { fail e }
+        soryu.client.pause(signals, 100)?
+        soryu.startup.ensure(cwd, splash, signals)?
+        at = soryu.daemon.endpoint(false)?
+    }
+}

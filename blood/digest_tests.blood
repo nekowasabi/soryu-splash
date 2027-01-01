@@ -1,0 +1,48 @@
+namespace soryu.digest
+
+priv fn sh(dir: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-ec", script.clone()]
+    cmd.cwd = dir.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Whether `step` changes the digest of the tree that `setup` makes.
+priv fn changes(setup: str, step: str) -> bool needs { soryu.Machine, std.test.Asserts } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path().clone()
+    sh(root, setup)?
+    let before = of(root)?
+    std.test.assert_eq("the same tree has the same digest", of(root)?, before)
+    sh(root, step)?
+    let after = of(root)?
+    std.test.assert_eq("the same tree has the same digest", of(root)?, after)
+    sh(root, "chmod -R u+rwX .")?
+    after != before
+}
+
+@timeout(ms: 60000)
+test "the digest covers names, modes, contents and links" {
+    provide { soryu.Machine } {
+        for (setup, step) in [
+            ("printf abc > data", "printf abd > data"), ("printf abc > data", "chmod u+x data"), ("printf abc > data", "mv data renamed"),
+            ("printf abc > data", "mkdir empty"), ("touch a b; ln -s a link", "ln -sfn b link"),
+            ("printf abc > secret; printf x > other", "chmod 000 secret"), ("mkdir locked; printf x > locked/inner", "chmod 000 locked"),
+            ("for d in 1 2 3 4 5 6 7 8; do mkdir $$d; for f in $$(seq 1 150); do echo $$f > $$d/$$f; done; done", "chmod 000 1/1"),
+        ] {
+            std.test.assert_eq(step, changes(setup, step)?, true)
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "linked worktrees inside are left out, submodules are not" {
+    provide { soryu.Machine } {
+        for (git, counted) in [("$$PWD/.git/worktrees/in", false), ("../.git/worktrees/in", false), ("$$PWD/.git/modules/in", true), ("../.git/modules/in", true)] {
+            std.test.assert_eq(git, changes("mkdir in; echo \"gitdir: $git\" > in/.git; echo one > in/f", "echo two > in/f")?, counted)
+        }
+        // The root itself may be a linked worktree.
+        std.test.assert_eq("root", changes("echo \"gitdir: $$PWD/.git/worktrees/root\" > .git; echo one > f", "echo two > f")?, true)
+    }
+}

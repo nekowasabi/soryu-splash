@@ -1,0 +1,17 @@
+namespace soryu.progress
+
+test "only the agent's own partial reasons are translated" {
+    assert answer("partial", "verification missing") == "検証の成功を確認できませんでした。"
+    assert answer("complete", "verification missing") == "verification missing"
+    assert answer("partial", "partial report") == "partial report"
+}
+
+test "narrow terminals keep whole labels and fit full-width text" {
+    let metrics: Vec<str> = ["処理中", "2.4秒", "操作1回"]
+    assert row(16, metrics, "") == "処理中  2.4秒"
+    assert row(16, ["下書き"], "行の折り返し") == "下書き  行の折…"
+    for w in 0..70 {
+        let text = row(w, metrics, "短い日本語とEnglish")
+        assert std.text.str_width(text) <= (if w == 0 { 0 } else { w - 1 })
+    }
+}

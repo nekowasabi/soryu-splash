@@ -1,0 +1,15 @@
+namespace soryu
+
+/// Receives what a turn does while it runs.
+pub shareable service Observe {
+    fn see(turn: Turn, kind: str, data: std.json.Value)
+}
+
+pub layer Observe.Quiet: Observe {
+    fn see(_turn: Turn, _kind: str, _data: std.json.Value) {}
+}
+
+pub fn Turn.emit(mut t: Turn, kind: str, data: std.json.Value) needs { Observe } {
+    t.event_seq += 1
+    Observe.see(t, kind, data)
+}

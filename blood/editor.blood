@@ -1,0 +1,297 @@
+/// Line editing on the terminal, with history.
+namespace soryu.lines
+
+const PROMPT: str = "soryu> "
+const PASTE_END: str = "\u{1b}[201~"
+
+/// `termios` is only copied, so its layout matters for two bytes alone.
+pub extern service Termios {
+    fn tcgetattr(fd: i32, @ptr mut mode: [u8]) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, when: i32, @ptr mode: [u8]) -> i32 = "tcsetattr"
+    fn cfmakeraw(@ptr mut mode: [u8]) = "cfmakeraw"
+}
+
+enum Key { Text(str), Enter, Interrupt, Eof, Backspace, Delete, Left, Right, Up, Down, Home, End, WordLeft, WordRight, KillStart, KillEnd, KillWord, Yank, Clear, None }
+
+/// The key at the start of `rx` and its length. Nothing while more bytes must come; `quiet` says none came for a while.
+fn decode(rx: [u8], quiet: bool) -> Option<(Key, u64)> {
+    if rx.len == 0 { return .None }
+    let c = rx[0]
+    if c != 0x1B {
+        if c >= 0x80 {
+            let n: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }
+            if rx.len < n && !quiet { return .None }
+            if rx.len >= n { if (try std.text.from_utf8_slice(rx[0..n])) is .Ok(s) { return .Some((.Text(s), n)) } }
+            return .Some((.None, 1))
+        }
+        let key: Key = match c {
+            0x01 => .Home, 0x02 => .Left, 0x03 => .Interrupt, 0x04 => .Eof, 0x05 => .End, 0x06 => .Right, 0x08 | 0x7F => .Backspace,
+            0x0A | 0x0D => .Enter, 0x0B => .KillEnd, 0x0C => .Clear, 0x0E => .Down, 0x10 => .Up, 0x15 => .KillStart, 0x17 => .KillWord, 0x19 => .Yank,
+            _ => if c < 0x20 { .None } else { .Text(std.text.from_utf8_lossy(rx[0..1])) },
+        }
+        return .Some((key, 1))
+    }
+    if rx.len == 1 { return if quiet { .Some((.None, 1)) } else { .None } }
+    let lead = rx[1]
+    if lead == 'b' { return .Some((.WordLeft, 2)) }
+    if lead == 'f' { return .Some((.WordRight, 2)) }
+    if lead == 0x7F || lead == 0x08 { return .Some((.KillWord, 2)) }
+    if lead != '[' && lead != 'O' { return .Some((.None, 2)) }
+    let end: u64 = 2
+    while end < rx.len && rx[end] < 0x40 { end += 1 }
+    if end == rx.len { return if quiet { .Some((.None, rx.len)) } else { .None } }
+    let body = std.text.from_utf8_lossy(rx[2..end + 1])
+    if body == "200~" {
+        let at = std.bytes.find(rx, end + 1, rx.len, PASTE_END)
+        if at == rx.len { return .None }
+        return .Some((.Text(std.text.from_utf8_lossy(rx[end + 1..at]).replace("\r\n", "\n").replace("\r", "\n")), at + PASTE_END.len()))
+    }
+    let key: Key = match body {
+        "A" => .Up, "B" => .Down, "C" => .Right, "D" => .Left, "H" | "1~" | "7~" => .Home, "F" | "4~" | "8~" => .End, "3~" => .Delete,
+        "1;5C" | "1;3C" => .WordRight, "1;5D" | "1;3D" => .WordLeft, _ => .None,
+    }
+    .Some((key, end + 1))
+}
+
+/// Where the cursor stands after `text`, printed from the start of a row of `cols` columns.
+fn place(text: str, cols: u64) -> (u64, u64) {
+    let row: u64 = 0
+    let col: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        if text.byte(at) == '\n' {
+            row += 1
+            col = 0
+        } else {
+            let w = std.text.grapheme_width(text[at..next])
+            if col + w > cols {
+                row += 1
+                col = 0
+            }
+            col += w
+        }
+        at = next
+    }
+    if col >= cols { (row + 1, 0) } else { (row, col) }
+}
+
+/// The text being typed.
+struct Draft { text: str, at: u64, killed: str }
+
+fn Draft.set(mut d: Draft, text: str) {
+    d.text = text.clone()
+    d.at = text.len()
+}
+
+fn Draft.cut(mut d: Draft, from: u64, to: u64) -> str {
+    let gone: str = d.text[from..to].clone()
+    d.text = "${d.text[0..from]}${d.text[to..d.text.len()]}"
+    d.at = from
+    gone
+}
+
+fn Draft.insert(mut d: Draft, more: str) {
+    d.text = "${d.text[0..d.at]}$more${d.text[d.at..d.text.len()]}"
+    d.at += more.len()
+}
+
+fn Draft.before(d: Draft) -> u64 { if d.at == 0 { 0 } else { std.text.prev_grapheme(d.text, d.at) } }
+fn Draft.after(d: Draft) -> u64 { if d.at >= d.text.len() { d.at } else { std.text.next_grapheme(d.text, d.at) } }
+
+priv fn space(d: Draft, at: u64) -> bool { soryu.text.blank(d.text[at..std.text.next_grapheme(d.text, at)]) }
+
+fn Draft.word_left(d: Draft) -> u64 {
+    let at = d.at
+    while at > 0 && space(d, std.text.prev_grapheme(d.text, at)) { at = std.text.prev_grapheme(d.text, at) }
+    while at > 0 && !space(d, std.text.prev_grapheme(d.text, at)) { at = std.text.prev_grapheme(d.text, at) }
+    at
+}
+
+fn Draft.word_right(d: Draft) -> u64 {
+    let at = d.at
+    while at < d.text.len() && space(d, at) { at = std.text.next_grapheme(d.text, at) }
+    while at < d.text.len() && !space(d, at) { at = std.text.next_grapheme(d.text, at) }
+    at
+}
+
+/// Applies a key that only edits the line.
+fn Draft.edit(mut d: Draft, key: Key) {
+    match key {
+        .Text(s) => d.insert(s),
+        .Backspace => { let _ = d.cut(d.before(), d.at) },
+        .Delete | .Eof => {
+            let here = d.at
+            let _ = d.cut(here, d.after())
+        },
+        .Left => d.at = d.before(),
+        .Right => d.at = d.after(),
+        .Home => d.at = 0,
+        .End => d.at = d.text.len(),
+        .WordLeft => d.at = d.word_left(),
+        .WordRight => d.at = d.word_right(),
+        .KillStart => d.killed = d.cut(0, d.at),
+        .KillEnd => d.killed = d.cut(d.at, d.text.len()),
+        .KillWord => d.killed = d.cut(d.word_left(), d.at),
+        .Yank => {
+            let back = d.killed.clone()
+            d.insert(back)
+        },
+        _ => {},
+    }
+}
+
+pub enum Line { Text(str), End, Interrupted }
+
+pub struct Editor {
+    tty: std.os.Fd
+    entries: Vec<str>
+    /// The history file; none when it could not be read.
+    path: Option<str>
+    pending: Vec<u8>
+}
+
+/// Nothing when the terminal cannot be edited on.
+pub fn open(history: Option<str>) -> Option<Editor> needs { soryu.Machine, std.os.Libc } {
+    let term = std.text.ascii_lower_str(std.sys.Env.var("TERM") ?? "").clone()
+    if !std.sys.Stdio.is_tty(2) || term == "dumb" || term == "cons25" || term == "emacs" { return .None }
+    let tty = std.sys.Fs.open("/dev/tty", .ReadWrite) ?? return .None
+    let entries: Vec<str> = []
+    let path = history.clone()
+    if history is .Some(at) {
+        if std.sys.Fs.exists(at) ?? false {
+            if private(at) is .Some(why) { std.sys.Stdio.eprintln("履歴の権限の変更に失敗しました: ${soryu.text.one_line(why)}") }
+            match (try load(at)) {
+                .Ok(all) => entries = all.clone(),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("履歴の読み込みに失敗しました: ${soryu.text.one_line(e.message)}")
+                    path = .None
+                },
+            }
+        }
+    }
+    .Some(Editor { tty: move tty, entries, path, pending: [] })
+}
+
+/// Makes the file private. Answers the problem when that failed.
+priv fn private(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch { e => return .Some(soryu.io_failure(e).message) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let done = try std.os.fchmod(fd.borrow().raw_fd(), 0o600)
+    if done is .Err(e) { .Some(e.message()) } else { .None }
+}
+
+pub fn Editor.close(move e: Editor) needs { std.sys.Fs } {
+    let Editor { tty, entries: _, path: _, pending: _ } = move e
+    std.sys.Fs.close_quiet(move tty)
+}
+
+priv fn Editor.put(e: Editor, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_all(e.tty, text) }
+
+/// Redraws the line. `row` is the cursor's row below the prompt and follows it.
+priv fn Editor.show(e: Editor, d: Draft, cols: u64, mut row: u64) needs { std.sys.Fs } {
+    let (end_row, end_col) = place("$PROMPT${d.text}", cols)
+    let (at_row, at_col) = place("$PROMPT${d.text[0..d.at]}", cols)
+    let out = if row > 0 { "\u{1b}[${row}A" } else { "" }
+    out.push("\r\u{1b}[J$PROMPT${d.text.replace("\n", "\r\n")}")
+    // A full last row leaves the cursor waiting on it, so the move to the next row is spelled out.
+    if end_col == 0 && end_row > 0 && !d.text.ends_with("\n") { out.push("\r\n") }
+    if end_row > at_row { out.push("\u{1b}[${end_row - at_row}A") }
+    out.push("\r")
+    if at_col > 0 { out.push("\u{1b}[${at_col}C") }
+    e.put(out)
+    row = at_row
+}
+
+/// Reads one line and keeps it in the history.
+pub fn Editor.read(mut e: Editor, signals: std.sys.SignalWatcher) -> Line needs { soryu.Machine, std.sys.Signals, std.os.Libc, Termios } fails { soryu.Failure } {
+    let before: Vec<u8> = Vec.filled(256, 0)
+    let fd = e.tty.borrow().raw_fd()
+    if Termios.tcgetattr(fd, mut before.items.slice_mut(0, 256)) != 0 { fail soryu.failure("cannot read the terminal's mode") }
+    let raw = before.clone()
+    Termios.cfmakeraw(mut raw.items.slice_mut(0, 256))
+    // VMIN 0 and VTIME 1: a read returns after a tenth of a second, so a signal is noticed.
+    let (min, time): (u64, u64) = if std.os.macos() { (48, 49) } else { (23, 22) }
+    raw[min] = 0
+    raw[time] = 1
+    if Termios.tcsetattr(fd, 1, raw) != 0 { fail soryu.failure("cannot change the terminal's mode") }
+    e.put("\u{1b}[?2004h")
+    let line = try e.edit(signals)
+    e.put("\u{1b}[?2004l\r\n")
+    let _ = Termios.tcsetattr(fd, 1, before)
+    match move line { .Ok(l) => l, .Err(why) => fail why }
+}
+
+priv fn Editor.edit(mut e: Editor, signals: std.sys.SignalWatcher) -> Line needs { soryu.Machine, std.sys.Signals, std.os.Libc, Termios } fails { soryu.Failure } {
+    let d = Draft { text: "", at: 0, killed: "" }
+    // The unsent line, while an older one is shown.
+    let own = ""
+    let shown = e.entries.len()
+    let row: u64 = 0
+    let cols = soryu.progress.columns()
+    e.show(d, cols, mut row)
+    loop {
+        let quiet = e.fill()?
+        soryu.client.heed(signals)?
+        let changed = false
+        loop {
+            let (key, used) = decode(e.pending, quiet) ?? break
+            e.pending = e.pending.slice(used, e.pending.len())
+            changed = true
+            match key {
+                .Enter | .Interrupt => {
+                    d.at = d.text.len()
+                    e.show(d, cols, mut row)
+                    if key is .Interrupt { return .Interrupted }
+                    e.remember(d.text)
+                    return .Text("${d.text}\n")
+                },
+                .Eof => if d.text.is_empty() { return .End } else { d.edit(key) },
+                .Clear => {
+                    e.put("\u{1b}[H\u{1b}[2J")
+                    row = 0
+                },
+                .Up => if shown > 0 {
+                    if shown == e.entries.len() { own = d.text.clone() }
+                    shown -= 1
+                    d.set(e.entries[shown])
+                },
+                .Down => if shown < e.entries.len() {
+                    shown += 1
+                    d.set(if shown == e.entries.len() { own } else { e.entries[shown] })
+                },
+                _ => d.edit(key),
+            }
+        }
+        if changed {
+            cols = soryu.progress.columns()
+            e.show(d, cols, mut row)
+        }
+    }
+}
+
+/// Reads what the terminal has. True when nothing came for a moment.
+priv fn Editor.fill(mut e: Editor) -> bool needs { std.os.Libc, Termios } fails { soryu.Failure } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    match (try std.os.Fd.read(e.tty, mut buf.items.slice_mut(0, 4096))) {
+        .Ok(n) => {
+            e.pending.append_cloned(buf.slice(0, n))
+            if n > 0 { return false }
+            let mode: Vec<u8> = Vec.filled(256, 0)
+            // A closed terminal also reads as nothing, but has no mode any more.
+            if Termios.tcgetattr(e.tty.borrow().raw_fd(), mut mode.items.slice_mut(0, 256)) != 0 { fail soryu.failure("the terminal is closed") }
+            true
+        },
+        .Err(why) => {
+            if why.code == std.os.EINTR { return false }
+            fail soryu.failure("${why.message()} (os error ${why.code})")
+        },
+    }
+}
+
+priv fn Editor.remember(mut e: Editor, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if soryu.text.trim(text) == "/exit" || !add(mut e.entries, text) { return }
+    if e.path is .Some(path) {
+        if (try append(path, text)) is .Err(why) { std.sys.Stdio.eprintln("履歴の保存に失敗しました: ${soryu.text.one_line(why.message)}") }
+    }
+}

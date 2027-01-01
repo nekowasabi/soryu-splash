@@ -1,0 +1,170 @@
+/// The one-line status below a running request, and the texts around it.
+namespace soryu.progress
+
+const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+const TURN_NS: u64 = 125_000_000
+
+pub struct Progress {
+    start: u64
+    phase: str
+    preview: str
+    tools: u64
+    failures: u64
+    workers: u64
+    verified: bool
+    drawn: u64
+}
+
+/// The terminal's width, asked directly so the line does not depend on the editor.
+pub fn columns() -> u64 needs { std.os.Libc } {
+    let size = try std.os.term_winsize(2)
+    if size is .Ok(s) { if s.cols > 0 { return s.cols.to_u64() } }
+    80
+}
+
+/// The labels that fit, then the preview. The last column stays free so an update cannot wrap into the next prompt.
+pub fn row(columns: u64, labels: Vec<str>, preview: str) -> str {
+    let room = if columns == 0 { 0 } else { columns - 1 }
+    let out = ""
+    for text in labels {
+        if text.is_empty() { continue }
+        let gap = if out.is_empty() { "" } else { "  " }
+        let width = gap.len() + std.text.str_width(text)
+        if width <= room {
+            out.push(gap)
+            out.push(text)
+            room -= width
+        }
+    }
+    if preview.is_empty() || room < 6 { return out }
+    out.push("  ")
+    room -= 2
+    if std.text.str_width(preview) <= room {
+        out.push(preview)
+        return out
+    }
+    room -= 1
+    let at: u64 = 0
+    while at < preview.len() {
+        let one = std.text.decode_char(preview, at)
+        let width = std.text.char_width(one.c)
+        if width > room { break }
+        out.push(preview[at..at + one.len])
+        room -= width
+        at += one.len
+    }
+    out.push("…")
+    out
+}
+
+pub fn hints() -> str needs { std.os.Libc } { row(columns(), ["↑↓ 履歴", "Ctrl+C 実行中断", "/exit 終了"], "") }
+
+/// The agent's own reasons in Japanese; everything else is the model's text.
+pub fn answer(status: str, text: str) -> str {
+    if status != "partial" { return text.clone() }
+    match text {
+        "verification missing" => "検証の成功を確認できませんでした。",
+        "turn limit reached" => "処理回数の上限に達しました。",
+        "deadline reached" => "制限時間に達しました。",
+        "output limit reached" => "回答の出力上限に達しました。",
+        _ => text.clone(),
+    }
+}
+
+priv fn put(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(text) }
+
+pub fn new() -> Progress needs { std.sys.Clock } {
+    Progress { start: std.sys.Clock.now(), phase: "送信中", preview: "", tools: 0, failures: 0, workers: 0, verified: false, drawn: 0 }
+}
+
+priv fn Progress.metrics(p: Progress) -> Vec<str> needs { std.sys.Clock } {
+    let tenths = (std.sys.Clock.now() - p.start + 50_000_000) / 100_000_000
+    let all: Vec<str> = ["${tenths / 10}.${tenths % 10}秒"]
+    all.push(if p.tools > 0 { "操作${p.tools}回" } else { "" })
+    all.push(if p.failures > 0 { "うち失敗${p.failures}回" } else { "" })
+    all
+}
+
+pub fn Progress.draw(mut p: Progress) needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    let mark = SPINNER[((now - p.start) / TURN_NS) % 10]
+    let phase = if p.workers > 0 { "$mark 子タスク${p.workers}件" } else { "$mark ${p.phase}" }
+    let m = p.metrics()
+    let labels: Vec<str> = if p.preview.is_empty() { [phase, m[0].clone(), m[1].clone(), m[2].clone()] } else { [phase, m[0].clone()] }
+    // The cursor stays at the start so a narrower terminal can clear the whole reflowed line.
+    put("\r\u{1b}[J${row(columns(), labels, p.preview)}\r")
+    p.drawn = now
+}
+
+/// Moves the spinner once its time has come.
+pub fn Progress.tick(mut p: Progress) needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if std.sys.Clock.now() - p.drawn >= TURN_NS { p.draw() }
+}
+
+pub fn clear() needs { std.sys.Stdio } { put("\r\u{1b}[J") }
+
+priv fn Progress.tool_start(mut p: Progress, data: std.json.Value) -> str {
+    p.tools += 1
+    match soryu.json.text(data, "name") ?? "" {
+        "read" => "読み込み中",
+        "glob" | "grep" | "ls" => "検索中",
+        "edit" | "write" => "編集中",
+        "bash" => if soryu.json.flag(data, "verify") { "検証中" } else { "コマンド実行中" },
+        "task" => "子タスク実行中",
+        "todolist" => "手順を更新中",
+        _ => "処理中",
+    }
+}
+
+priv fn Progress.tool_end(mut p: Progress, data: std.json.Value) -> str {
+    let name = soryu.json.text(data, "name") ?? ""
+    let code = soryu.json.field(data, "code").as_i64()
+    p.verified = soryu.json.flag(data, "verified")
+    if code == .Some(0) { return if p.verified && name == "bash" { "検証済み" } else { "処理中" } }
+    if code == .Some(1) && (name == "grep" || name == "glob") { return "一致なし" }
+    p.failures += 1
+    "結果を確認中"
+}
+
+pub fn Progress.event(mut p: Progress, id: str, event: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let kind = soryu.json.text(event, "type") ?? ""
+    let data = soryu.json.field(event, "data")
+    if kind == "child_start" {
+        p.workers += 1
+        return
+    }
+    if kind == "child_end" {
+        if p.workers > 0 { p.workers -= 1 }
+        return
+    }
+    if kind != "session" && soryu.json.text(event, "id") != .Some(id.clone()) { return }
+    if kind == "text" {
+        let more = data.as_str() ?? ""
+        let at: u64 = 0
+        while at < more.len() && p.preview.len() < 512 {
+            let one = std.text.decode_char(more, at)
+            let c: u32 = one.c
+            p.preview.push(if soryu.text.control(c) { " " } else { more[at..at + one.len] })
+            at += one.len
+        }
+        p.phase = "下書き"
+        return
+    }
+    p.phase = match kind {
+        "session" | "usage" => "処理中",
+        "tool_start" => p.tool_start(data),
+        "tool_end" => p.tool_end(data),
+        "guard" | "retry_accepted" | "tool_rejected" => "再試行中",
+        "blocked_repeat" => "重複操作を省略",
+        "memory_rebuild" => "履歴を整理中",
+        _ => return,
+    }
+    p.preview = ""
+    p.draw()
+}
+
+pub fn Progress.summary(p: Progress, status: str) -> str needs { std.sys.Clock, std.os.Libc } {
+    let label = match status { "complete" => "完了", "partial" => "未完了", _ => "承認待ち" }
+    let m = p.metrics()
+    row(columns(), [label, m[0].clone(), if status == "complete" && p.verified { "検証成功" } else { "" }, m[1].clone(), m[2].clone()], "")
+}

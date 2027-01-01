@@ -1,0 +1,33 @@
+namespace soryu.contracts
+
+test "known numbers and answers" {
+    for i in 1..=15 {
+        let n = i.to_i64()
+        assert (number("code-$n") ?? 0) == n
+        assert valid_code("def score(x):\n    return ($n*x+${n + 1})*x-${n + 2}", n)
+    }
+    for name in ["code-0", "code-16", "code-01", "code-1/../x"] { assert (number(name) ?? 0) == 0 }
+}
+
+test "other expressions are refused" {
+    for expr in ["x*x+2*x-3+x*(x+3)*(x-2)*(x-7)", "x*x+2*x-3;print(1)", "x**2+2*x-3", "__import__('os')", "01*x*x+2*x-3"] {
+        assert !valid_code("def score(x): return $expr", 1)
+    }
+}
+
+test "python layout decides" {
+    let bad = ["def score(x):\r\nreturn x*x+2*x-3", "def score(x):\n  \nreturn x*x+2*x-3", "def score(x):\n\u{3000}return x*x+2*x-3", "def score(x):\u{3000}return x*x+2*x-3"]
+    for code in bad { assert !valid_code(code, 1) }
+    let good = [
+        "def score(x): return x*x+2*x-3", "def score(x):return x*x+2*x-3", "def score(x):\n    return x*x+2*x-3", "def score(x):\r\n    return x*x+2*x-3",
+        "def score(x):\n\treturn x*x+2*x-3", "def score(x):\r\n\treturn x*x+2*x-3", "def score(x):\n\n    return x*x+2*x-3", "def score(x):\n  \n    return x*x+2*x-3",
+    ]
+    for code in good { assert valid_code(code, 1) }
+}
+
+test "files take known names once" {
+    let twice: Option<std.json.Value> = try std.json.Value.parse("{\"answer.py\":\"a\",\"answer.py\":\"b\"}")
+    if twice is .Some(v) { assert files_of(v).is_none() }
+    assert files_of(std.json.Value.parse("{\"../../x\":\"oops\"}")?).is_none()
+    assert files_of(std.json.Value.parse("{\"answer.py\":\"a\"}")?) == .Some(Files { answer: "a", readme: "" })
+}
