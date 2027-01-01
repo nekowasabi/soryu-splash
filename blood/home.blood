@@ -1,7 +1,0 @@
-namespace soryu
-
-pub fn home() -> str needs { std.sys.Env } fails { Failure } {
-    let dir = std.sys.home_dir() ?? fail failure("no home")
-    if dir.is_empty() { fail failure("no home") }
-    dir
-}
