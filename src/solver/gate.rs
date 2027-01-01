@@ -469,10 +469,13 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
         ..Default::default()
     };
     let mut jobs = JoinSet::new();
-    let mut pending = suite.checks.iter().cloned();
+    let mut pending = suite.checks.iter().cloned().enumerate();
+    let mut completed = Vec::with_capacity(suite.checks.len());
     loop {
         while jobs.len() < parallelism.max(1) {
-            let Some(check) = pending.next() else { break };
+            let Some((suite_index, check)) = pending.next() else {
+                break;
+            };
             let isolated = workspace.spawn_isolated(&candidate.id).await?;
             jobs.spawn(async move {
                 let exists = present(&isolated, &check.artifact).await?;
@@ -486,13 +489,16 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
                 } else {
                     isolated.execute("bash", &check.args()).await?
                 };
-                Ok::<_, anyhow::Error>((check, exists, output))
+                Ok::<_, anyhow::Error>((suite_index, check, exists, output))
             });
         }
         let Some(job) = jobs.join_next().await else {
             break;
         };
-        let (check, exists, output) = job??;
+        completed.push(job??);
+    }
+    completed.sort_unstable_by_key(|(suite_index, ..)| *suite_index);
+    for (_, check, exists, output) in completed {
         if !check.artifact.is_empty()
             && (suite.outputs.is_empty() || suite.outputs.contains(&check.artifact))
         {

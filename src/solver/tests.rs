@@ -125,6 +125,10 @@ struct Workspace {
 
 impl ToolExecutor for Workspace {
     async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
+        if name == "bash" && args["command"] == "slow" {
+            tokio::task::yield_now().await;
+            return Ok(ToolOutput::text("first"));
+        }
         let mut answer = self.answer.lock().unwrap();
         match (name, args["command"].as_str()) {
             ("_digest", _) => return Ok(ToolOutput::text(format!("tree-{answer}"))),
@@ -233,6 +237,39 @@ impl TransactionalWorkspace for Workspace {
 fn suite(command: &str) -> String {
     json!({"checks":[{"id":command,"tier":"HardInvariant","basis":"produce answer","artifact":"answer","command":command,"timeout_secs":10}]})
         .to_string()
+}
+
+#[tokio::test]
+async fn concurrent_checks_keep_the_scheduled_order_in_memory() -> Result<()> {
+    use super::{Candidate, gate};
+    let workspace = Workspace::default();
+    let root = tempfile::tempdir()?;
+    let base = workspace.checkpoint().await?;
+    let mut checks: gate::FalsifierSuite = serde_json::from_str(&suite("slow"))?;
+    let mut second = checks.checks[0].clone();
+    second.id = "fast".to_owned();
+    second.command = "shared".to_owned();
+    checks.checks.push(second);
+    checks.controls(&workspace, &base).await?;
+    *workspace.answer.lock().unwrap() = "answer".into();
+    let mut results = vec![];
+    for n in [1, 2] {
+        let history = History::new(SessionId(format!("trial-{n}")), "scope".into(), vec![]);
+        let snap = Session::new(history, root.path())?.snapshot();
+        let outcome = snap.outcome(crate::agent::Status::Complete, "test", "answer");
+        let mut candidate =
+            Candidate::new(&workspace, &base, snap, outcome, "trial".into()).await?;
+        let gate = gate::verify(&workspace, &mut candidate, &checks, n).await?;
+        let memory = &candidate.snapshot.memory;
+        let mut observed = vec![];
+        for check in gate.checks {
+            observed.push((check.id, check.segment, memory.read(check.segment, 0)?));
+        }
+        results.push(observed);
+    }
+    assert_eq!(results[0].len(), 2);
+    assert_eq!(results[0], results[1]);
+    Ok(())
 }
 
 async fn solve(
