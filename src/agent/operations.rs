@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
-pub(super) async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
+pub(crate) async fn workspace_digest(executor: &impl ToolExecutor) -> Result<String> {
     let scan = executor.execute("_digest", &Value::Null).await?;
     ensure!(
         scan.code == 0 && !scan.stdout.trim().is_empty(),
@@ -55,7 +55,7 @@ impl Progress {
                 args,
                 effect == EffectClass::ExternalOrOneShot,
             )?;
-            if once.required() && self.search {
+            if once.required() && self.isolated {
                 Ok(None)
             } else {
                 executor.execute_bash(args, &once).await
@@ -76,9 +76,13 @@ impl Progress {
     ) -> Result<String> {
         let effect = match decide(&s.evidence, Proposal::Tool(call)) {
             Decision::Execute(effect) => effect,
-            Decision::Refuse(reason) => return Ok(reason.to_owned()),
+            Decision::Refuse(reason) => {
+                crate::ooda::event(s, crate::ooda::Step::Hold);
+                return Ok(reason.to_owned());
+            }
             _ => unreachable!(),
         };
+        crate::ooda::event(s, crate::ooda::Step::Tools);
         let name = call.name.as_str();
         let args = &call.arguments;
         let path = file_key(call);
@@ -139,6 +143,7 @@ impl Progress {
             input.to_mut()["_read"] = json!(s.evidence.files.keys().collect::<Vec<_>>());
             s.evidence.indexed = true;
         }
+        crate::ooda::event(s, crate::ooda::Step::Act);
         let output = self
             .dispatch(executor, s, name, &input, effect)
             .await
@@ -160,16 +165,7 @@ impl Progress {
             _ => effect,
         };
         let code = output.code;
-        // Why: The blind fork can also call mem_read, so hiding private data only in the preview is insufficient.
-        let data = if !self.public_observations {
-            output.as_content()
-        } else if read && code == 0 {
-            Cow::Borrowed(output.stdout.as_str())
-        } else if name == "todolist" {
-            "Continue implementation without repeating the plan.".into()
-        } else {
-            "No public observation. Use read, ls, grep or glob for input data.".into()
-        };
+        let data = output.as_content();
         let (id, mut preview) = s
             .memory
             .save(HistoryVersion(s.history.version.0 + 1), data.as_bytes())?;
@@ -197,6 +193,11 @@ impl Progress {
                 s.evidence.unverified_action();
             }
             "task" => s.evidence.record_task(output.code != 0),
+            "bash" if args["probe"] == true => {
+                guidance =
+                    "Disposable experiment. The original workspace was not verified or modified."
+                        .into();
+            }
             "bash"
                 if args["verify"] == true
                     || output.code != 0 && !output.read_only && !self.search =>
@@ -220,6 +221,12 @@ impl Progress {
                 }
             }
             "bash" if !output.read_only => {
+                if output.code != 0 {
+                    s.evidence.progress.failed_command(
+                        args["command"].as_str().unwrap_or_default().trim(),
+                        &output,
+                    );
+                }
                 if s.evidence.verified() {
                     s.evidence.reconcile(&workspace_digest(executor).await?);
                 } else {
@@ -228,7 +235,7 @@ impl Progress {
             }
             _ => {}
         }
-        if !self.public_observations && name == "todolist" && output.code == 0 {
+        if name == "todolist" && output.code == 0 {
             s.history.todos = args["todos"].clone()
         }
         emit(
@@ -237,7 +244,7 @@ impl Progress {
             "tool_end",
             json!({"name":name,"segment":id,"code":code,"verified":s.evidence.verified(),"effect":effect}),
         );
-        if !self.search && !guidance.is_empty() {
+        if !guidance.is_empty() {
             preview.push_str("\n[soryu] ");
             preview.push_str(&guidance);
         }

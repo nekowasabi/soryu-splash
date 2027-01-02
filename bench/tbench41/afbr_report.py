@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from evaluation_plan import PLAN
+from practical_report import comparisons_complete, contrasts_complete
 from report import row
 
 TASKS = tuple(PLAN["regression"])
@@ -47,7 +48,6 @@ def metrics(trial):
     v0_tokens, cached = first.get("v0_tokens"), first.get("cached_tokens")
     gates = [p for p in phases if p["phase"] == "gate"]
     rewinds = [p for p in phases if p["phase"] == "rewind"]
-    checks = [c for gate in gates for c in gate["verdict"]["checks"]]
     return {
         "v0_prefix_hit_ratio": min(cached, v0_tokens) / v0_tokens
         if cached is not None and v0_tokens
@@ -60,7 +60,8 @@ def metrics(trial):
         "fixed_suite": any(
             p.get("deterministic") for p in phases if p["phase"] == "falsifier"
         ),
-        "comparison_completed": any(c.get("inconclusive") is False for c in checks),
+        "comparison_completed": contrasts_complete(phases)
+        and any(comparisons_complete(p["verdict"]) for p in gates),
         "deeper_count": sum(p.get("mode") == "Deeper" for p in rewinds),
         "continue_count": sum(p.get("mode") == "Continue" for p in rewinds),
         "wider_count": sum(

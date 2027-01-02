@@ -59,6 +59,7 @@ impl Fixture {
             .env("SORYU_SPLASH_SOCKET", &self.splash)
             .env("SORYU_TOKEN", "s".repeat(40))
             .env_remove("SORYU_PRE_TOOL_USE")
+            .env_remove("SORYU_SEARCH_ON_STALL")
             .stdin(Stdio::null());
         cmd
     }
@@ -71,7 +72,13 @@ impl Fixture {
         }
     }
     async fn start(&mut self) -> Result<()> {
+        self.start_with_search(false).await
+    }
+    async fn start_with_search(&mut self, search: bool) -> Result<()> {
         let mut cmd = self.command();
+        if search {
+            cmd.env("SORYU_SEARCH_ON_STALL", "1");
+        }
         let hook = self._tmp.path().join("hook.sh");
         if hook.is_file() {
             cmd.env("SORYU_PRE_TOOL_USE", hook);
@@ -1367,6 +1374,8 @@ async fn chat_stream_delivers_reasoning_sequentially() -> Result<()> {
 mod projects;
 #[path = "cutover/sampling.rs"]
 mod sampling;
+#[path = "cutover/search.rs"]
+mod search;
 
 #[path = "cutover/gpu_wait.rs"]
 mod gpu_wait;

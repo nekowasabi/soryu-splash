@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +37,31 @@ async def call(port, token, command, isolated=None, transaction=False):
 
 
 class BridgeTest(unittest.IsolatedAsyncioTestCase):
+    def test_probe_requires_a_clone_and_cannot_be_a_transaction(self):
+        bridge = Bridge(None)
+        for payload in (
+            {},
+            {"isolated": str(uuid.uuid4()), "transaction": True},
+            {"isolated": str(uuid.uuid4()), "command": "ordinary"},
+        ):
+            with self.assertRaises(ValueError):
+                bridge.command({"probe_command": "trial", **payload})
+
+    async def test_an_interrupted_commit_is_checked_without_replaying_writes(self):
+        for failure, confirmed in [(137, False), (OSError("reply lost"), True)]:
+            recovered = SimpleNamespace(return_code=0 if confirmed else 3)
+            first = failure if confirmed else SimpleNamespace(return_code=failure)
+            execute = AsyncMock(side_effect=[first, recovered])
+            bridge = Bridge(SimpleNamespace(exec=execute))
+            result = await bridge.publish(
+                "operation=commit\nkey=a\nother=b\n", "operation=commit"
+            )
+            self.assertEqual(result.return_code, 0 if confirmed else 137)
+            self.assertEqual(execute.await_count, 2)
+            self.assertIn(
+                "operation=recover\nkey=a\nother=b", execute.await_args.args[0]
+            )
+
     async def test_preflight_does_not_claim_a_broken_clone_matches(self):
         result = SimpleNamespace(return_code=1, stdout="Main:\n/usr/bin/python3\n")
         bridge = Bridge(SimpleNamespace(exec=AsyncMock(return_value=result)))
@@ -217,19 +243,27 @@ test "$(stat -c %a data)" = 444
         bridge = Bridge(None)
         clone = str(uuid.uuid4())
         folder = f"{bridge.store}/iso-{clone}"
-        command = bridge.command(
-            {
-                "isolated": clone,
-                "command": """set -e
+        checks = """set -e
 grep public /app/input
 test "$(cat input)" = public
 for path in /tests /verifier /logs /solution /oracle /artifacts /tmp/.soryu-ws; do
     test ! -e "$path"
 done
+python3 -I -B -c '
+import socket
+with socket.socket() as s:
+    s.settimeout(2)
+    assert s.connect_ex(("127.0.0.1", 28657)) != 0
+'
+test -z "$SORYU_TEST_CANARY"
 mkdir -p /results
-printf checked > /results/output""",
-            }
-        )
+printf checked > /results/output"""
+        listener = """import socket, subprocess, sys
+with socket.socket() as local:
+    local.bind(("127.0.0.1", 28657))
+    local.listen()
+    subprocess.run(["bash", "-c", sys.argv[1]], check=True)
+"""
         fixture = f"""set -e
 mkdir -p {folder}/work {folder}/root/tmp
 echo public > {folder}/work/input
@@ -237,8 +271,8 @@ for path in /tests /verifier /logs /solution /oracle /artifacts {bridge.store}/s
     mkdir -p "$path"
     echo dummy > "$path/grading"
 done
-{command}
-test "$(cat {folder}/root/results/output)" = checked"""
+export SORYU_TEST_CANARY=secret
+"""
         paths = [
             "/app",
             "/tests",
@@ -250,6 +284,15 @@ test "$(cat {folder}/root/results/output)" = checked"""
         ]
         for setup in ["", f"mkdir -p /results {folder}/root/results"]:
             mounts = paths + (["/results"] if setup else [])
+            field = "probe_command" if setup else "command"
+            command = bridge.command({"isolated": clone, field: checks})
+            script = (
+                setup
+                + "\n"
+                + fixture
+                + f"python3 -c {shlex.quote(listener)} {shlex.quote(command)}\n"
+                + f'test "$(cat {folder}/root/results/output)" = checked'
+            )
             result = subprocess.run(
                 [
                     "docker",
@@ -266,7 +309,7 @@ test "$(cat {folder}/root/results/output)" = checked"""
                     image,
                     "bash",
                     "-c",
-                    setup + "\n" + fixture,
+                    script,
                 ],
                 timeout=20,
                 check=False,

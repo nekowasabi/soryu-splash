@@ -10,6 +10,24 @@ CASES = (
 )
 
 
+def comparisons_complete(verdict):
+    checks = verdict.get("checks", [])
+    return (
+        bool(checks)
+        and not verdict.get("skipped")
+        and all(check.get("inconclusive") is False for check in checks)
+    )
+
+
+def contrasts_complete(events):
+    if not any(e["phase"] == "distinguish" for e in events):
+        return True
+    ranks = [e for e in events if e["phase"] == "rank"]
+    return len(ranks) >= 2 and all(
+        e.get("comparable", True) and comparisons_complete(e["verdict"]) for e in ranks
+    )
+
+
 def gate_finished(events):
     phases = {event["phase"] for event in events}
     if (
@@ -17,6 +35,7 @@ def gate_finished(events):
         or events[-1]["phase"] != "restore"
         or not {"falsifier", "falsifier_usage"} <= phases
         or phases & {"search_error", "freeze"}
+        or not contrasts_complete(events)
     ):
         return False
     restored = events[-1]["family"]
@@ -28,8 +47,7 @@ def gate_finished(events):
         ),
         None,
     )
-    checks = winner["verdict"]["checks"] if winner else []
-    return bool(checks) and all(check.get("inconclusive") is False for check in checks)
+    return winner is not None and comparisons_complete(winner["verdict"])
 
 
 def falsifier_metrics(events):
@@ -80,7 +98,13 @@ def summarize_regression(by_task):
     cache_target_met = all(
         row["falsifier"] and row["falsifier"]["target_met"] for row in by_task
     )
+    compared = sum(row["gate_finished"] for row in by_task)
     return {
+        "generated_comparisons": {
+            "completed": compared,
+            "tasks": len(by_task),
+            "target_met": compared / len(by_task) >= 0.8,
+        },
         "before_s": before_s,
         "after_s": after_s,
         "increase_pct": (after_s / before_s - 1) * 100,

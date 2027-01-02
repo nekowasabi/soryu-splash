@@ -19,6 +19,7 @@ pub(super) struct Attempt {
     pub checkpoint: Option<WsCheckpointId>,
     record: Recorder,
     started: Instant,
+    wall: Option<Instant>,
     elapsed_ms: Option<u128>,
 }
 
@@ -29,6 +30,7 @@ impl Attempt {
         family: &str,
         mode: &str,
         episode: Episode,
+        budget: &Budget,
     ) -> Option<Self> {
         let record = record?.clone();
         let id = uuid::Uuid::new_v4().to_string();
@@ -38,6 +40,7 @@ impl Attempt {
             "parent_id":parent.and_then(Candidate::attempt_id),
             "family":family,"mode":mode,"max_turns":episode.max_turns,
             "remaining_ms":episode.deadline.map(|t|t.saturating_duration_since(started).as_millis()),
+            "remaining_turns":budget.remaining(),
             "thinking_token_budget":episode.thinking_token_budget,
             "max_tokens":episode.max_tokens,
         }));
@@ -45,6 +48,7 @@ impl Attempt {
             id,
             record,
             started,
+            wall: budget.wall,
             elapsed_ms: None,
             checkpoint: None,
             stop_reason: "interrupted",
@@ -54,7 +58,7 @@ impl Attempt {
 
     pub async fn generated<W: TransactionalWorkspace>(
         attempt: &mut Option<Self>,
-        workspace: &W,
+        workspace: Option<&W>,
         result: Result<Outcome>,
         cancel: &CancellationToken,
     ) -> Result<Outcome> {
@@ -66,12 +70,19 @@ impl Attempt {
                 Err(_) if cancel.is_cancelled() => "cancelled",
                 Err(_) => "generation_error",
             };
-            if result.is_err() {
+            if result.is_err()
+                && let Some(workspace) = workspace
+            {
                 // Why: A missing checkpoint invalidates replay, but must not replace the generation error.
                 a.checkpoint = workspace.checkpoint().await.ok();
             }
         }
         result
+    }
+
+    pub fn selected(mut self) -> String {
+        self.disposition = Disposition::Selected;
+        self.id.clone()
     }
 }
 
@@ -80,6 +91,7 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         (self.record)(json!({
             "phase":"candidate_end","candidate_id":self.id,
+            "remaining_ms":self.wall.map(|end|end.saturating_duration_since(Instant::now()).as_millis()),
             "checkpoint":self.checkpoint,"stop_reason":self.stop_reason,
             "elapsed_ms":self.elapsed_ms.unwrap_or_else(|| self.started.elapsed().as_millis()),
             "disposition":self.disposition,

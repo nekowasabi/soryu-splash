@@ -56,7 +56,9 @@ async def solve(container, work, task):
                 )
         return result
 
-    observed_container = SimpleNamespace(exec=observed_exec)
+    observed_container = SimpleNamespace(
+        exec=observed_exec, download_file=container.download_file
+    )
     await agent.setup(observed_container)
     start = time.monotonic()
     try:

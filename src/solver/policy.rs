@@ -12,6 +12,20 @@ pub(super) fn mode(candidates: &[Candidate], plan: &PlanSpec) -> Mode {
     if earlier.is_empty() && latest.gate.missing().is_some() {
         return Mode::Continue;
     }
+    if !earlier.is_empty()
+        && !earlier
+            .iter()
+            .any(|c| latest.gate.same_measurements(&c.gate))
+    {
+        return Mode::Wider;
+    }
+    if latest.gate.counterexample().is_some() {
+        return if earlier.is_empty() || improving(latest, earlier) {
+            Mode::Deeper
+        } else {
+            Mode::Wider
+        };
+    }
     if latest.gate.checks.iter().any(|e| e.deterministic) {
         return if improving(latest, earlier) {
             Mode::Deeper
@@ -30,9 +44,16 @@ pub(super) fn mode(candidates: &[Candidate], plan: &PlanSpec) -> Mode {
 fn improving(latest: &Candidate, earlier: &[Candidate]) -> bool {
     let previous = earlier
         .iter()
+        .filter(|c| c.gate.same_measurements(&latest.gate))
         .filter_map(|c| c.gate.measured_score())
-        .fold(0., f64::max);
-    latest.diff_bytes > 0 && latest.gate.measured_score().is_some_and(|s| s > previous)
+        .reduce(f64::max)
+        .or_else(|| earlier.is_empty().then_some(0.));
+    latest.diff_bytes > 0
+        && latest
+            .gate
+            .measured_score()
+            .zip(previous)
+            .is_some_and(|(score, best)| score > best)
 }
 
 pub(super) fn extension(
@@ -50,7 +71,7 @@ pub(super) fn extension(
     if latest.gate.perfect() {
         return Err("perfect");
     }
-    if !earlier.iter().any(|c| c.gate.measured_score().is_some()) || !improving(latest, earlier) {
+    if earlier.is_empty() || !improving(latest, earlier) {
         return Err("no_improvement");
     }
     Ok(PlanSpec {
@@ -58,29 +79,6 @@ pub(super) fn extension(
         directive: String::new(),
         warm: true,
     })
-}
-
-pub(super) fn primary_deadline(
-    now: Instant,
-    deadline: Option<Instant>,
-    freeze: Option<Instant>,
-    single_track: bool,
-) -> Option<Instant> {
-    if single_track {
-        const LAST_TURN: Duration = Duration::from_secs(180);
-        const VALIDATION: Duration = Duration::from_secs(240);
-        return freeze
-            .map(|end| {
-                now + end
-                    .saturating_duration_since(now)
-                    .saturating_sub(LAST_TURN + VALIDATION)
-            })
-            .or(deadline);
-    }
-    match freeze {
-        Some(end) if end > now + Duration::from_secs(2) => Some(now + (end - now) / 2),
-        _ => deadline,
-    }
 }
 
 pub(super) fn budget(
@@ -114,7 +112,9 @@ pub(super) fn stalled(candidates: &[Candidate], freeze: Option<Instant>) -> bool
     freeze.is_some_and(|end| end > Instant::now())
         && !latest.gate.perfect()
         && latest.gate.measured_score().is_some()
-        && earlier.iter().any(|c| c.gate.measured_score().is_some())
+        && earlier
+            .iter()
+            .any(|c| c.gate.same_measurements(&latest.gate) && c.gate.measured_score().is_some())
         && !improving(latest, earlier)
 }
 
@@ -140,14 +140,13 @@ impl Candidate {
 }
 
 impl SolverConfig {
-    pub(crate) fn deadlines(
-        &self,
-        deadline: Option<Instant>,
-    ) -> (Option<Instant>, Option<Instant>) {
-        let freeze = deadline.map(|t| t - Duration::from_secs(self.safety_margin_secs));
-        (
-            primary_deadline(Instant::now(), deadline, freeze, self.max_branches == 1),
-            freeze,
+    pub(super) fn limits(&self, wall: Option<Instant>) -> Budget {
+        Budget::new(
+            Instant::now(),
+            wall,
+            Duration::from_secs(self.safety_margin_secs),
+            self.falsifier_max_turns,
+            self.max_branches == 1,
         )
     }
 }

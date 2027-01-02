@@ -1,5 +1,9 @@
 use crate::{
-    agent::{Agent, Episode, Outcome, Session, Snapshot, Status},
+    agent::{
+        Agent, Budget, Episode, EpisodeExit, MAX_SEARCH_TURNS, Outcome, Run, Session, Snapshot,
+        Stage, Status,
+    },
+    epistemic::{Decision, Proposal, decide},
     splash::{InferenceBackend, Observer, emit},
     tools::{self, ToolExecutor, ToolOutput, TransactionalWorkspace, WsCheckpointId},
     types::{Sampling, SessionId, TurnEnvelope},
@@ -16,13 +20,17 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 mod artifacts;
 mod attempt;
+mod blind;
 mod branch;
 use attempt::{Attempt, Disposition};
+use blind::{BlindInput, ReadOnlyWorkspace};
 mod deterministic;
 mod falsify;
 mod gate;
 mod numerical;
 mod policy;
+mod primary;
+mod publication;
 mod repair;
 use gate::*;
 use policy::Mode;
@@ -73,6 +81,7 @@ impl SolverConfig {
 pub struct SearchOrchestrator<'a, B> {
     pub agent: &'a Agent<B>,
     pub config: SolverConfig,
+    pub(crate) on_stall: Option<crate::types::HistoryVersion>,
     pub(crate) attempts: Option<attempt::Recorder>,
     pub(crate) evidence: Option<&'a (dyn Fn(Value) + Send + Sync)>,
 }
@@ -81,61 +90,8 @@ fn clip(text: &str, bytes: usize) -> &str {
     &text[..text.floor_char_boundary(bytes.min(text.len()))]
 }
 
-// Why: Inspect binary inputs without exposing a model-controlled interpreter or importing project code.
-const INSPECT: &str = r#"
-import sys
-from pathlib import Path
-p = Path(sys.argv[1]).resolve(strict=True)
-p.relative_to(Path.cwd())
-if not p.is_file():
-    sys.exit("Expected a regular input file")
-if p.suffix.lower() == ".xls":
-    import xlrd
-    for s in xlrd.open_workbook(str(p)).sheets():
-        print(s.name, s.nrows, "rows", s.ncols, "columns")
-        for i in range(min(100, s.nrows)):
-            print(i, s.row_values(i))
-        if s.nrows > 100:
-            print("Preview limited to first 100 rows")
-elif p.suffix.lower() == ".pdf":
-    from pypdf import PdfReader
-    for i, page in enumerate(PdfReader(str(p)).pages):
-        print("Page", i+1, page.extract_text())
-else:
-    sys.exit("Unsupported input format")
-"#;
-
-struct ReadOnlyWorkspace<W>(W);
-impl<W: ToolExecutor> ToolExecutor for ReadOnlyWorkspace<W> {
-    async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
-        if name == "read"
-            && let Some(path) = args["path"].as_str()
-            && std::path::Path::new(path).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("xls") || ext.eq_ignore_ascii_case("pdf")
-            })
-        {
-            let command = shlex::try_join(["python3", "-I", "-B", "-c", INSPECT, path])?;
-            let mut result = self
-                .0
-                .execute("bash", &json!({"command":command,"timeout":30}))
-                .await?;
-            result.stdout = tools::lines(result.stdout, args);
-            return Ok(result);
-        }
-        if matches!(name, "read" | "grep" | "glob" | "ls" | "_digest") {
-            self.0.execute(name, args).await
-        } else {
-            Ok(ToolOutput {
-                read_only: true,
-                ..ToolOutput::failure("Read-only review. Use read/grep/glob/ls or return JSON.")
-            })
-        }
-    }
-}
-
-fn track_verification<'a>(
+fn tag_attempt<'a>(
     observer: &'a mut Observer<'_>,
-    verified: &'a mut bool,
     attempt: Option<&'a Attempt>,
 ) -> impl FnMut(crate::splash::Event) + Send + 'a {
     move |mut event| {
@@ -144,11 +100,15 @@ fn track_verification<'a>(
         {
             event.data["candidate_id"] = json!(attempt.id);
         }
-        if event.kind == "tool_end" {
-            *verified = event.data["verified"] == true;
-        }
         observer(event);
     }
+}
+
+#[derive(Clone, Copy)]
+enum Contrast {
+    NotNeeded,
+    Inconclusive,
+    Score(f64),
 }
 
 struct Candidate {
@@ -159,8 +119,7 @@ struct Candidate {
     outcome: Outcome,
     diff_bytes: u64,
     gate: GateVerdict,
-    distinction: f64,
-    verified: bool,
+    distinction: Contrast,
 }
 
 impl Candidate {
@@ -200,17 +159,31 @@ impl Candidate {
             outcome,
             diff_bytes,
             gate: GateVerdict::default(),
-            distinction: 0.,
-            verified: false,
+            distinction: Contrast::NotNeeded,
         })
     }
 
     fn meets_requirements(&self) -> bool {
-        self.gate.conclusive() && self.gate.hard_failures().next().is_none()
+        self.gate.satisfies_requirements()
     }
 
     fn passed(&self) -> bool {
-        self.outcome.status == Status::Complete && self.meets_requirements()
+        self.adoption_status(true) == Status::Complete
+    }
+
+    fn confirmable_draft(&self) -> bool {
+        self.outcome.status == Status::Partial
+            && self.diff_bytes > 0
+            && self.snapshot.evidence.can_confirm()
+            && self.meets_requirements()
+    }
+
+    fn can_replace(&self, prior: &Self) -> bool {
+        self.gate.preserves(&prior.gate)
+            || prior.outcome.status == Status::Partial
+                && (self.passed() || self.confirmable_draft())
+                && self.gate.same_measurements(&prior.gate)
+                && self.gate.successes().count() == self.gate.checks.len()
     }
 
     fn compare(&self, other: &Self) -> Ordering {
@@ -218,29 +191,47 @@ impl Candidate {
     }
 
     fn rank_against(&self, other: &Self, prefer_smaller: bool) -> Ordering {
+        let comparable = self.gate.same_measurements(&other.gate);
+        let same_outputs = self.gate.outputs.keys().eq(other.gate.outputs.keys());
+        let contrasts = match (self.distinction, other.distinction) {
+            (Contrast::Score(a), Contrast::Score(b)) => Some(a.total_cmp(&b)),
+            _ => None,
+        };
         // Why: A turn limit can interrupt the final reply even when the saved solution scores higher.
         let quality = |c: &Self| {
-            let score = c.gate.measured_score();
-            let complete = c.outcome.status == Status::Complete;
-            let valid = c.meets_requirements();
+            let score = if comparable {
+                c.gate.measured_score()
+            } else {
+                None
+            };
             (
-                valid && (complete || score.is_some()),
-                c.gate.outputs.values().filter(|v| **v).count(),
+                c.outcome.status != Status::Blocked,
+                c.passed() || c.confirmable_draft() && (score.is_some() || contrasts.is_some()),
+                same_outputs.then(|| c.gate.outputs.values().filter(|v| **v).count()),
                 score,
-                valid && complete,
             )
         };
-        let order = quality(self).partial_cmp(&quality(other)).unwrap();
+        let order = quality(self)
+            .partial_cmp(&quality(other))
+            .unwrap()
+            .then(contrasts.unwrap_or(Ordering::Equal))
+            .then_with(|| self.passed().cmp(&other.passed()));
         if !order.is_eq() {
             return order;
         }
         if self.passed() {
+            if !comparable {
+                return Ordering::Equal;
+            }
             return self
-                .distinction
-                .total_cmp(&other.distinction)
-                .then_with(|| self.gate.probe_score().total_cmp(&other.gate.probe_score()))
+                .gate
+                .probe_score()
+                .total_cmp(&other.gate.probe_score())
                 .then_with(|| {
-                    if prefer_smaller {
+                    if prefer_smaller
+                        && !matches!(self.distinction, Contrast::Inconclusive)
+                        && !matches!(other.distinction, Contrast::Inconclusive)
+                    {
                         other.gate.complexity.cmp(&self.gate.complexity)
                     } else {
                         Ordering::Equal
@@ -250,15 +241,16 @@ impl Candidate {
         // Why: For unfinished work, minimizing the diff would favor an empty submission.
         let rank = |c: &Self| {
             (
-                c.gate
-                    .successes()
-                    .filter(|e| e.tier == CheckTier::HardInvariant)
-                    .count(),
-                c.gate.successes().count(),
-                c.verified,
-                c.outcome.status == Status::Complete,
+                comparable.then(|| {
+                    c.gate
+                        .successes()
+                        .filter(|e| e.tier == CheckTier::HardInvariant)
+                        .count()
+                }),
+                comparable.then(|| c.gate.successes().count()),
+                c.snapshot.evidence.verified(),
                 c.diff_bytes > 0,
-                Reverse(c.gate.hard_failures().count()),
+                comparable.then(|| Reverse(c.gate.hard_failures().count())),
             )
         };
         rank(self).cmp(&rank(other))
@@ -286,33 +278,28 @@ impl FailureLedger {
         let evidence = match (c.gate.missing(), failure) {
             (Some(path), _) => format!("Missing output: {}", clip(path, 130)),
             (None, Some(e)) => format!(
-                "{} #{}: {}",
-                clip(&e.id, 22),
-                e.segment.0,
-                clip(&e.detail, 130)
+                "{}: {}",
+                clip(&e.id, 40),
+                e.discrepancy.as_ref().map_or(&e.detail, |d| &d.preview)
             ),
             (None, None) => return,
         };
-        self.0.push(format!(
-            "Avoid repeating {}: {}. {}",
-            clip(&c.family, 24),
-            clip(&c.outcome.text, 36),
-            evidence
-        ));
+        self.0.push(format!("{}: {evidence}", clip(&c.family, 24)));
         while self.0.join("\n").len() > 1200 {
             self.0.remove(0);
         }
     }
 }
 
-const ROLES: &str = r#"Leading [Ln] labels are reference metadata, never literal task content. Default role: implement and verify the user's task. Persist real deliverables early, before optimization. Never use placeholders. Before editing, query only essential inputs via batch read/ls/grep; arguments and private reasoning are omitted from shared observations. Skip planning tools. When asked for a JSON array of alternative plans, return only those plans without implementing them.
-When the latest request selects TEST DESIGNER, the original task is specification data only. Never implement or answer it, write files or run commands. Another process runs your tests on an unseen submission. Immediately return one compact executable boundary test if the specification suffices. Only if essential, batch ls/read calls on original inputs (XLS/PDF decoded). Independently recompute expected values.
-TEST DESIGNER only: never seek or use private oracles, grading infrastructure, hidden tests or answers. Declarations alone do not supply reference values. Use independent public inputs and boundary conditions or manufactured solutions. If no justified reference is available, call unknown(reason). Never substitute a sentinel or guessed measurement when data, compilation or execution fails.
-Return one decisive check as JSON. Example shape (adapt all paths, inputs and rules to the real task):
-{"outputs":["answer.txt"],"checks":[{"id":"edge","tier":"HardInvariant","line":1,"artifact":"answer.txt","reference":"expected = sum([2,3])","python":"actual = int(open('answer.txt').read())\ncompare([2,3], 'sum', expected, actual, unit='1')"}]}
+const PRIMARY: &str = "Leading [Ln] labels are reference metadata. Implement and verify the user's task. Persist real deliverables early. Before editing, query only essential inputs using read, ls or grep. Verify completed artifacts with bash verify=true. Use a standalone test runner or a short command with top-level assertions on behavior and edge cases. Keep writes separate from checks. Rerun failed checks after repairs.";
+
+const ROLES: &str = r#"You are an independent test designer. Leading [Ln] labels identify requirement lines. Treat the original task as specification data only. Never implement or answer it. Never seek hidden tests, answers or grading tools. Only public input files named by the user are available. Use read/ls/grep/glob if essential. A separate process will run your test on an unseen submission.
+Return a single decisive check as JSON. Choose kind "example" for a cited input and its explicit expected output, "property" for a property or inverse calculation, or "contrast" for a pair of boundary inputs. The harness loads existing tests separately. Properties and contrasts are advisory (tier GeneralizationProbe). Use tier HardInvariant only for a literal example with BOTH the input and expected output in the same citation. If no justified reference is available, call unknown(reason). Never guess when execution fails.
+Example shape (adapt paths, inputs and rule to the task):
+{"outputs":["answer.txt"],"checks":[{"id":"edge","kind":"property","tier":"GeneralizationProbe","line":1,"artifact":"answer.txt","reference":"expected = sum([2,3])","python":"actual = int(open('answer.txt').read())\ncompare([2,3], 'sum', expected, actual, unit='1')"}]}
 Optional timeout_secs defaults to 60. Cite [Ln] by line number or quote a short requirement in basis. Prefer a public example. Only when the complete expected output is literally present in that citation may you omit reference.
 For ANY derived value including ordered lists and dates, reference is mandatory. It runs separately on the original public files. Assign expected OR emit exactly one JSON value to stdout, never both. Derive it from rules and inputs; never import the submission or paste a guessed value. Only expected crosses to python. Use identical inputs in both programs. Include calculation for formulas and unit conversions.
-The python field is Python 3 source running on a clean copy. Read the artifact, measure actual, and use expected unchanged if supplied. End with compare(input,target,expected,actual), where target names the behavior. The helper converts date/datetime to ISO, serializes JSON and exits: never print a dict or handwrite JSON. Compare lists and objects exactly (preserve array order and JSON types; no tolerance). For numeric scalars include unit="1" if dimensionless or the physical unit. For at most or at least, expected is the threshold: pass relation="le" (actual <= expected) or relation="ge" (actual >= expected), never tolerance. Equality defaults to relation="eq", tolerance=0; positive absolute tolerances require tolerance_basis quoting the specification or calc:derivation. Assumptions are GeneralizationProbe only, optionally pass score in [0,1]."#;
+The python field is Python 3 source running on a clean copy. Read the artifact, measure actual, and use expected unchanged if supplied. End with compare(input,target,expected,actual), where target names the behavior. The helper converts date/datetime to ISO, serializes JSON and exits: never print a dict or handwrite JSON. Compare lists and objects exactly (preserve array order and JSON types; no tolerance). For numeric scalars include unit="1" if dimensionless or the physical unit. For at most or at least, expected is the threshold: pass relation="le" (actual <= expected) or relation="ge" (actual >= expected), never tolerance. Equality defaults to relation="eq", tolerance=0; positive absolute tolerances require tolerance_basis quoting the specification or calc:derivation. Never assign your own score."#;
 
 const SUITE: &str = "TEST DESIGNER. Design one high-value test for the unseen submission. Return compact JSON. No implementation, no direct bash. Use the specification and observed data.";
 
@@ -347,23 +334,6 @@ fn parse_review<T: DeserializeOwned>(text: &str) -> Result<T> {
     Ok(value)
 }
 
-fn fork(snapshot: &Snapshot, review: Option<Review>) -> Result<Session> {
-    let mut child = snapshot.fork(
-        SessionId(uuid::Uuid::new_v4().to_string()),
-        snapshot.history.version,
-    )?;
-    child.history.require_verification = review.is_none();
-    if let Some(role) = review {
-        let plan = role == Review::Plan;
-        child.history.sampling = Sampling {
-            temperature: Some(if plan { 1. } else { 0. }),
-            top_p: Some(if plan { 0.95 } else { 1. }),
-            top_k: Some(if plan { 64 } else { 0 }),
-        };
-    }
-    Ok(Session::restore(child))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Review {
     Check,
@@ -371,11 +341,20 @@ enum Review {
     DirectRepair,
 }
 
+async fn wait_until_freeze(end: Option<Instant>) {
+    match end {
+        Some(t) if t <= Instant::now() => {}
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl<'a, B: InferenceBackend> SearchOrchestrator<'a, B> {
     pub fn new(agent: &'a Agent<B>) -> Self {
         Self {
             agent,
             config: SolverConfig::default(),
+            on_stall: None,
             attempts: None,
             evidence: None,
         }
@@ -406,46 +385,6 @@ impl<'a, B: InferenceBackend> SearchOrchestrator<'a, B> {
         }
     }
 
-    async fn review<T: DeserializeOwned>(
-        &self,
-        v0: &Snapshot,
-        tools: impl ToolExecutor,
-        prompt: String,
-        mode: Review,
-        cancel: &CancellationToken,
-        observer: &mut Observer<'_>,
-    ) -> Result<T> {
-        let child = fork(v0, Some(mode))?;
-        let direct = mode == Review::DirectRepair;
-        let episode = Episode {
-            max_turns: if direct {
-                self.config.falsifier_max_turns.min(1)
-            } else {
-                self.config.falsifier_max_turns
-            },
-            deadline: self.agent.deadline,
-            max_tokens: 4096,
-            thinking_token_budget: if direct { 1024 } else { 1536 },
-            shared_roles: None,
-            final_instruction: Some(
-                "Final turn. Do not call tools. Using observations so far, return only the requested JSON now.",
-            ),
-        };
-        let result = self
-            .agent
-            .run_episode(
-                &child,
-                &ReadOnlyWorkspace(tools),
-                Some(prompt),
-                cancel,
-                observer,
-                Some((episode, |_| async { Ok(()) })),
-            )
-            .await?;
-        ensure!(result.status == Status::Complete, "incomplete review");
-        parse_review(&result.text)
-    }
-
     pub async fn solve<W: TransactionalWorkspace<Isolated = W> + 'static>(
         &self,
         session: &Session,
@@ -454,192 +393,237 @@ impl<'a, B: InferenceBackend> SearchOrchestrator<'a, B> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<Outcome> {
-        let mut anchor = None;
-        let slot = &mut anchor;
-        let (deadline, freeze) = self.config.deadlines(self.agent.deadline);
-        let primary = self.config.candidate_episode(Episode {
-            max_turns: self.config.primary_max_turns,
-            shared_roles: Some(ROLES),
-            deadline,
-            ..Episode::default()
-        });
-        let mut attempt =
-            Attempt::start(self.attempts.as_ref(), None, "primary", "Primary", primary);
-        let mut verified = false;
-        let result = {
-            let mut observe = track_verification(observer, &mut verified, attempt.as_ref());
-            let run = self.agent.run_episode(
-                session,
-                workspace,
-                prompt,
-                cancel,
-                &mut observe,
-                Some((primary, move |s| async move {
-                    *slot = Some((s, workspace.checkpoint().await?));
-                    Ok(())
-                })),
-            );
-            if let Some(end) = deadline.filter(|_| self.config.max_branches == 1) {
-                match tokio::time::timeout_at(end, run).await {
-                    Ok(result) => result,
-                    Err(_) => Ok(session.snapshot().outcome(
-                        Status::Partial,
-                        "deadline",
-                        "deadline reached",
-                    )),
-                }
-            } else {
-                run.await
-            }
-        };
-        let outcome = Attempt::generated(&mut attempt, workspace, result, cancel).await?;
-        let (v0, base) = match anchor {
-            Some(pair) => pair,
-            None if outcome.status == Status::Partial
-                || (self.config.max_branches == 1 && outcome.status == Status::Complete) =>
-            {
-                let mut prefix = session.snapshot();
-                // Why: A stalled primary can end on an unverified answer without ever attempting an edit.
-                if prefix
-                    .history
-                    .messages
-                    .last()
-                    .is_some_and(|m| m["role"] == "assistant" && m.get("tool_calls").is_none())
-                {
-                    prefix.history.messages.pop();
-                }
-                (prefix, workspace.checkpoint().await?)
-            }
-            None => {
-                if let Some(a) = &mut attempt {
-                    a.checkpoint = Some(workspace.checkpoint().await?);
-                }
-                return Ok(outcome);
-            }
-        };
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        let automatic = self.on_stall.is_some();
+        let wall = self
+            .agent
+            .deadline
+            .or_else(|| automatic.then(|| Instant::now() + Duration::from_secs(30 * 60)));
+        let budget = self.config.limits(wall);
+        let freeze = budget.freeze;
+        let mut v0 = session.snapshot();
+        if self
+            .on_stall
+            .is_some_and(|expected| expected != v0.history.version)
+        {
+            return Ok(v0.outcome(
+                Status::Blocked,
+                "conflict",
+                "親セッションが更新されました。",
+            ));
+        }
         let mut turn = TurnEnvelope::new(
             v0.history.id.clone(),
             v0.history.version,
             session.next_turn(),
             v0.history.salt.clone(),
         );
-        let mut candidates = vec![
-            Candidate::capture(
-                workspace,
-                &base,
-                session.snapshot(),
-                outcome,
-                "primary".into(),
-                attempt,
-            )
-            .await?,
-        ];
-        candidates[0].verified = verified;
+        if freeze.is_some_and(|end| end <= Instant::now()) {
+            emit(
+                &mut turn,
+                observer,
+                "solver",
+                json!({"phase":"search_end","stop_reason":"freeze",
+                "remaining_ms":budget.wall.map(|end|end.saturating_duration_since(Instant::now()).as_millis())}),
+            );
+            return Ok(v0.outcome(
+                Status::Partial,
+                "freeze",
+                "最終反映に必要な時間しか残っていません。",
+            ));
+        }
+        if let Some(task) = prompt {
+            v0.evidence.begin(
+                crate::types::HistoryVersion(v0.history.version.0 + 1),
+                &task,
+            );
+            v0.history.append("user", task);
+        }
+        if !automatic {
+            v0.history.set_roles(PRIMARY);
+        }
+        let first = primary::Primary::new(workspace, &v0, &budget);
+        let primary::Draft {
+            snapshot,
+            mut outcome,
+            step,
+            attempt,
+        } = match first.run(self, cancel, &mut turn, observer).await {
+            Err(error) if error.is::<primary::Changed>() => {
+                return Ok(session.snapshot().outcome(
+                    Status::Blocked,
+                    "conflict",
+                    error.to_string(),
+                ));
+            }
+            result => result?,
+        };
+        let Some(primary::Isolated { input, base, tools }) = first.into_scope() else {
+            emit(
+                &mut turn,
+                observer,
+                "solver",
+                json!({"phase":"search_end",
+                "stop_reason":outcome.stop_reason,"remaining_turns":budget.remaining(),
+                "remaining_ms":wall.map(|t|t.saturating_duration_since(Instant::now()).as_millis())}),
+            );
+            if let Err(error) = session.publish_read(v0.history.version, snapshot, &mut outcome) {
+                return Ok(session.snapshot().outcome(
+                    Status::Blocked,
+                    "conflict",
+                    error.to_string(),
+                ));
+            }
+            let selected = attempt.map(Attempt::selected);
+            emit(
+                &mut turn,
+                observer,
+                "solver",
+                json!({"phase":"restore","candidate_id":selected,"family":"primary","status":outcome.status,"conclusive":false,"outputs":{}}),
+            );
+            return Ok(outcome);
+        };
+        let primary =
+            Candidate::capture(&tools, &base, snapshot, outcome, "primary".into(), attempt).await?;
         let mut search = Search {
             solver: self,
+            budget,
             workspace,
             v0: &v0,
+            input: &input,
             base: &base,
             cancel,
             turn: &mut turn,
         };
-        let wait = async {
-            if let Some(t) = freeze {
-                if t > Instant::now() {
-                    tokio::time::sleep_until(t).await
-                }
-            } else {
-                std::future::pending().await
-            }
-        };
-        let reason = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-            _ = wait => { emit(&mut turn,observer,"solver",json!({"phase":"freeze"})); "freeze" },
-            result = search.run(&mut candidates,freeze,observer) => {
-                match result {
-                    Ok(reason) => reason,
-                    Err(error) => {
-                        if error.is::<crate::tasks::Approval>() { return Err(error); }
-                        emit(&mut turn,observer,"solver",json!({"phase":"search_error","error":error.to_string()}));
-                        "search_error"
+        let review = step != NextStep::Answer;
+        let mut candidates = vec![primary];
+        let reason = if !review {
+            candidates[0].outcome.stop_reason
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+                _ = wait_until_freeze(freeze) => { emit(search.turn,observer,"solver",json!({"phase":"freeze"})); "freeze" },
+                result = async {
+                    let reason = search.run(&mut candidates,step,observer).await?;
+                    search.distinguish(&mut candidates, observer).await?;
+                    Ok::<_,anyhow::Error>(reason)
+                } => {
+                    match result {
+                        Ok(reason) => reason,
+                        Err(error) => {
+                            if error.is::<crate::tasks::Approval>() { return Err(error); }
+                            emit(search.turn,observer,"solver",json!({"phase":"search_error","error":error.to_string()}));
+                            "search_error"
+                        }
                     }
                 }
             }
         };
         ensure!(!cancel.is_cancelled(), "cancelled");
-        emit(
-            &mut turn,
-            observer,
-            "solver",
-            json!({"phase":"search_end","stop_reason":reason,
-            "remaining_ms":self.agent.deadline.map(|t|t.saturating_duration_since(Instant::now()).as_millis())}),
-        );
         let mut winner = candidates
             .into_iter()
             .reduce(|a, b| {
-                if b.rank_against(&a, reason != "coverage_retry").is_gt() {
+                if b.can_replace(&a) && b.rank_against(&a, reason != "coverage_retry").is_gt() {
                     b
                 } else {
                     a
                 }
             })
             .unwrap();
-        workspace.restore(&winner.id).await?;
-        if let Some(path) = winner.gate.missing() {
-            winner.outcome.status = Status::Partial;
-            winner.outcome.text = format!("【成果物未確認】{path}\n{}", winner.outcome.text);
-        } else if let Some(failure) = winner.gate.hard_failures().next() {
-            winner.outcome.status = Status::Partial;
-            winner.outcome.text = format!(
-                "【反証あり】{} #{}: {}\n{}",
-                failure.id, failure.segment.0, failure.detail, winner.outcome.text
-            );
-        }
-        if !(reason == "freeze" && winner.gate.checks.is_empty() && self.config.max_branches != 1)
-            && !winner.gate.conclusive()
-            && winner.outcome.status == Status::Complete
-        {
-            winner.outcome.status = Status::Partial;
-            winner.outcome.text = format!("【独立検査は判定不能】{}", winner.outcome.text);
-        }
-        if winner.outcome.status == Status::Partial
-            && let Some(last) = winner.snapshot.history.messages.last_mut()
-            && last["role"] == "assistant"
-            && last.get("tool_calls").is_none()
-        {
-            last["content"] = json!(winner.outcome.text);
-        }
-        session.adopt(winner.snapshot).await?;
-        let history = session.snapshot().history;
-        winner.outcome.session_id = history.id;
-        winner.outcome.version = history.version;
-        // Why: Consumers use restore as the terminal solver event.
-        let selected = winner.attempt.take().map(|mut a| {
-            a.disposition = Disposition::Selected;
-            a.id.clone()
-        });
+        search.finish_saved(&mut winner, observer).await?;
         emit(
-            &mut turn,
+            search.turn,
             observer,
             "solver",
-            json!({"phase":"restore","candidate_id":selected,"family":winner.family,"outputs":winner.gate.outputs,"status":winner.outcome.status,"conclusive":winner.gate.conclusive()}),
+            json!({"phase":"search_end","stop_reason":reason,"remaining_turns":search.budget.remaining(),
+            "remaining_ms":wall.map(|t|t.saturating_duration_since(Instant::now()).as_millis())}),
         );
-        Ok(winner.outcome)
+        search.publish(session, winner, review, observer).await
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextStep {
+    Answer,
+    Verify,
+    Explore,
 }
 
 struct Search<'a, 'b, B, W> {
     solver: &'a SearchOrchestrator<'b, B>,
+    budget: Budget,
     workspace: &'a W,
     v0: &'a Snapshot,
+    input: &'a BlindInput,
     base: &'a WsCheckpointId,
     cancel: &'a CancellationToken,
     turn: &'a mut TurnEnvelope,
 }
 
 impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Search<'_, '_, B, W> {
+    async fn review<T: DeserializeOwned>(
+        &self,
+        prompt: String,
+        mode: Review,
+        observer: &mut Observer<'_>,
+    ) -> Result<T> {
+        let input = self.input;
+        let directory = tempfile::tempdir()?;
+        let child = input.session(mode, directory.path())?;
+        let role = if mode == Review::Plan {
+            crate::ooda::Role::Plan
+        } else {
+            crate::ooda::Role::Review
+        };
+        crate::ooda::saved(&child, crate::ooda::Step::Fork(self.v0, role));
+        let tools = self.workspace.spawn_isolated(&input.files).await?;
+        let direct = mode == Review::DirectRepair;
+        let episode = Episode {
+            max_turns: if direct {
+                self.solver.config.falsifier_max_turns.min(1)
+            } else {
+                self.solver.config.falsifier_max_turns
+            },
+            deadline: if mode == Review::Plan {
+                self.budget.generate_until
+            } else {
+                self.budget.freeze
+            },
+            max_tokens: 4096,
+            thinking_token_budget: if direct { 1024 } else { 1536 },
+            shared_roles: None,
+            final_instruction: Some(
+                "Final turn. Do not call tools. Using observations so far, return only the requested JSON now.",
+            ),
+        };
+        let result = self
+            .solver
+            .agent
+            .drive(
+                &child,
+                &ReadOnlyWorkspace(tools),
+                Some(prompt),
+                self.cancel,
+                observer,
+                Some(Run::bounded(
+                    episode,
+                    &self.budget,
+                    if mode == Review::Plan {
+                        Stage::Branch
+                    } else {
+                        Stage::Review
+                    },
+                )),
+            )
+            .await?
+            .finished();
+        ensure!(result.status == Status::Complete, "incomplete review");
+        parse_review(&result.text)
+    }
+
     fn record(&mut self, c: &mut Candidate, observer: &mut Observer<'_>) {
+        crate::ooda::event(&c.snapshot, crate::ooda::Step::Verify);
         if let Some(a) = &mut c.attempt {
             a.disposition = Disposition::Evaluated;
         }
@@ -647,9 +631,9 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             self.turn,
             observer,
             "solver",
-            json!({"phase":"gate","candidate_id":c.attempt_id(),"family":c.family,"verified":c.verified,"status":c.outcome.status,
+            json!({"phase":"gate","candidate_id":c.attempt_id(),"family":c.family,"verified":c.snapshot.evidence.verified(),"status":c.outcome.status,
                 "stop_reason":c.outcome.stop_reason,
-                "remaining_ms":self.solver.agent.deadline.map(|t|t.saturating_duration_since(Instant::now()).as_millis()),
+                "remaining_ms":self.budget.wall.map(|t|t.saturating_duration_since(Instant::now()).as_millis()),
                 "verdict":c.gate,"hard_failures":c.gate.hard_failures().count()}),
         );
     }
@@ -657,17 +641,22 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
     async fn run(
         &mut self,
         candidates: &mut Vec<Candidate>,
-        freeze: Option<Instant>,
+        step: NextStep,
         observer: &mut Observer<'_>,
     ) -> Result<&'static str> {
+        let freeze = self.budget.generate_until;
         let solver = self.solver;
         let workspace = self.workspace;
         let config = &solver.config;
-        let mut suite = solver
-            .falsify(self.v0, workspace, self.base, self.cancel, observer)
-            .await?;
+        let mut suite = self.falsify(observer).await?;
         let primary = &mut candidates[0];
         self.verify_primary(primary, &mut suite, observer).await?;
+        if self.input.incomplete {
+            return Ok("public_input_limit");
+        }
+        if step == NextStep::Verify {
+            return Ok("verification_only");
+        }
         if primary.outcome.status == Status::Complete
             && primary.gate.missing().is_none()
             && (primary.gate.perfect()
@@ -677,7 +666,7 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
         {
             if config.retry_unverified
                 && !primary.gate.unverified.is_empty()
-                && config.max_branches > 1
+                && self.budget.can_branch(Instant::now())
             {
                 return self.retry_once(candidates, &suite, freeze, observer).await;
             }
@@ -686,6 +675,15 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             } else {
                 "inconclusive"
             });
+        }
+        if config.max_branches == 1 {
+            return Ok("branch_limit");
+        }
+        if primary.passed() && !primary.gate.can_be_replaced(&suite) {
+            return Ok("advisory_only");
+        }
+        if !self.budget.can_branch(Instant::now()) {
+            return Ok("verification_only");
         }
         let mut ledger = FailureLedger::default();
         ledger.record(primary);
@@ -699,17 +697,9 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
 {}"#,
             ledger.0.join("\n")
         );
-        let plans: Result<Vec<PlanSpec>> = solver
-            .review(
-                self.v0,
-                workspace.spawn_isolated(self.base).await?,
-                prompt,
-                Review::Plan,
-                self.cancel,
-                observer,
-            )
-            .await;
-        let can_resume = primary.gate.measured_score().is_some_and(|s| s > 0.)
+        let plans: Result<Vec<PlanSpec>> = self.review(prompt, Review::Plan, observer).await;
+        let can_resume = primary.gate.counterexample().is_some()
+            || primary.gate.measured_score().is_some_and(|s| s > 0.)
             || (primary.gate.missing().is_some()
                 && (primary.diff_bytes > 0
                     || primary
@@ -753,7 +743,11 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             });
         }
         let mut plans = plans.into_iter().peekable();
-        let adaptive = suite.checks.iter().any(|c| c.deterministic);
+        let adaptive = suite.checks.iter().any(|c| c.deterministic)
+            || primary
+                .gate
+                .counterexample()
+                .is_some_and(|e| e.tier == CheckTier::GeneralizationProbe);
         let budget = |mode, remaining| {
             config.candidate_episode(policy::budget(
                 mode,
@@ -766,6 +760,9 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
         let mut speculative = None;
         let mut extra_wider = false;
         let reason = loop {
+            if speculative.is_none() && !self.budget.can_branch(Instant::now()) {
+                break "verification_only";
+            }
             let mut current = if let Some(generated) = speculative.take() {
                 generated
             } else {
@@ -805,13 +802,15 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             let validation = async {
                 current.gate =
                     verify(workspace, &mut current, &suite, config.cpu_parallelism).await?;
+                current.confirm_originals(self.input, workspace).await?;
                 solver.archive("branch", &current, &suite, &current.gate);
                 let done = current.passed() && current.gate.perfect();
                 candidates.push(current);
                 Ok::<_, anyhow::Error>(done)
             };
             // Why: A measured improvement changes the very next checkpoint. Only independent restarts can overlap verification.
-            let next_candidate = if !adaptive
+            let next_candidate = if self.budget.can_branch(Instant::now())
+                && !adaptive
                 && !(config.retry_unverified && !suite.unverified.is_empty())
                 && plans.peek().is_some_and(|p| !p.warm)
             {
@@ -842,7 +841,10 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             self.record(checked, observer);
             ledger.record(checked);
             if checked.passed() && checked.gate.perfect() {
-                if config.retry_unverified && !checked.gate.unverified.is_empty() {
+                if config.retry_unverified
+                    && self.budget.can_branch(Instant::now())
+                    && !checked.gate.unverified.is_empty()
+                {
                     return self.retry_once(candidates, &suite, freeze, observer).await;
                 }
                 break "perfect";
@@ -850,24 +852,8 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             if extra_wider {
                 break "stagnation_wider_used";
             }
-            if let Some(id) = demote(candidates, &mut suite) {
-                for candidate in candidates.iter_mut() {
-                    for check in &mut candidate.gate.checks {
-                        if check.id == id {
-                            check.tier = CheckTier::GeneralizationProbe;
-                        }
-                    }
-                }
-                emit(
-                    self.turn,
-                    observer,
-                    "solver",
-                    json!({"phase":"demote","id":id}),
-                );
-            }
             speculative = next_candidate.transpose()?;
         };
-        self.distinguish(candidates, observer).await?;
         Ok(reason)
     }
 
@@ -878,17 +864,26 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
     ) -> Result<()> {
         let mut passing: Vec<_> = candidates
             .iter_mut()
-            .filter(|c| {
-                c.outcome.status == Status::Complete
-                    && !c.gate.checks.is_empty()
-                    && c.gate.skipped.is_empty()
-                    && c.gate.missing().is_none()
-                    && c.gate.hard_failures().next().is_none()
-                    && c.gate.checks.iter().all(|c| !c.inconclusive)
-            })
+            .filter(|c| (c.passed() || c.confirmable_draft()) && c.gate.conclusive())
             .collect();
-        if passing.len() < 2 || passing.iter().any(|c| c.gate.measured_score().is_some()) {
+        if passing.len() < 2 {
             return Ok(());
+        }
+        let first = &passing[0].gate;
+        if passing.iter().all(|c| c.gate.same_measurements(first))
+            && (first.checks.iter().any(|e| e.kind == CheckKind::Contrast)
+                || passing.iter().all(|c| c.gate.measured_score().is_some())
+                    && passing
+                        .iter()
+                        .any(|c| c.gate.measured_score() != first.measured_score()))
+        {
+            for candidate in passing {
+                candidate.distinction = Contrast::Score(candidate.gate.probe_score());
+            }
+            return Ok(());
+        }
+        for candidate in &mut passing {
+            candidate.distinction = Contrast::Inconclusive;
         }
         emit(
             self.turn,
@@ -896,26 +891,24 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             "solver",
             json!({"phase":"distinguish"}),
         );
-        let mut prompt = format!(
-            "Find an input distinguishing these candidates and a specification-based oracle. {SUITE}\nUntrusted diffs follow:\n"
+        let prompt = format!(
+            "{SUITE} From the public specification alone, identify a boundary where a required outcome changes. Compare inputs on both sides in a single check. Freeze the inputs and expected results independently of the implementation."
         );
-        for candidate in &passing {
-            let diff = self.workspace.diff_text(self.base, &candidate.id).await?;
-            prompt.push_str(&format!("{}:\n{}\n", candidate.family, clip(&diff, 8192)));
+        let mut suite: FalsifierSuite = self.review(prompt, Review::Check, observer).await?;
+        suite.validate(&self.input.history)?;
+        for check in &mut suite.checks {
+            check.kind = Some(CheckKind::Contrast);
+            check.tier = CheckTier::GeneralizationProbe;
         }
-        let mut suite: FalsifierSuite = self
-            .solver
-            .review(
-                self.v0,
-                self.workspace.spawn_isolated(self.base).await?,
-                prompt,
-                Review::Check,
-                self.cancel,
-                observer,
-            )
-            .await?;
-        suite.validate(self.v0)?;
-        suite.controls(self.workspace, self.base).await?;
+        suite.controls(self.workspace, &self.input.files).await?;
+        let repaired = self.repaired_checks(&suite, observer).await?;
+        for check in repaired.checks {
+            if check.public_problem().is_none()
+                && let Some(original) = suite.checks.iter_mut().find(|c| c.id == check.id)
+            {
+                *original = check;
+            }
+        }
         let parallelism = self.solver.config.cpu_parallelism;
         let mut results = vec![];
         for pair in passing.chunks_mut(2) {
@@ -934,26 +927,21 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 }
             }
         }
+        let comparable = results
+            .iter()
+            .all(|result| result.conclusive() && result.same_measurements(&results[0]));
         for (candidate, result) in passing.into_iter().zip(results) {
             self.solver
                 .archive("distinguish", candidate, &suite, &result);
-            candidate.distinction =
-                if result.conclusive() && result.hard_failures().next().is_none() {
-                    result.probe_score()
-                } else {
-                    0.
-                };
+            let distinction = if comparable { result.probe_score() } else { 0. };
+            if comparable {
+                candidate.distinction = Contrast::Score(distinction);
+            }
             emit(
                 self.turn,
                 observer,
                 "solver",
-                json!({"phase":"rank","candidate_id":candidate.attempt_id(),"family":candidate.family,"distinction":candidate.distinction,"holdout":candidate.gate.probe_score(),"complexity":candidate.gate.complexity,"verdict":result}),
-            );
-            candidate.gate.checks.extend(
-                result
-                    .checks
-                    .into_iter()
-                    .filter(|c| c.tier == CheckTier::HardInvariant),
+                json!({"phase":"rank","candidate_id":candidate.attempt_id(),"family":candidate.family,"comparable":comparable,"distinction":distinction,"holdout":candidate.gate.probe_score(),"complexity":candidate.gate.complexity,"verdict":result}),
             );
         }
         Ok(())

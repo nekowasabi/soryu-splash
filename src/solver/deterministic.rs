@@ -1,21 +1,58 @@
 use super::gate::{CheckTier, FalsifierCheck, FalsifierSuite, GateVerdict};
 
 impl GateVerdict {
+    pub(super) fn record_progress(&self, candidate: &mut super::Candidate) {
+        if let Some(score) = self.measured_score() {
+            let mut key = blake3::Hasher::new();
+            for id in self.checks.iter().filter_map(|e| e.comparison_id.as_ref()) {
+                key.update(id.as_bytes());
+            }
+            candidate
+                .snapshot
+                .evidence
+                .progress
+                .measure(*key.finalize().as_bytes(), score);
+        }
+    }
+
+    pub(super) fn same_measurements(&self, other: &Self) -> bool {
+        self.conclusive()
+            && other.conclusive()
+            && self.outputs.keys().eq(other.outputs.keys())
+            && self.checks.len() == other.checks.len()
+            && self.checks.iter().zip(&other.checks).all(|(a, b)| {
+                a.id == b.id
+                    && a.tier == b.tier
+                    && a.kind == b.kind
+                    && a.comparison_id.is_some()
+                    && a.comparison_id == b.comparison_id
+            })
+    }
+
     pub(super) fn measured_score(&self) -> Option<f64> {
         // Why: Formatting a valid file earns no additional matched examples.
         let mut total = 0.;
         let mut assessed = 0;
         let mut unknown = self.skipped.len();
-        for check in self.checks.iter().filter(|c| c.deterministic) {
+        for check in &self.checks {
             if check.inconclusive {
                 unknown += 1;
             } else if let Some(m) = &check.measurement {
+                if !check.deterministic && check.comparison_id.is_none() {
+                    continue;
+                }
                 // Why: A smaller residual is useful for ranking even when both candidates miss the limit.
                 let progress = if m["unit"] == "matches" {
                     check.score
-                } else if m["unit"] == "violations" && m["expected"] == 0 {
+                } else if m["unit"] == "violations"
+                    && m["expected"] == 0
+                    && m["relation"] == "eq"
+                    && m.get("tolerance").is_none_or(|x| x.as_f64() == Some(0.))
+                {
                     1. / (1. + m["actual"].as_u64()? as f64)
-                } else if m["relation"] == "le" && check.tier == CheckTier::GeneralizationProbe {
+                } else if m["relation"] == "le"
+                    && (!check.deterministic || check.tier == CheckTier::GeneralizationProbe)
+                {
                     let limit = m["expected"].as_f64()?;
                     let observed = m["actual"].as_f64()?;
                     if limit <= 0. || observed < 0. {
@@ -43,6 +80,7 @@ pub(super) fn check(
 ) -> FalsifierCheck {
     FalsifierCheck {
         deterministic: true,
+        kind: None,
         id: id.into(),
         tier,
         line: None,

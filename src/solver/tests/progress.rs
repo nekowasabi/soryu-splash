@@ -30,7 +30,7 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
         )],
         ..Default::default()
     };
-    suite.validate(&snapshot)?;
+    suite.validate(&snapshot.history)?;
     suite.controls(&workspace, &base).await?;
     let mut candidates = vec![];
     let freeze = Some(Instant::now() + Duration::from_secs(120));
@@ -102,6 +102,15 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
     suite.controls(&workspace, &base).await?;
     candidates.truncate(3);
     candidates[0].id.0 = "1".into();
+    let snapshot = &mut candidates[0].snapshot;
+    let (receipt, _) = snapshot.memory.save(snapshot.history.version, b"ok")?;
+    snapshot.evidence.observe_check(
+        "cargo test",
+        &ToolOutput::text("ok"),
+        "tree-1",
+        Some("tree-1".into()),
+        receipt,
+    );
     candidates[0].outcome.status = Status::Complete;
     candidates[2].id.0 = "780".into();
     for candidate in &mut candidates {
@@ -122,6 +131,11 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
     assert!(candidates[1].compare(&candidates[0]).is_gt());
     assert!(candidates[0].compare(&candidates[2]).is_gt());
     assert!(candidates[1].compare(&candidates[2]).is_gt());
+    candidates[1].outcome.status = Status::Blocked;
+    assert!(candidates[0].compare(&candidates[1]).is_gt());
+    candidates[0].outcome.status = Status::Partial;
+    candidates[0].gate.checks[0].inconclusive = true;
+    assert!(candidates[0].compare(&candidates[1]).is_gt());
     Ok(())
 }
 
@@ -129,13 +143,6 @@ async fn partial_matches_guide_repair_until_the_best_score_stalls() -> Result<()
 fn progress_receives_more_time_and_turns_within_the_freeze() {
     let now = Instant::now();
     let freeze = Some(now + Duration::from_secs(120));
-    let primary = policy::primary_deadline(now, None, freeze, false);
-    assert_eq!(policy::primary_deadline(now, None, freeze, true), Some(now));
-    assert_eq!(
-        policy::primary_deadline(now, None, Some(now + Duration::from_secs(1600)), true),
-        Some(now + Duration::from_secs(1180))
-    );
-    assert_eq!(primary, Some(now + Duration::from_secs(60)));
     let wider = policy::budget(Mode::Wider, 24, 3, now, freeze);
     for mode in [Mode::Deeper, Mode::Continue] {
         let deeper = policy::budget(mode, 24, 3, now, freeze);
@@ -271,7 +278,7 @@ async fn smaller_measured_error_wins_even_before_it_reaches_the_limit() -> Resul
         ],
         ..Default::default()
     };
-    suite.validate(&session.snapshot())?;
+    suite.validate(&session.snapshot().history)?;
     suite.controls(&workspace, &base).await?;
     let mut candidates = vec![];
     for (error, status) in [
@@ -387,7 +394,7 @@ async fn single_track_deadline_still_checks_the_primary_once() -> Result<()> {
     let log = attempts.lock().unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!(log[0]["phase"], "candidate_start");
-    assert_eq!(log[0]["max_turns"], 256);
+    assert_eq!(log[0]["max_turns"], 160);
     assert_eq!(log[1]["phase"], "candidate_end");
     assert_eq!(log[1]["stop_reason"], "deadline");
     assert_eq!(log[1]["candidate_id"], log[0]["candidate_id"]);
@@ -433,6 +440,7 @@ async fn incomplete_coverage_attempts_one_alternative_and_preserves_better_prima
         suite("distinguish"),
         "submit branch".into(),
         "branch".into(),
+        suite("distinguish"),
     ]);
     let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
     let mut solver = SearchOrchestrator::new(&agent);
@@ -448,6 +456,11 @@ async fn incomplete_coverage_attempts_one_alternative_and_preserves_better_prima
         )
         .await?;
     assert_eq!(result.text, "primary");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["phase"] == "rank" && e["comparable"] == true)
+    );
     assert_eq!(events.iter().filter(|e| e["phase"] == "rewind").count(), 1);
     assert!(
         events
@@ -468,7 +481,7 @@ async fn completed_verification_cancels_speculation_and_restores_repair() -> Res
     let run = solve(
         1200,
         vec![
-            suite("repair"),
+            suite("repair").replace("produce answer", "produce → answer"),
             plans.to_string(),
             "submit branch".into(),
             "branch".into(),
@@ -531,5 +544,165 @@ async fn stalled_final_inference_cannot_take_single_track_validation_time() -> R
         1
     );
     assert!(!events.iter().any(|e| e["phase"] == "rewind"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn coverage_retry_uses_a_shared_public_boundary_in_both_orders() -> Result<()> {
+    for (first, second) in [("primary", "branch"), ("branch", "primary")] {
+        let root = tempfile::tempdir()?;
+        let session = Session::new(
+            History::new(SessionId("compare".into()), "salt".into(), vec![]),
+            root.path(),
+        )?;
+        let steps = VecDeque::from([
+            format!("submit {first}"),
+            first.into(),
+            suite("given").replace("produce answer", "produce → answer"),
+            format!("submit {second}"),
+            second.into(),
+            suite("repair"),
+        ]);
+        let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
+        let mut solver = SearchOrchestrator::new(&agent);
+        solver.config.retry_unverified = true;
+        let workspace = Workspace::default();
+        let mut events = vec![];
+        let result = solver
+            .solve(
+                &session,
+                &workspace,
+                Some("produce answer\nproduce → answer".into()),
+                &CancellationToken::new(),
+                &mut |e| events.push(e.data),
+            )
+            .await?;
+        assert_eq!(result.status, Status::Complete);
+        assert_eq!(result.text, "branch");
+        assert_eq!(*workspace.answer.lock().unwrap(), "branch");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["phase"] == "rank" && e["comparable"] == true)
+        );
+        let requests = agent.backend.1.lock().unwrap();
+        let contrast = requests.last().unwrap()["messages"].to_string();
+        assert!(contrast.contains("produce → answer"));
+        assert!(!contrast.contains("submit primary") && !contrast.contains("submit branch"));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_winner_needs_a_verified_answer_and_cannot_be_edited_during_confirmation()
+-> Result<()> {
+    for (last, expected) in [
+        ("final response", Status::Complete),
+        ("mixed write", Status::Partial),
+        ("generation failure", Status::Partial),
+        ("stall", Status::Partial),
+    ] {
+        let root = tempfile::tempdir()?;
+        let session = Session::new(
+            History::new(SessionId("saved".into()), "salt".into(), vec![]),
+            root.path(),
+        )?;
+        let steps = VecDeque::from([
+            "submit primary".into(),
+            "primary".into(),
+            suite("given").replace("produce answer", "produce → answer"),
+            "submit branch".into(),
+            suite("repair"),
+            last.into(),
+        ]);
+        let mut agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
+        agent.deadline = Some(Instant::now() + Duration::from_secs(1200));
+        let mut solver = SearchOrchestrator::new(&agent);
+        solver.config.retry_unverified = true;
+        solver.config.branch_max_turns = 1;
+        let workspace = Workspace::default();
+        let result = solver
+            .solve(
+                &session,
+                &workspace,
+                Some("produce answer\nproduce → answer".into()),
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await?;
+        assert_eq!(*workspace.answer.lock().unwrap(), "branch");
+        assert_eq!(result.status, expected);
+        if expected == Status::Complete {
+            assert_eq!(result.text, last);
+        } else {
+            assert_eq!(result.stop_reason, "turn_limit");
+        }
+        assert!(agent.backend.0.lock().unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn description_length_only_breaks_ties_between_passed_solutions() -> Result<()> {
+    use super::super::gate;
+    let root = tempfile::tempdir()?;
+    let workspace = Workspace::default();
+    let base = workspace.checkpoint().await?;
+    let mut checks: gate::FalsifierSuite = serde_json::from_str(&suite("distinguish"))?;
+    checks.checks[0].quoted = Some("produce answer".into());
+    checks.controls(&workspace, &base).await?;
+    let mut candidates = vec![];
+    for name in ["first", "second"] {
+        let session_id = SessionId(name.into());
+        let history = History::new(session_id.clone(), "salt".into(), vec![]);
+        let result = Outcome {
+            stop_reason: "fixture",
+            session_id,
+            status: Status::Partial,
+            version: history.version,
+            text: "unfinished".into(),
+        };
+        *workspace.answer.lock().unwrap() = name.into();
+        let mut c = Candidate::new(
+            &workspace,
+            &base,
+            Session::new(history, root.path())?.snapshot(),
+            result,
+            name.into(),
+        )
+        .await?;
+        c.gate = gate::verify(&workspace, &mut c, &checks, 1).await?;
+        candidates.push(c);
+    }
+    let [a, b] = candidates.as_mut_slice() else {
+        unreachable!()
+    };
+    a.gate.complexity = 100;
+    b.gate.complexity = 1;
+    assert!(a.compare(b).is_eq());
+    let (segment, _) = a.snapshot.memory.save(a.snapshot.history.version, b"ok")?;
+    a.snapshot.evidence.observe_check(
+        "cargo test",
+        &ToolOutput::text("ok"),
+        "tree",
+        Some("tree".into()),
+        segment,
+    );
+    assert!(a.compare(b).is_gt());
+    a.outcome.status = Status::Complete;
+    b.outcome.status = Status::Complete;
+    assert!(a.compare(b).is_gt());
+    let (segment, _) = b.snapshot.memory.save(b.snapshot.history.version, b"ok")?;
+    b.snapshot.evidence.observe_check(
+        "cargo test",
+        &ToolOutput::text("ok"),
+        "tree",
+        Some("tree".into()),
+        segment,
+    );
+    assert!(b.compare(a).is_gt());
+    assert!(b.rank_against(a, false).is_eq());
+    b.gate.checks[0].comparison_id = Some("different-input".into());
+    assert!(b.compare(a).is_eq());
     Ok(())
 }

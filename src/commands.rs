@@ -169,6 +169,12 @@ pub(crate) fn read_only_inspection(line: &str) -> bool {
         let Some(words) = shlex::split(parts[0]) else {
             return false;
         };
+        if matches!(
+            words.first().map(String::as_str),
+            Some("cat" | "head" | "tail" | "ls" | "wc" | "pwd" | "test" | "[")
+        ) {
+            return true;
+        }
         if words.len() >= 2
             && words
                 .first()
@@ -336,13 +342,23 @@ fn classify_command(name: &str, args: &[String], subjects: &mut Vec<String>) -> 
     }
 }
 
+fn python_setup_flag(word: &str) -> bool {
+    matches!(word, "-I" | "-B" | "-IB" | "-BI")
+}
+
 fn python_heredoc(line: &str) -> Option<String> {
     let (cmd, body) = line.split_once("<<")?;
     let (tag, body) = body.split_once('\n')?;
     let cmd = cmd.trim_end().strip_suffix(" -").unwrap_or(cmd.trim_end());
-    let prefix = cmd
+    let mut program = cmd.trim_end();
+    while let Some((head, flag)) = program.rsplit_once([' ', '\t'])
+        && python_setup_flag(flag)
+    {
+        program = head.trim_end();
+    }
+    let prefix = program
         .strip_suffix("python3")
-        .or_else(|| cmd.strip_suffix("python"))?;
+        .or_else(|| program.strip_suffix("python"))?;
     if !prefix.is_empty()
         && !prefix
             .trim_end_matches([' ', '\t'])
@@ -464,6 +480,14 @@ fn classify_steps(line: &str, subjects: &mut Vec<String>) -> CheckStrength {
                     continue;
                 }
                 let name = word.rsplit('/').next().unwrap_or_default();
+                let mut args = args;
+                if matches!(name, "python" | "python3") {
+                    while let Some((flag, tail)) = args.split_first()
+                        && python_setup_flag(flag)
+                    {
+                        args = tail;
+                    }
+                }
                 let check = match name {
                     "if" | "while" | "until" | "for" | "select" | "case" => {
                         depth += 1;
@@ -744,6 +768,32 @@ mod tests {
             ("python3 <<'PY'\nprint('ok') # assert run()\nPY", Unknown),
         ] {
             assert_eq!(classify_bash(cmd).strength, want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn isolated_python_keeps_real_assertions_but_never_optimized_or_unexecuted_ones() {
+        use CheckStrength::*;
+        let inline = classify_bash("python3 -IB -c 'from lib import run; assert run(3) == 2'");
+        assert_eq!(inline.strength, Behavioral);
+        assert_eq!(inline.subjects, ["assert run(3) == 2"]);
+        let script =
+            classify_bash("python3 -I -B - << 'PY'\nfrom lib import run\nassert run(3) == 2\nPY");
+        assert_eq!(script.strength, Behavioral);
+        assert_eq!(inline.subjects, script.subjects);
+        assert_eq!(
+            classify_bash("python3 -IB -m unittest discover -s /tmp -v").strength,
+            Behavioral
+        );
+        for command in [
+            "python3 -IBO -c 'assert run(3) == 2'",
+            "python3 -I -OO - << 'PY'\nassert run(3) == 2\nPY",
+            "python3 -IB /tmp/test_solution.py",
+            "python3 -IB -c 'if False: assert run(3) == 2'",
+            "python3 -IB -c 'def f(): assert run(3) == 2'",
+            "python3 -IB -c 'print(42)'",
+        ] {
+            assert_eq!(classify_bash(command).strength, Unknown, "{command}");
         }
     }
 

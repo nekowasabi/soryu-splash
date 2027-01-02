@@ -1,6 +1,6 @@
 use super::*;
 use crate::types::SegmentId;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use tokio::task::JoinSet;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -9,10 +9,21 @@ pub(super) enum CheckTier {
     GeneralizationProbe,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckKind {
+    ExistingTest,
+    Example,
+    Property,
+    Contrast,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct FalsifierCheck {
     #[serde(skip)]
     pub deterministic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CheckKind>,
     pub id: String,
     pub tier: CheckTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,7 +58,7 @@ pub(super) struct Control {
     literal: bool,
     pub(super) reference_error: Option<i32>,
     present: bool,
-    passed: bool,
+    code: Option<i32>,
     measurement: Option<Value>,
     pub diagnostic: String,
 }
@@ -78,14 +89,46 @@ fn normalized_quote(text: &str) -> String {
     plain
 }
 
-fn derivation(text: &str) -> bool {
-    let text = text.trim();
-    ["=>", "→", "="].iter().any(|op| {
-        text.split_once(op).is_some_and(|(lhs, rhs)| {
-            lhs.chars().any(char::is_alphanumeric)
-                && rhs.chars().any(char::is_alphanumeric)
-                && (*op != "=" || rhs.contains(['+', '-', '*', '/', '^', '%', '(']))
-        })
+fn declared_output(path: &str, history: &crate::agent::History) -> bool {
+    let path = path.strip_prefix("/app/").unwrap_or(path);
+    let member = |c: char| c.is_ascii_alphanumeric() || ".-_/".contains(c);
+    !path.trim().is_empty()
+        && history
+            .messages
+            .iter()
+            .filter_map(crate::agent::History::user_request)
+            .any(|request| {
+                request.match_indices(path).any(|(i, _)| {
+                    let left = request[..i].strip_suffix("/app/").unwrap_or(&request[..i]);
+                    let right = &request[i + path.len()..];
+                    let end = right
+                        .strip_prefix('.')
+                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace));
+                    !left.ends_with(member) && (!right.starts_with(member) || end)
+                })
+            })
+}
+
+fn stated_pair(citation: &str, input: &Value, expected: &Value) -> bool {
+    let exact = |text: &str, value: &Value| {
+        let text = text.trim().trim_matches(['`', '*']);
+        match serde_json::from_str::<Value>(text) {
+            Ok(parsed) => parsed == *value,
+            Err(_) => value.as_str() == Some(text),
+        }
+    };
+    citation.split([';', '；', '、', '。', '\n']).any(|part| {
+        let normalized = part.replace("->", "→").replace("=>", "→");
+        let Some((left, right)) = normalized.split_once(['→', '⇒']) else {
+            return false;
+        };
+        let left = left.trim();
+        let last_literal = left.rsplit_once(". ").map_or(left, |(_, v)| v);
+        let last_literal = last_literal
+            .split_once([':', '：'])
+            .map_or(last_literal, |(_, v)| v);
+        (exact(left, input) || exact(last_literal, input))
+            && exact(right.trim_end().trim_end_matches('.'), expected)
     })
 }
 
@@ -108,6 +151,51 @@ fn has_observation(value: &Value) -> bool {
 }
 
 impl FalsifierCheck {
+    fn authority(&self, result: &Value) -> (CheckKind, CheckTier) {
+        use CheckKind::*;
+        if self.deterministic {
+            return (self.kind.unwrap_or(Property), self.tier);
+        }
+        let cited = self
+            .line
+            .map(|_| self.basis.as_str())
+            .or(self.quoted.as_deref());
+        let example = cited.is_some_and(|s| stated_pair(s, &result["input"], &result["expected"]));
+        let kind = self
+            .kind
+            .unwrap_or(if example { Example } else { Property });
+        let tier = if kind == Example && example {
+            self.tier
+        } else {
+            CheckTier::GeneralizationProbe
+        };
+        (kind, tier)
+    }
+
+    pub(super) fn public_problem(&self) -> Option<&'static str> {
+        let control = self.control.as_ref()?;
+        if self.deterministic {
+            return None;
+        }
+        if let Some(hint) = self.reference_error_hint()
+            && (control.reference_error.is_some()
+                || !control
+                    .expected
+                    .as_ref()
+                    .is_some_and(|v| stated_example(v, &self.basis)))
+        {
+            return Some(hint);
+        }
+        if control.reference_error.is_some() {
+            return Some("The public reference did not calculate an expectation.");
+        }
+        match control.code {
+            Some(0 | 42) if control.measurement.as_ref().is_some_and(|v| v.is_object()) => None,
+            Some(1) if !control.present && !control.diagnostic.contains("SyntaxError:") => None,
+            _ => Some("The public run did not return a valid comparison. Inspect its setup."),
+        }
+    }
+
     pub fn source(&self) -> Value {
         let mut source = json!(self);
         if let Some(script) = &self.python {
@@ -138,38 +226,37 @@ impl FalsifierCheck {
         }
     }
 
-    fn resolve_basis(&mut self, blind: &Snapshot) -> bool {
+    fn resolve_basis(&mut self, blind: &crate::agent::History) -> bool {
         if let Some(line) = self.line {
-            let Some(text) = blind.history.requirement_line(line) else {
+            let Some(text) = blind.requirement_line(line) else {
+                self.basis.clear();
                 return false;
             };
             self.basis = text.into();
             return true;
         }
         let basis = self.basis.trim();
-        let (quote, legacy_calc) = basis
-            .strip_prefix("calc:")
-            .map(|value| ("", value))
-            .or_else(|| basis.split_once("; calc:"))
-            .or_else(|| basis.split_once(";calc:"))
-            .or_else(|| basis.split_once("\ncalc:"))
-            .unwrap_or((basis, ""));
+        let quote = ["; calc:", ";calc:", "\ncalc:"]
+            .iter()
+            .find_map(|separator| basis.split_once(separator).map(|(s, _)| s))
+            .unwrap_or(basis);
         let quote = quote
             .strip_prefix("verbatim requirement:")
             .or_else(|| quote.strip_prefix("verbatim:"))
             .unwrap_or(quote);
         let excerpt = quote.trim();
         let quote = normalized_quote(excerpt.trim_matches('"'));
-        let quoted = quote.chars().filter(|c| c.is_alphanumeric()).count() >= 2
-            && blind.history.messages.iter().any(|m| {
-                m["role"] == "user"
-                    && m["internal"] != true
-                    && m["content"]
-                        .as_str()
-                        .is_some_and(|s| normalized_quote(s).contains(&quote))
-            });
-        self.quoted = quoted.then(|| excerpt.to_owned());
-        quoted || derivation(&self.calculation) || derivation(legacy_calc)
+        if quote.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+            return false;
+        }
+        self.quoted = blind
+            .messages
+            .iter()
+            .filter_map(crate::agent::History::user_request)
+            .flat_map(str::lines)
+            .find(|line| normalized_quote(line).contains(&quote))
+            .map(str::to_owned);
+        self.quoted.is_some()
     }
 
     fn args(&self) -> Value {
@@ -184,7 +271,6 @@ pub(super) struct FalsifierSuite {
     pub checks: Vec<FalsifierCheck>,
     #[serde(default)]
     pub outputs: Vec<String>,
-    pub complexity_cmd: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
 }
@@ -227,6 +313,13 @@ impl FalsifierSuite {
                             | "timeout_secs"
                     )),
                 "invalid repair fields"
+            );
+            ensure!(
+                patch.get("tier").is_none_or(|s| *s == json!(original.tier))
+                    && patch
+                        .get("artifact")
+                        .is_none_or(|s| *s == original.artifact),
+                "repair changes the original authority or target"
             );
             let mut value = original.source();
             let merged = value.as_object_mut().unwrap();
@@ -301,9 +394,17 @@ impl FalsifierSuite {
                 self.skipped.push(check.id.clone());
                 continue;
             }
-            let output = public.execute("bash", &check.args()).await?;
-            control.passed = output.code == 0;
-            control.measurement = serde_json::from_str(&output.stdout).ok();
+            let baseline = if check.reference.is_some() {
+                workspace.spawn_isolated(base).await?
+            } else {
+                public
+            };
+            let output = baseline.execute("bash", &check.args()).await?;
+            control.code = Some(output.code);
+            if !output.stdout.trim().is_empty() {
+                control.measurement =
+                    Some(serde_json::from_str(&output.stdout).unwrap_or_default());
+            }
             control.diagnostic = clip(&output.content(), 900).to_owned();
             check.control = Some(control);
         }
@@ -312,20 +413,17 @@ impl FalsifierSuite {
         Ok(())
     }
 
-    pub fn validate(&mut self, blind: &Snapshot) -> Result<()> {
-        self.outputs.retain(|path| {
-            !path.trim().is_empty()
-                && blind.history.messages.iter().any(|m| {
-                    m["role"] == "user"
-                        && m["internal"] != true
-                        && m["content"].as_str().is_some_and(|s| s.contains(path))
-                })
-        });
+    pub fn validate(&mut self, blind: &crate::agent::History) -> Result<()> {
+        self.outputs.retain(|path| declared_output(path, blind));
         self.outputs.sort();
         self.outputs.dedup();
         let mut ids = HashSet::new();
         ensure!((1..=3).contains(&self.checks.len()), "invalid suite size");
         for c in &mut self.checks {
+            ensure!(
+                c.deterministic || c.kind != Some(CheckKind::ExistingTest),
+                "existing tests require a frozen source"
+            );
             if let Some(source) = &c.python {
                 ensure!(
                     !source.trim().is_empty() && c.command.is_empty(),
@@ -333,7 +431,9 @@ impl FalsifierSuite {
                 );
                 c.command = python_command(source)?;
             }
-            if !c.resolve_basis(blind) {
+            if !c.resolve_basis(blind)
+                || matches!(c.kind, Some(CheckKind::Property | CheckKind::Contrast))
+            {
                 c.tier = CheckTier::GeneralizationProbe;
             }
             ensure!(
@@ -351,19 +451,26 @@ impl FalsifierSuite {
 #[derive(Serialize)]
 pub(super) struct Evidence {
     pub deterministic: bool,
+    pub kind: CheckKind,
     pub id: String,
     pub tier: CheckTier,
     pub basis: String,
     pub segment: SegmentId,
     pub code: i32,
     pub inconclusive: bool,
+    #[serde(skip)]
+    pub interrupted_before_observation: bool,
     pub artifact_present: bool,
     pub reference_ok: Option<bool>,
     pub reason: Option<&'static str>,
     pub detail: String,
+    #[serde(skip)]
+    pub discrepancy: Option<branch::Counterexample>,
     pub fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurement: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison_id: Option<String>,
     pub score: f64,
 }
 
@@ -415,10 +522,7 @@ impl GateVerdict {
     pub fn conclusive(&self) -> bool {
         self.missing().is_none()
             && self.skipped.is_empty()
-            && self
-                .checks
-                .iter()
-                .any(|c| c.tier == CheckTier::HardInvariant)
+            && !self.checks.is_empty()
             && self.checks.iter().all(|c| !c.inconclusive)
     }
 
@@ -426,37 +530,92 @@ impl GateVerdict {
         self.conclusive() && self.hard_failures().next().is_none() && self.probe_score() == 1.
     }
 
-    fn sole_failure(&self) -> Option<(&str, &str)> {
-        if !self.conclusive() {
-            return None;
-        }
-        let mut failures = self.hard_failures();
-        let check = failures.next()?;
-        failures
-            .next()
-            .is_none()
-            .then_some((&check.id, &check.fingerprint))
+    pub(super) fn satisfies_requirements(&self) -> bool {
+        self.missing().is_none()
+            && self.skipped.is_empty()
+            && self.hard_failures().next().is_none()
+            && (self.conclusive()
+                || (self
+                    .successes()
+                    .any(|check| check.tier == CheckTier::HardInvariant)
+                    && !self
+                        .checks
+                        .iter()
+                        .any(|check| check.tier == CheckTier::HardInvariant && check.inconclusive)))
     }
-}
 
-pub(super) fn demote(candidates: &[Candidate], suite: &mut FalsifierSuite) -> Option<String> {
-    let last = candidates.last()?;
-    let failure = last.gate.sole_failure()?;
-    if candidates
-        .iter()
-        .any(|c| c.family != last.family && c.gate.sole_failure() == Some(failure))
-    {
-        let check = suite.checks.iter_mut().find(|c| c.id == failure.0)?;
-        if check.deterministic {
-            return None;
-        }
-        check.tier = CheckTier::GeneralizationProbe;
-        return Some(check.id.clone());
+    pub(super) fn counterexample(&self) -> Option<&Evidence> {
+        self.checks
+            .iter()
+            .find(|c| !c.deterministic && c.code == 42 && !c.inconclusive)
     }
-    None
+
+    pub(super) fn can_be_replaced(&self, suite: &FalsifierSuite) -> bool {
+        self.counterexample().is_none()
+            || suite.checks.iter().any(|check| {
+                check.tier == CheckTier::HardInvariant
+                    && (check.deterministic
+                        || matches!(check.kind, None | Some(CheckKind::Example)))
+            })
+    }
+
+    pub(super) fn preserves(&self, prior: &Self) -> bool {
+        let passes = |check: &Evidence| {
+            self.successes().any(|new| {
+                new.id == check.id
+                    && new.tier == check.tier
+                    && new.comparison_id == check.comparison_id
+            })
+        };
+        if !prior
+            .successes()
+            .filter(|e| e.tier == CheckTier::HardInvariant)
+            .all(passes)
+            || prior
+                .outputs
+                .iter()
+                .any(|(path, done)| *done && self.outputs.get(path) != Some(&true))
+        {
+            return false;
+        }
+        if let Some(failed) = prior.counterexample() {
+            return passes(failed)
+                && self.hard_failures().next().is_none()
+                && self.successes().any(|e| e.tier == CheckTier::HardInvariant);
+        }
+        true
+    }
 }
 
 pub(super) async fn verify<W: TransactionalWorkspace>(
+    workspace: &W,
+    candidate: &mut Candidate,
+    suite: &FalsifierSuite,
+    parallelism: usize,
+) -> Result<GateVerdict> {
+    let mut verdict = run_checks(workspace, candidate, suite, parallelism).await?;
+    if let Some(remaining) = verdict.interrupted(suite)
+        && (candidate.outcome.status == Status::Complete
+            || candidate.awaiting_proof()
+                && remaining
+                    .checks
+                    .iter()
+                    .all(|c| c.deterministic && c.kind == Some(CheckKind::ExistingTest)))
+    {
+        let retry = run_checks(workspace, candidate, &remaining, parallelism).await?;
+        for result in retry.checks {
+            if !result.inconclusive
+                && let Some(prior) = verdict.checks.iter_mut().find(|e| e.id == result.id)
+            {
+                *prior = result;
+            }
+        }
+    }
+    verdict.record_progress(candidate);
+    Ok(verdict)
+}
+
+async fn run_checks<W: TransactionalWorkspace>(
     workspace: &W,
     candidate: &mut Candidate,
     suite: &FalsifierSuite,
@@ -469,11 +628,17 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
         ..Default::default()
     };
     let mut jobs = JoinSet::new();
-    let mut pending = suite.checks.iter().cloned().enumerate();
+    let mut pending: VecDeque<_> = suite
+        .checks
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, check)| (index, check, None))
+        .collect();
     let mut completed = Vec::with_capacity(suite.checks.len());
     loop {
         while jobs.len() < parallelism.max(1) {
-            let Some((suite_index, check)) = pending.next() else {
+            let Some((suite_index, check, first_run)) = pending.pop_front() else {
                 break;
             };
             let isolated = workspace.spawn_isolated(&candidate.id).await?;
@@ -489,39 +654,72 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
                 } else {
                     isolated.execute("bash", &check.args()).await?
                 };
-                Ok::<_, anyhow::Error>((suite_index, check, exists, output))
+                Ok::<_, anyhow::Error>((suite_index, check, exists, output, first_run))
             });
         }
         let Some(job) = jobs.join_next().await else {
             break;
         };
-        completed.push(job??);
+        let (index, check, exists, output, first_run) = job??;
+        let interrupted = first_run.is_none() && matches!(output.code, 124 | 137 | 143);
+        let comparison = match assess(&check, exists, &output) {
+            Ok((_, data)) if !check.deterministic && first_run.is_none() => {
+                pending.push_back((index, check, Some(data)));
+                continue;
+            }
+            Ok((_, data)) if first_run.is_some_and(|first| first != data) => {
+                Err("comparison changed on a clean replay")
+            }
+            result => result,
+        };
+        completed.push((index, check, exists, output, comparison, interrupted));
     }
     completed.sort_unstable_by_key(|(suite_index, ..)| *suite_index);
-    for (_, check, exists, output) in completed {
+    for (_, check, exists, output, comparison, interrupted) in completed {
         if !check.artifact.is_empty()
-            && (suite.outputs.is_empty() || suite.outputs.contains(&check.artifact))
+            && (check.deterministic || suite.outputs.contains(&check.artifact))
         {
             verdict.outputs.insert(check.artifact.clone(), exists);
         }
         let code = output.code;
-        let comparison = assess(&check, exists, &output);
         let reason = comparison.as_ref().err().copied();
-        let score = comparison.unwrap_or(0.);
+        let (score, v) = comparison.unwrap_or_default();
+        let (kind, tier) = check.authority(&v);
         let inconclusive = reason.is_some();
-        let measurement = serde_json::from_str::<Value>(&output.stdout)
-            .ok()
-            .filter(|v| v["expected"].is_number() && v["actual"].is_number())
-            .map(|v| {
-                json!({
-                    "target":v["target"].as_str().map(|s|clip(s,200)),
-                    "relation":v.get("relation").map_or(json!("eq"),Clone::clone),
-                    "expected":v["expected"],"actual":v["actual"],
-                    "unit":v["unit"].as_str().map(|u|clip(u,64)),"tolerance":v["tolerance"]
-                })
-            });
+        let numeric = v["expected"].is_number() && v["actual"].is_number();
+        let comparison_id = if !inconclusive {
+            let mut key = blake3::Hasher::new();
+            serde_json::to_writer(
+                &mut key,
+                &(
+                    &check.id,
+                    &check.command,
+                    &check.artifact,
+                    kind,
+                    tier,
+                    comparison_basis(&v),
+                ),
+            )?;
+            Some(key.finalize().to_hex().to_string())
+        } else {
+            None
+        };
+        let measurement = numeric.then(|| {
+            json!({
+                "target":v["target"].as_str().map(|s|clip(s,200)),
+                "relation":v.get("relation").map_or(json!("eq"),Clone::clone),
+                "expected":v["expected"],"actual":v["actual"],
+                "unit":v["unit"].as_str().map(|u|clip(u,64)),"tolerance":v["tolerance"]
+            })
+        });
+        let discrepancy = (code == 42 && !inconclusive).then(|| branch::Counterexample::new(v));
         let detail = output.content();
-        let record = json!({"check":check,"code":code,"output":detail,"reason":reason,"control":check.control.as_ref().map(|c|json!({"artifact_present":c.present,"passed":c.passed,"detail":c.diagnostic}))});
+        let record = json!({
+            "check":check, "code":code, "output":detail, "reason":reason,
+            "control":check.control.as_ref().map(|c|json!({
+                "artifact_present":c.present,"passed":c.code==Some(0),"detail":c.diagnostic
+            }))
+        });
         let snapshot = &mut candidate.snapshot;
         let (segment, _) = snapshot
             .memory
@@ -535,15 +733,19 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
                 .and_then(|_| check.control.as_ref().map(|c| c.expected.is_some())),
             id: check.id,
             basis: check.basis,
-            tier: check.tier,
+            kind,
+            tier,
             code,
             inconclusive,
+            interrupted_before_observation: interrupted,
             reason,
             segment,
             score,
             measurement,
+            comparison_id,
             fingerprint: blake3::hash(detail.as_bytes()).to_hex().to_string(),
             detail: clip(&detail, 420).into(),
+            discrepancy,
         });
     }
     // Why: A checker may stop at its first missing prerequisite before opening the other deliverables.
@@ -556,24 +758,6 @@ pub(super) async fn verify<W: TransactionalWorkspace>(
         }
     }
     verdict.checks.sort_by(|a, b| a.id.cmp(&b.id));
-    if candidate.outcome.status == Status::Complete
-        && verdict.conclusive()
-        && verdict.hard_failures().next().is_none()
-        && let Some(command) = &suite.complexity_cmd
-    {
-        let isolated = workspace.spawn_isolated(&candidate.id).await?;
-        let result = isolated
-            .execute(
-                "bash",
-                &json!({"command":command,"verify":true,"timeout":30}),
-            )
-            .await?;
-        if result.code == 0
-            && let Ok(n) = result.stdout.trim().parse()
-        {
-            verdict.complexity = n;
-        }
-    }
     Ok(verdict)
 }
 
@@ -586,6 +770,20 @@ fn matches_measurement(
         None => "eq",
         Some(r) => r.as_str().ok_or("invalid relation")?,
     };
+    if data["unit"] == "matches" {
+        let total = expected
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid total")?;
+        let count = actual
+            .as_u64()
+            .filter(|n| *n <= total)
+            .ok_or("invalid match count")?;
+        if relation != "eq" || data["tolerance"].as_f64() != Some(0.) {
+            return Err("match counts require exact equality");
+        }
+        return Ok(count == total);
+    }
     if relation != "eq" {
         let (Value::Number(a), Value::Number(b)) = (expected, actual) else {
             return Err("bounds require numeric scalars");
@@ -660,7 +858,7 @@ fn stated_example(value: &Value, source: &str) -> bool {
                     .is_ok_and(|stated| stated == *n)
             }),
         // Why: Finding each element separately cannot establish a particular ordering or grouping.
-        Value::Array(_) => source.match_indices('[').any(|(i, _)| {
+        Value::Array(_) | Value::Object(_) => source.match_indices(['[', '{']).any(|(i, _)| {
             serde_json::Deserializer::from_str(&source[i..])
                 .into_iter::<Value>()
                 .next()
@@ -682,7 +880,24 @@ fn stated_example(value: &Value, source: &str) -> bool {
     }
 }
 
-fn assess(check: &FalsifierCheck, exists: bool, output: &ToolOutput) -> Result<f64, &'static str> {
+fn comparison_basis(data: &Value) -> [&Value; 7] {
+    [
+        "input",
+        "target",
+        "unit",
+        "relation",
+        "expected",
+        "tolerance",
+        "tolerance_basis",
+    ]
+    .map(|key| &data[key])
+}
+
+fn assess(
+    check: &FalsifierCheck,
+    exists: bool,
+    output: &ToolOutput,
+) -> Result<(f64, Value), &'static str> {
     let control = check.control.as_ref().ok_or("missing control")?;
     if control.reference_error.is_some() {
         return Err(
@@ -712,7 +927,8 @@ fn assess(check: &FalsifierCheck, exists: bool, output: &ToolOutput) -> Result<f
     } else {
         check.quoted.as_deref()
     };
-    if check.tier == CheckTier::HardInvariant
+    if (!check.deterministic || check.tier == CheckTier::HardInvariant)
+        && check.kind != Some(CheckKind::ExistingTest)
         && (control.expected.is_none() || control.literal)
         && !cited.is_some_and(|source| stated_example(&v["expected"], source))
     {
@@ -743,9 +959,19 @@ fn assess(check: &FalsifierCheck, exists: bool, output: &ToolOutput) -> Result<f
     {
         return Err("reported expectation differs from public reference");
     }
+    if !check.deterministic {
+        match (&control.measurement, control.code) {
+            (None, Some(1)) if !control.present => {}
+            (Some(base), Some(0 | 42))
+                if comparison_basis(base) == comparison_basis(&v)
+                    && matches_measurement(&base["expected"], &base["actual"], base)?
+                        == (control.code == Some(0)) => {}
+            _ => return Err("missing or incompatible baseline comparison"),
+        }
+    }
     // Why: A regression test can legitimately pass on an existing implementation.
     if !control.present
-        && (control.passed
+        && (control.code == Some(0)
             || control
                 .measurement
                 .as_ref()
@@ -753,221 +979,24 @@ fn assess(check: &FalsifierCheck, exists: bool, output: &ToolOutput) -> Result<f
     {
         return Err("check succeeds or gives identical observation without artifact");
     }
-    if check.deterministic && v["unit"] == "matches" {
-        let total = v["expected"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("invalid total")?;
-        let count = v["actual"]
-            .as_u64()
-            .filter(|n| *n <= total)
-            .ok_or("invalid match count")?;
-        return Ok(count as f64 / total as f64);
+    if v["unit"] == "matches" {
+        let total = v["expected"].as_f64().ok_or("invalid total")?;
+        let count = v["actual"].as_f64().ok_or("invalid match count")?;
+        return Ok((count / total, v));
     }
     if !passed {
-        return Ok(0.);
+        return Ok((0., v));
     }
-    if check.tier == CheckTier::GeneralizationProbe && !v["score"].is_null() {
-        return v["score"]
+    if check.deterministic && check.tier == CheckTier::GeneralizationProbe && !v["score"].is_null()
+    {
+        let score = v["score"]
             .as_f64()
             .filter(|s| (0.0..=1.0).contains(s))
-            .ok_or("invalid probe score");
+            .ok_or("invalid probe score")?;
+        return Ok((score, v));
     }
-    Ok(1.)
+    Ok((1., v))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn check() -> FalsifierCheck {
-        FalsifierCheck {
-            deterministic: false,
-            id: "test".into(),
-            tier: CheckTier::HardInvariant,
-            line: None,
-            basis: "calc:mean=sum/n".into(),
-            quoted: Some("\"oracle implementation\" 1.0 a".into()),
-            calculation: String::new(),
-            artifact: "out".into(),
-            python: None,
-            reference: None,
-            command: "check".into(),
-            timeout_secs: 1,
-            control: Some(Control {
-                present: false,
-                passed: false,
-                measurement: None,
-                diagnostic: String::new(),
-                ..Default::default()
-            }),
-        }
-    }
-
-    #[test]
-    fn missing_timeout_defaults_but_explicit_invalid_limits_fail() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let snapshot = Session::new(
-            crate::agent::History::new(SessionId("trial".into()), "salt".into(), vec![]),
-            root.path(),
-        )?
-        .snapshot();
-        let mut wire = json!({"checks":[{"id":"case","tier":"HardInvariant","command":"check","artifact":"answer","basis":"calc:mean=sum/n"}]});
-        let mut suite: FalsifierSuite = serde_json::from_value(wire.clone())?;
-        suite.validate(&snapshot)?;
-        assert_eq!(suite.checks[0].args()["timeout"], 60);
-        for limit in [0, 601] {
-            wire["checks"][0]["timeout_secs"] = json!(limit);
-            let mut invalid: FalsifierSuite = serde_json::from_value(wire.clone())?;
-            assert!(invalid.validate(&snapshot).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn both_exits_require_matching_comparison_evidence() {
-        let c = check();
-        let mut output = ToolOutput::text("");
-        assert!(assess(&c, true, &output).is_err());
-        let mut v = json!({"input":"sample","target":"mean","expected":"oracle implementation","actual":"not_found_skip"});
-        output.stdout = v.to_string();
-        assert!(assess(&c, true, &output).is_err());
-        v["actual"] = v["expected"].clone();
-        output.stdout = v.to_string();
-        assert_eq!(assess(&c, true, &output), Ok(1.));
-        assert!(assess(&c, false, &output).is_err());
-        output.code = 42;
-        assert!(assess(&c, true, &output).is_err());
-        v["expected"] = json!(1.);
-        v["actual"] = json!(1.125);
-        output.stdout = v.to_string();
-        assert!(assess(&c, true, &output).is_err());
-        v["tolerance"] = json!(0.0625);
-        output.stdout = v.to_string();
-        assert!(assess(&c, true, &output).is_err());
-        v["unit"] = json!("m/s");
-        output.stdout = v.to_string();
-        assert_eq!(assess(&c, true, &output), Err("unjustified tolerance"));
-        v["tolerance_basis"] = json!("calc:half the reporting increment");
-        output.stdout = v.to_string();
-        assert_eq!(assess(&c, true, &output), Ok(0.));
-        v["tolerance"] = json!(0.125);
-        output.stdout = v.to_string();
-        assert!(assess(&c, true, &output).is_err());
-        output.code = 0;
-        assert_eq!(assess(&c, true, &output), Ok(1.));
-    }
-
-    #[test]
-    fn inclusive_bounds_compare_observation_to_threshold_without_tolerance() {
-        let mut c = check();
-        c.line = Some(1);
-        c.basis = "The relative error must be at most $ 10^{-7} $.".into();
-        for (relation, actual, code) in [
-            ("le", 3.77e-16, 0),
-            ("le", 1e-7, 0),
-            ("le", 1.01e-7, 42),
-            ("ge", 3.77e-16, 42),
-            ("ge", 1e-7, 0),
-            ("ge", 1.01e-7, 0),
-        ] {
-            let row = json!({"input":"boundary","target":"relative error","unit":"1","expected":1e-7,"actual":actual,"relation":relation});
-            let mut output = ToolOutput {
-                code,
-                ..ToolOutput::text(row.to_string())
-            };
-            assert_eq!(
-                assess(&c, true, &output),
-                Ok(if code == 0 { 1. } else { 0. })
-            );
-            output.code = 42 - code;
-            assert!(assess(&c, true, &output).is_err());
-        }
-        for invalid in [
-            json!({"relation":"le","unit":"1","tolerance":0.1}),
-            json!({"relation":"lt","unit":"1"}),
-            json!({"relation":"le"}),
-        ] {
-            assert!(matches_measurement(&json!(1.), &json!(1.), &invalid).is_err());
-        }
-        assert!(matches_measurement(&json!("a"), &json!("b"), &json!({"relation":"ge"})).is_err());
-        assert!(
-            matches_measurement(&json!(true), &json!(false), &json!({"relation":"le"})).is_err()
-        );
-    }
-
-    #[test]
-    fn a_real_line_reference_is_not_an_oracle_for_an_invented_number() {
-        let mut c = check();
-        c.line = Some(2);
-        c.basis = "Choose 12 items".into();
-        let output=ToolOutput::text(json!({"input":"sample","target":"count","unit":"1","tolerance":0,"expected":2,"actual":2}).to_string());
-        assert!(assess(&c, true, &output).is_err());
-        c.basis = "Choose 2 items".into();
-        assert_eq!(assess(&c, true, &output), Ok(1.));
-        c.control.as_mut().unwrap().literal = true;
-        c.control.as_mut().unwrap().expected = Some(json!(2));
-        assert_eq!(assess(&c, true, &output), Ok(1.));
-        c.basis = "Pick equally from each bucket".into();
-        c.calculation = "per_bucket=12/6".into();
-        assert!(assess(&c, true, &output).is_err());
-        c.control.as_mut().unwrap().literal = false;
-        assert_eq!(assess(&c, true, &output), Ok(1.));
-    }
-
-    #[test]
-    fn citing_a_priority_rule_cannot_prove_a_synthetic_schedule() {
-        let mut c = check();
-        c.line = Some(15);
-        c.basis="実行可能なタスクが `max_parallel` 個より多いときは、`priority` が**大きい順**、同点ならタスク ID の**辞書昇順**で先頭 `max_parallel` 個を選ぶ。".into();
-        c.calculation = "priority => order".into();
-        let invented = json!([["a", "b"], ["c", "f"], ["e", "d"]]);
-        let observed = json!([["a", "b"], ["c", "e"], ["f", "d"]]);
-        let output = ToolOutput {
-            code: 42,
-            ..ToolOutput::text(
-                json!({
-                    "input":{
-                        "a":{"deps":[],"priority":10},"b":{"deps":[],"priority":5},
-                        "c":{"deps":["a"],"priority":20},"d":{"deps":["b"],"priority":1},
-                        "e":{"deps":["a","b"],"priority":15},"f":{"deps":[],"priority":5}
-                    },
-                    "target":"schedule_waves priority wave ordering with max_parallel=2","expected":invented,"actual":observed
-                })
-                .to_string(),
-            )
-        };
-        assert!(assess(&c, true, &output).is_err());
-        c.basis = format!("Example: {observed}");
-        assert!(assess(&c, true, &output).is_err());
-        c.basis = format!("Example: {invented}");
-        assert_eq!(assess(&c, true, &output), Ok(0.));
-        c.control.as_mut().unwrap().expected = Some(observed);
-        assert!(assess(&c, true, &output).is_err());
-    }
-
-    #[test]
-    fn a_candidate_cannot_replace_the_public_expectation() {
-        let mut c = check();
-        c.control.as_mut().unwrap().expected = Some(json!(7));
-        let substituted = ToolOutput::text(
-            json!({"input":"x","target":"count","unit":"1","tolerance":0,"expected":6,"actual":6})
-                .to_string(),
-        );
-        assert_eq!(
-            assess(&c, true, &substituted),
-            Err("reported expectation differs from public reference")
-        );
-    }
-
-    #[test]
-    fn control_detects_a_constant_without_penalizing_existing_behavior() {
-        let mut c = check();
-        let report = json!({"input":"sample","target":"answer","expected":"a","actual":"a"});
-        let output = ToolOutput::text(report.to_string());
-        c.control.as_mut().unwrap().measurement = Some(report);
-        assert!(assess(&c, true, &output).is_err());
-        c.control.as_mut().unwrap().present = true;
-        assert_eq!(assess(&c, true, &output), Ok(1.));
-    }
-}
+mod tests;

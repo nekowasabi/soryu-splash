@@ -1,5 +1,5 @@
 use crate::{
-    agent::{Agent, History, Session, Status},
+    agent::{Agent, History, MAX_SEARCH_TURNS, Session, Status},
     harbor_bridge::HarborBridgeExecutor,
     solver::{SearchOrchestrator, SolverConfig},
     splash::{Event, Splash},
@@ -58,7 +58,7 @@ impl Trial {
                 "branch experiments require branching"
             );
             config.max_branches = 1;
-            config.primary_max_turns = 256;
+            config.primary_max_turns = MAX_SEARCH_TURNS;
         }
         config.primary_max_turns *= turns;
         config.branch_max_turns *= turns;
@@ -120,13 +120,10 @@ pub async fn run() -> Result<u8> {
     let (minutes, sampling) = input.settings()?;
     let config = input.solver_config()?;
     let scope = blake3::hash(input.token.as_bytes()).to_hex().to_string();
-    let mut bridge = HarborBridgeExecutor::new(input.port, input.token)?;
+    let bridge = HarborBridgeExecutor::new(input.port, input.token)?;
     let mut agent = Agent::new(Splash::new(env::var("SORYU_SPLASH_SOCKET")?));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(minutes * 60 - 20);
     agent.deadline = Some(deadline);
-    if input.single_track {
-        bridge.primary_deadline = config.deadlines(agent.deadline).0;
-    }
     let private = tempfile::tempdir()?;
     let messages = messages(&input.cwd, &input.instruction, &input.capabilities, minutes);
     let mut history = History::new(SessionId("trial".into()), scope, messages);
@@ -259,7 +256,10 @@ fn single_track_sets_limits_and_rejects_other_allocations() -> Result<()> {
     let mut data =
         json!({"port":1234,"token":"test","cwd":"/app","instruction":"solve","single_track":true});
     let config = serde_json::from_value::<Trial>(data.clone())?.solver_config()?;
-    assert_eq!((config.max_branches, config.primary_max_turns), (1, 256));
+    assert_eq!(
+        (config.max_branches, config.primary_max_turns),
+        (1, MAX_SEARCH_TURNS)
+    );
     assert_eq!(config.falsifier_max_turns, 6);
     data["turn_multiplier"] = json!(2);
     assert!(

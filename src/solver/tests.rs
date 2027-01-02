@@ -12,6 +12,8 @@ use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod comparison;
+mod handoff;
+mod isolation;
 mod progress;
 mod repair;
 
@@ -86,10 +88,47 @@ impl InferenceBackend for Script {
             }
             message["tool_calls"] = json!(calls);
         }
-        if let Some(content) = answer.strip_prefix("submit ") {
+        if answer == "mixed write" {
+            calls.push(ToolCall {
+                id: "read".into(),
+                name: "ls".into(),
+                arguments: json!({"path":"other"}),
+            });
+            calls.push(ToolCall {
+                id: "write".into(),
+                name: "write".into(),
+                arguments: json!({"path":"answer","content":"4"}),
+            });
+            message["tool_calls"] = json!(calls);
+        }
+        if let Some(value) = answer.strip_prefix("draft ") {
+            calls.push(ToolCall {
+                id: "draft".into(),
+                name: "write".into(),
+                arguments: json!({"path":"answer","content":value}),
+            });
+            message["tool_calls"] = json!(calls);
+        }
+        if answer == "verify draft" {
+            calls.push(ToolCall {
+                id: "verify".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"cargo test","verify":true}),
+            });
+            message["tool_calls"] = json!(calls);
+        }
+        if let Some((action @ ("measure" | "fail" | "submit"), content)) = answer.split_once(' ') {
+            if action == "measure" {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+            let check = if action == "submit" {
+                "test -s answer"
+            } else {
+                "cargo test"
+            };
             for (name, arguments) in [
                 ("write", json!({"path":"answer","content":content})),
-                ("bash", json!({"command":"test -s answer","verify":true})),
+                ("bash", json!({"command":check,"verify":true})),
             ] {
                 calls.push(ToolCall {
                     id: name.into(),
@@ -121,9 +160,15 @@ struct Workspace {
     answer: Mutex<String>,
     restores: Mutex<Vec<String>>,
     isolated: bool,
+    checks: std::sync::Arc<Mutex<Vec<String>>>,
+    activity: std::sync::Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl ToolExecutor for Workspace {
+    fn shared_read(&self, name: &str, _: &Value) -> bool {
+        matches!(name, "ls" | "read")
+    }
+
     async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         if name == "bash" && args["command"] == "slow" {
             tokio::task::yield_now().await;
@@ -132,12 +177,19 @@ impl ToolExecutor for Workspace {
         let mut answer = self.answer.lock().unwrap();
         match (name, args["command"].as_str()) {
             ("_digest", _) => return Ok(ToolOutput::text(format!("tree-{answer}"))),
-            ("ls", _) => return Ok(ToolOutput::text("public input")),
+            ("ls", _) => {
+                self.activity.lock().unwrap().push(if self.isolated {
+                    "isolated read"
+                } else {
+                    "shared read"
+                });
+                return Ok(ToolOutput::text("public input"));
+            }
             ("read", _) => return Ok(ToolOutput::failure("private failure")),
             ("todolist", _) => return Ok(ToolOutput::text(args.to_string())),
             ("write", _) => {
-                assert!(answer.is_empty());
-                assert_eq!(self.isolated, args["content"] == "branch");
+                assert!(self.isolated, "a proposal wrote to the shared workspace");
+                self.activity.lock().unwrap().push("write");
                 *answer = args["content"].as_str().unwrap().into();
             }
             ("bash", Some("test -f receipt.csv")) => {
@@ -166,20 +218,41 @@ impl ToolExecutor for Workspace {
                     ..ToolOutput::text("timeout")
                 });
             }
+            ("bash", Some("cargo test")) => {
+                let passed: u32 = answer.parse().unwrap_or_default();
+                if passed < 4 {
+                    return Ok(ToolOutput::failure(format!(
+                        "test result: FAILED. {passed} passed; {} failed; 0 ignored",
+                        4 - passed
+                    )));
+                }
+            }
             ("bash", Some("test -s answer")) => assert!(!answer.is_empty()),
             ("bash", Some(value @ ("OR" | "ValueError"))) => {
                 if answer.is_empty() {
                     return Ok(ToolOutput::failure("missing answer"));
                 }
                 return Ok(ToolOutput::text(
-                    json!({"input":"x","target":"answer","expected":value,"actual":value})
+                    json!({"input":if value=="OR"{"dom"}else{"2月30日"},"target":"answer","expected":value,"actual":value})
                         .to_string(),
                 ));
             }
-            ("bash", Some(command @ ("shared" | "distinguish" | "repair"))) => {
+            (
+                "bash",
+                Some(command @ ("shared" | "distinguish" | "repair" | "given" | "interrupted")),
+            ) => {
                 assert!(self.isolated);
                 if answer.is_empty() {
                     return Ok(ToolOutput::failure("missing answer"));
+                }
+                let mut checks = self.checks.lock().unwrap();
+                let first = !checks.iter().any(|check| check == command);
+                checks.push(command.into());
+                if command == "interrupted" && first {
+                    return Ok(ToolOutput {
+                        code: 124,
+                        ..ToolOutput::failure("timeout")
+                    });
                 }
                 if matches!(
                     (command, answer.as_str()),
@@ -188,13 +261,13 @@ impl ToolExecutor for Workspace {
                     return Ok(ToolOutput {
                         code: 42,
                         ..ToolOutput::text(
-                            json!({"input":"x","target":"answer","expected":"answer","actual":"other"})
+                            json!({"input":"produce","target":"answer","expected":"answer","actual":"other"})
                                 .to_string(),
                         )
                     });
                 }
                 return Ok(ToolOutput::text(
-                    json!({"input":"x","target":"answer","expected":"answer","actual":"answer"})
+                    json!({"input":"produce","target":"answer","expected":"answer","actual":"answer"})
                         .to_string(),
                 ));
             }
@@ -208,24 +281,41 @@ impl TransactionalWorkspace for Workspace {
     type Isolated = Self;
 
     async fn checkpoint(&self) -> Result<WsCheckpointId> {
+        self.activity.lock().unwrap().push("checkpoint");
         Ok(WsCheckpointId(self.answer.lock().unwrap().clone()))
     }
 
-    async fn restore(&self, id: &WsCheckpointId) -> Result<()> {
-        *self.answer.lock().unwrap() = id.0.clone();
+    async fn public_checkpoint(
+        &self,
+        base: &WsCheckpointId,
+        _: &[String],
+    ) -> Result<WsCheckpointId> {
+        self.activity.lock().unwrap().push("public");
+        Ok(base.clone())
+    }
+
+    async fn commit_cas(&self, base: &WsCheckpointId, id: &WsCheckpointId) -> Result<()> {
+        self.activity.lock().unwrap().push("commit");
+        let mut answer = self.answer.lock().unwrap();
+        anyhow::ensure!(*answer == base.0, "concurrent edit");
+        *answer = id.0.clone();
         self.restores.lock().unwrap().push(id.0.clone());
         Ok(())
     }
 
     async fn spawn_isolated(&self, id: &WsCheckpointId) -> Result<Self> {
+        self.activity.lock().unwrap().push("isolate");
         Ok(Self {
             answer: Mutex::new(id.0.clone()),
             isolated: true,
+            checks: self.checks.clone(),
+            activity: self.activity.clone(),
             ..Self::default()
         })
     }
 
     async fn diff_text(&self, _: &WsCheckpointId, target: &WsCheckpointId) -> Result<String> {
+        self.activity.lock().unwrap().push("diff");
         Ok(if target.0.is_empty() {
             String::new()
         } else {
@@ -305,7 +395,7 @@ async fn solve(
         .solve(
             &session,
             &workspace,
-            Some("produce answer".into()),
+            Some("produce answer\nproduce → answer".into()),
             &CancellationToken::new(),
             &mut |event| events.lock().unwrap().push(event.data),
         )
@@ -322,6 +412,7 @@ async fn solve(
             .collect();
         assert_eq!(ends.len(), 1);
         assert!(ends[0]["stop_reason"].is_string());
+        assert!(ends[0]["remaining_ms"].is_u64());
     }
     assert!(
         !events.iter().any(|data| data["phase"] == "search_error"),
@@ -339,19 +430,75 @@ async fn solve(
 }
 
 #[tokio::test]
-async fn safety_margin_restores_primary_without_starting_another_role() -> Result<()> {
-    let (restores, events) = solve(120, vec![], "primary").await?;
-    assert!(events.iter().any(|data| data["phase"] == "freeze"));
-    assert_eq!(restores, ["primary"]);
+async fn a_spent_validation_budget_never_opens_a_candidate() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("spent".into()), "salt".into(), vec![]),
+        root.path(),
+    )?;
+    let mut agent = Agent::new(Script(Mutex::default(), Mutex::default()));
+    agent.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(120));
+    let workspace = Workspace::default();
+    let mut events = vec![];
+    let result = SearchOrchestrator::new(&agent)
+        .solve(
+            &session,
+            &workspace,
+            Some("solve".into()),
+            &CancellationToken::new(),
+            &mut |event| events.push(event.data),
+        )
+        .await?;
+    assert_eq!(result.status, crate::agent::Status::Partial);
+    assert_eq!(result.stop_reason, "freeze");
+    assert_eq!(events[0]["stop_reason"], "freeze");
+    assert!(events[0]["remaining_ms"].as_u64().unwrap() > 0);
+    assert!(workspace.restores.lock().unwrap().is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn shared_failure_is_demoted_and_distinguishing_check_restores_primary() -> Result<()> {
+async fn a_probe_alone_cannot_authorize_an_alternative() -> Result<()> {
+    let mut property: Value = serde_json::from_str(&suite("shared"))?;
+    property["checks"][0]["kind"] = json!("property");
+    for checks in [
+        suite("shared").replace("HardInvariant", "GeneralizationProbe"),
+        property.to_string(),
+    ] {
+        let (published, events) = solve(1200, vec![checks], "primary").await?;
+        assert_eq!(published, ["primary"]);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["phase"] == "gate" && e["verdict"]["checks"][0]["code"] == 42)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e["phase"].as_str(), Some("plan" | "rewind" | "distinguish")))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["phase"] == "search_end" && e["stop_reason"] == "advisory_only")
+        );
+    }
+    Ok(())
+}
+
+fn probe_with_required_example() -> String {
+    json!({"checks":[
+        {"id":"given","tier":"HardInvariant","kind":"example","basis":"produce → answer","artifact":"answer","command":"given"},
+        {"id":"shared","tier":"GeneralizationProbe","kind":"property","basis":"produce answer","artifact":"answer","command":"shared"}
+    ]}).to_string()
+}
+
+#[tokio::test]
+async fn a_shared_probe_disagreement_cannot_displace_the_primary() -> Result<()> {
     let (restores, events) = solve(
         1200,
         vec![
-            suite("shared"),
+            probe_with_required_example(),
             json!([{"family_id":"other","directive":"try another method","warm":false}])
                 .to_string(),
             "submit branch".into(),
@@ -361,10 +508,11 @@ async fn shared_failure_is_demoted_and_distinguishing_check_restores_primary() -
         "primary",
     )
     .await?;
+    assert!(events.iter().all(|data| data["phase"] != "demote"));
     assert!(
         events
             .iter()
-            .any(|data| data["phase"] == "demote" && data["id"] == "shared")
+            .any(|e| e["phase"] == "rewind" && e["warm"] == true && e["mode"] == "Deeper")
     );
     for (family, score) in [("primary", 1.0), ("other", 0.0)] {
         assert!(events.iter().any(|data| data["phase"] == "rank"
@@ -376,14 +524,46 @@ async fn shared_failure_is_demoted_and_distinguishing_check_restores_primary() -
 }
 
 #[tokio::test]
-async fn repeated_family_or_different_evidence_does_not_demote_a_hard_check() -> Result<()> {
+async fn an_inconclusive_contrast_neither_ranks_nor_rejects_candidates() -> Result<()> {
+    let (_, events) = solve(
+        1200,
+        vec![
+            probe_with_required_example(),
+            json!([{"family_id":"other","directive":"try another method"}]).to_string(),
+            "submit branch".into(),
+            "branch".into(),
+            suite("timeout"),
+            json!({"checks":[]}).to_string(),
+        ],
+        "primary",
+    )
+    .await?;
+    let ranks: Vec<_> = events.iter().filter(|e| e["phase"] == "rank").collect();
+    assert_eq!(ranks.len(), 2);
+    assert!(
+        ranks
+            .iter()
+            .all(|e| e["comparable"] == false && e["distinction"] == 0.0)
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["phase"] == "repair_checks")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn agreement_between_failed_candidates_cannot_override_a_cited_example() -> Result<()> {
     use super::{Candidate, gate};
     use crate::agent::{Outcome, Status};
     let workspace = Workspace::default();
     let root = tempfile::tempdir()?;
     let base = workspace.checkpoint().await?;
     let mut checks: gate::FalsifierSuite = serde_json::from_str(&suite("shared"))?;
-    checks.checks[0].quoted = Some("produce answer".into());
+    checks.checks[0].quoted = Some("produce → answer".into());
     checks.controls(&workspace, &base).await?;
     let mut candidates = vec![];
     for name in ["first", "second"] {
@@ -409,11 +589,13 @@ async fn repeated_family_or_different_evidence_does_not_demote_a_hard_check() ->
         assert_eq!(candidate.gate.hard_failures().count(), 1);
         candidates.push(candidate);
     }
-    assert!(gate::demote(&candidates, &mut checks).is_none());
+    assert!(!candidates[1].gate.preserves(&candidates[0].gate));
     candidates[1].family = "different".into();
-    candidates[1].gate.checks[0].fingerprint = "different output".into();
-    assert!(gate::demote(&candidates, &mut checks).is_none());
-    assert!(checks.checks[0].tier == gate::CheckTier::HardInvariant);
+    assert!(!candidates[1].gate.preserves(&candidates[0].gate));
+    candidates[1].gate.checks[0].code = 0;
+    assert!(candidates[1].gate.preserves(&candidates[0].gate));
+    candidates[1].gate.checks[0].tier = gate::CheckTier::GeneralizationProbe;
+    assert!(!candidates[1].gate.preserves(&candidates[0].gate));
     Ok(())
 }
 
@@ -465,12 +647,12 @@ fn unsupported_assumptions_are_only_probes() -> Result<()> {
     let snapshot = Session::new(history, root.path())?.snapshot();
     for (basis, hard) in [
         ("produce answer", true),
-        ("calc:mean=sum/n", true),
+        ("calc:mean=sum/n", false),
         ("calc:", false),
         ("calc:result must be positive", false),
         ("verbatim requirement:", false),
         ("verbatim requirement: assumptions only", false),
-        ("verbatim requirement: assume; calc:mean=sum/n", true),
+        ("verbatim requirement: assume; calc:mean=sum/n", false),
         ("verbatim requirement: assume; calc:positive", false),
         (
             "verbatim requirement: produce answer; unsupported guess",
@@ -481,206 +663,21 @@ fn unsupported_assumptions_are_only_probes() -> Result<()> {
     ] {
         let mut checks: FalsifierSuite = serde_json::from_str(&suite("probe"))?;
         checks.checks[0].basis = basis.into();
-        checks.validate(&snapshot)?;
+        checks.validate(&snapshot.history)?;
         assert_eq!(checks.checks[0].tier == CheckTier::HardInvariant, hard);
     }
     for (calculation, hard) in [
-        ("mean=sum/n", true),
-        ("x=2, y=3 => x+y=5", true),
+        ("mean=sum/n", false),
+        ("x=2, y=3 => x+y=5", false),
         ("positivity is assumed", false),
         ("=>", false),
     ] {
         let mut checks: FalsifierSuite = serde_json::from_str(&suite("probe"))?;
         checks.checks[0].basis.clear();
         checks.checks[0].calculation = calculation.into();
-        checks.validate(&snapshot)?;
+        checks.validate(&snapshot.history)?;
         assert_eq!(checks.checks[0].tier == CheckTier::HardInvariant, hard);
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn binary_inspection_accepts_only_a_literal_path() -> Result<()> {
-    struct Inspect;
-    impl ToolExecutor for Inspect {
-        async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
-            assert_eq!(name, "bash");
-            let words = shlex::split(args["command"].as_str().unwrap()).unwrap();
-            assert_eq!(
-                words,
-                [
-                    "python3",
-                    "-I",
-                    "-B",
-                    "-c",
-                    super::INSPECT,
-                    "a 'quoted' $(echo bad).xls"
-                ]
-            );
-            Ok(ToolOutput::text("header\nrow\n"))
-        }
-    }
-    let tools = super::ReadOnlyWorkspace(Inspect);
-    let preview = tools
-        .execute(
-            "read",
-            &json!({"path":"a 'quoted' $(echo bad).xls","limit":1}),
-        )
-        .await?;
-    assert_eq!(preview.stdout, "header\n");
-    assert_ne!(
-        tools
-            .execute("bash", &json!({"command":"echo disallowed"}))
-            .await?
-            .code,
-        0
-    );
-    Ok(())
-}
-
-#[test]
-fn review_requires_one_complete_value_amid_optional_prose() -> Result<()> {
-    use super::parse_review;
-    let object = json!({"command":"printf '}{[]'","checks":[1]});
-    for reply in [
-        format!("Answer follows.\n{object}\nEnd."),
-        format!("Answer follows.\n```json\n{object}\n```\nEnd."),
-        format!("```\n{object}\n```"),
-    ] {
-        assert_eq!(parse_review::<Value>(&reply)?, object);
-    }
-    assert_eq!(parse_review::<Vec<u8>>("Plans: [1,2]")?, [1, 2]);
-    for reply in [
-        "no output",
-        "{} {}",
-        "[] or {}",
-        "{} 42",
-        "{} false 5",
-        "true {}",
-        "{} {",
-        "before [{}",
-        "{\"checks\":[{}]",
-        "```json\n{}",
-        "```json\n{}\n```\n```json\n[]\n```",
-    ] {
-        assert!(parse_review::<Value>(reply).is_err(), "{reply}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn last_review_turn_is_reserved_for_json() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let history = History::new(SessionId("blind".into()), "salt".into(), vec![]);
-    let snapshot = Session::new(history, root.path())?.snapshot();
-    for last in [suite("final"), "inspect more".into()] {
-        let mut script: VecDeque<_> = (0..5).map(|n| format!("inspect {n}")).collect();
-        script.push_back(last.clone());
-        let agent = Agent::new(Script(Mutex::new(script), Mutex::default()));
-        let mut executed = 0;
-        let result = SearchOrchestrator::new(&agent)
-            .review::<Value>(
-                &snapshot,
-                Workspace::default(),
-                "inspect inputs".into(),
-                super::Review::Check,
-                &CancellationToken::new(),
-                &mut |event| {
-                    if event.kind == "tool_end" {
-                        executed += 1
-                    }
-                },
-            )
-            .await;
-        assert_eq!(executed, 5);
-        assert!(agent.backend.0.lock().unwrap().is_empty());
-        assert_eq!(result.is_ok(), last == suite("final"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn primary_and_falsifier_share_the_real_public_prefix() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let session = Session::new(
-        History::new(SessionId("trial".into()), "salt".into(), vec![]),
-        root.path(),
-    )?;
-    let steps = VecDeque::from([
-        "private strategy".into(),
-        "submit primary".into(),
-        "primary".into(),
-        suite("distinguish"),
-    ]);
-    let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
-    SearchOrchestrator::new(&agent)
-        .solve(
-            &session,
-            &Workspace::default(),
-            Some("produce answer".into()),
-            &CancellationToken::new(),
-            &mut |_| {},
-        )
-        .await?;
-    let sent = agent.backend.1.lock().unwrap();
-    assert_eq!(sent.len(), 4);
-    let primary = &sent[1];
-    let blind = &sent[3];
-    for key in ["tools", "cache_salt", "reasoning_effort"] {
-        assert_eq!(primary[key], blind[key]);
-    }
-    let prefix = primary["messages"].as_array().unwrap();
-    let review = blind["messages"].as_array().unwrap();
-    assert_eq!(&review[..review.len() - 1], prefix);
-    assert!(
-        primary["messages"]
-            .to_string()
-            .contains("[L1] produce answer")
-    );
-    assert!(primary["messages"].to_string().contains("public input"));
-    for private in [
-        "private strategy",
-        "private id",
-        "private algorithm",
-        "private missing path",
-        "private failure",
-        "private plan",
-        "submit primary",
-    ] {
-        assert!(!blind["messages"].to_string().contains(private));
-    }
-    for n in 1..=3 {
-        let text = session
-            .snapshot()
-            .memory
-            .read(crate::types::SegmentId(n), 0)?;
-        assert!(!text.contains("private"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn stalled_primary_does_not_share_an_unverified_answer() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let session = Session::new(
-        History::new(SessionId("trial".into()), "salt".into(), vec![]),
-        root.path(),
-    )?;
-    let mut steps = VecDeque::from(vec!["private answer".to_owned(); 3]);
-    steps.extend([suite("distinguish"), "[]".into()]);
-    let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
-    SearchOrchestrator::new(&agent)
-        .solve(
-            &session,
-            &Workspace::default(),
-            Some("produce answer".into()),
-            &CancellationToken::new(),
-            &mut |_| {},
-        )
-        .await?;
-    let sent = agent.backend.1.lock().unwrap();
-    assert_eq!(sent.len(), 5);
-    assert!(!sent[3]["messages"].to_string().contains("private answer"));
     Ok(())
 }
 
@@ -813,54 +810,6 @@ async fn restores_partial_outputs_instead_of_the_smallest_empty_branch() -> Resu
 }
 
 #[tokio::test]
-async fn description_length_only_breaks_ties_between_passed_solutions() -> Result<()> {
-    use super::{Candidate, gate};
-    use crate::agent::{Outcome, Status};
-    let root = tempfile::tempdir()?;
-    let workspace = Workspace::default();
-    let base = workspace.checkpoint().await?;
-    let mut checks: gate::FalsifierSuite = serde_json::from_str(&suite("distinguish"))?;
-    checks.checks[0].quoted = Some("produce answer".into());
-    checks.controls(&workspace, &base).await?;
-    let mut candidates = vec![];
-    for name in ["first", "second"] {
-        let session_id = SessionId(name.into());
-        let history = History::new(session_id.clone(), "salt".into(), vec![]);
-        let result = Outcome {
-            stop_reason: "fixture",
-            session_id,
-            status: Status::Partial,
-            version: history.version,
-            text: "unfinished".into(),
-        };
-        *workspace.answer.lock().unwrap() = name.into();
-        let mut c = Candidate::new(
-            &workspace,
-            &base,
-            Session::new(history, root.path())?.snapshot(),
-            result,
-            name.into(),
-        )
-        .await?;
-        c.gate = gate::verify(&workspace, &mut c, &checks, 1).await?;
-        candidates.push(c);
-    }
-    let [a, b] = candidates.as_mut_slice() else {
-        unreachable!()
-    };
-    a.gate.complexity = 100;
-    b.gate.complexity = 1;
-    assert!(a.compare(b).is_eq());
-    a.verified = true;
-    assert!(a.compare(b).is_gt());
-    a.outcome.status = Status::Complete;
-    b.outcome.status = Status::Complete;
-    assert!(b.compare(a).is_gt());
-    assert!(b.rank_against(a, false).is_eq());
-    Ok(())
-}
-
-#[tokio::test]
 async fn replay_records_contain_only_checks_and_results_and_bypass_ui_events() -> Result<()> {
     let root = tempfile::tempdir()?;
     let session = Session::new(
@@ -926,16 +875,16 @@ async fn matching_public_quotes_skip_unnecessary_checker_repair() -> Result<()> 
         History::new(SessionId("trial".into()), "salt".into(), vec![]),
         root.path(),
     )?;
-    let request = "日(dom)と曜日(dow)が**両方とも `*` でない**場合、どちらか一方が一致すれば一致(OR)。\n4 年以内に一致しない場合（例: 2月30日）は `ValueError`。";
+    let request = "日(dom)と曜日(dow)が**両方とも `*` でない**場合、どちらか一方が一致すれば一致(OR)。dom → OR。\n4 年以内に一致しない場合（例: 2月30日）は `ValueError`。2月30日 → ValueError。";
     let mut checks = vec![];
     for (id, basis) in [
         (
             "first",
-            "verbatim requirement: 日(dom)と曜日(dow)が両方とも*でない場合、どちらか一方が一致すれば一致(OR)",
+            "verbatim requirement: 日(dom)と曜日(dow)が両方とも*でない場合、どちらか一方が一致すれば一致(OR)。dom → OR",
         ),
         (
             "second",
-            "verbatim requirement: 4年以内に一致しない場合（例: 2月30日）はValueError",
+            "verbatim requirement: 4年以内に一致しない場合（例: 2月30日）はValueError。2月30日 → ValueError",
         ),
         (
             "summary",
@@ -1002,7 +951,7 @@ fn references_resolve_only_to_real_nonempty_request_lines() -> Result<()> {
         let c = &mut checks.checks[0];
         c.line = Some(line);
         c.basis.clear();
-        checks.validate(&snapshot)?;
+        checks.validate(&snapshot.history)?;
         assert_eq!(checks.checks[0].tier == CheckTier::HardInvariant, line == 3);
         if line == 3 {
             assert_eq!(checks.checks[0].basis, "- Return **valid** answers.");

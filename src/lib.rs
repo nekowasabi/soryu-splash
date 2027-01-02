@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod epistemic;
 pub mod harbor;
 pub mod harbor_bridge;
+mod ooda;
 pub mod sandbox;
 pub mod scheduler;
 pub mod skills;

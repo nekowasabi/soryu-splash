@@ -2,18 +2,58 @@ import json
 import unittest
 from pathlib import Path
 
-from practical_report import compare, falsifier_metrics, summarize_regression
+from practical_report import (
+    compare,
+    falsifier_metrics,
+    gate_finished,
+    summarize_regression,
+)
 
 EVIDENCE = Path(__file__).resolve().parents[2] / "docs/evidence/afbr/a-e"
 
 
 class PracticalReportTest(unittest.TestCase):
+    def test_failed_or_missing_contrast_cannot_be_reported_as_complete(self):
+        valid = {"checks": [{"inconclusive": False}]}
+        stages = [
+            {"phase": "falsifier"},
+            {"phase": "falsifier_usage"},
+            {"phase": "gate", "family": "primary", "verdict": valid},
+            {"phase": "distinguish"},
+            {"phase": "restore", "family": "primary"},
+        ]
+        self.assertFalse(gate_finished(stages))
+        rank = {"phase": "rank", "verdict": valid}
+        stages.insert(-1, rank)
+        stages.insert(-1, {**rank, "verdict": {"checks": [{"inconclusive": True}]}})
+        self.assertFalse(gate_finished(stages))
+        stages[-2] = {**rank, "comparable": False}
+        self.assertFalse(gate_finished(stages))
+        stages[-2] = {**rank, "comparable": True}
+        self.assertTrue(gate_finished(stages))
+
+    def test_one_comparison_cannot_hide_a_skipped_check(self):
+        verdict = {"checks": [{"inconclusive": False}], "skipped": ["unavailable"]}
+        stages = [
+            {"phase": "falsifier"},
+            {"phase": "falsifier_usage"},
+            {"phase": "gate", "family": "primary", "verdict": verdict},
+            {"phase": "restore", "family": "primary"},
+        ]
+        self.assertFalse(gate_finished(stages))
+        verdict["skipped"] = []
+        self.assertTrue(gate_finished(stages))
+
     def test_passing_regression_does_not_establish_improvement(self):
         # A–E passed the practical suite while solving 0/8 and rejecting 0/3.
         saved = json.loads((EVIDENCE / "practical-final.json").read_text())
         result = summarize_regression(saved["comparison"])
         self.assertNotIn("accepted", result)
         self.assertTrue(result["regression_passed"])
+        self.assertEqual(
+            result["generated_comparisons"],
+            {"completed": 6, "tasks": 6, "target_met": True},
+        )
         self.assertEqual(result["unseen_solve_rate_change"], "not_measured")
         self.assertEqual(result["falsifier_reliability_change"], "not_measured")
 
@@ -41,6 +81,15 @@ class PracticalReportTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "実務6問"),
             ):
                 summarize_regression(batch)
+
+    def test_unknown_and_unattempted_comparisons_stay_in_the_denominator(self):
+        rows = json.loads((EVIDENCE / "practical-final.json").read_text())["comparison"]
+        for missing in (1, 2):
+            rows[missing - 1]["gate_finished"] = False
+            self.assertEqual(
+                summarize_regression(rows)["generated_comparisons"],
+                {"completed": 6 - missing, "tasks": 6, "target_met": missing == 1},
+            )
 
     def test_results_must_match_the_baseline_task_order(self):
         rows = json.loads((EVIDENCE / "practical-final.json").read_text())["comparison"]

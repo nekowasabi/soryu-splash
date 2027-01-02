@@ -32,5 +32,6 @@ unicode-width = "0.2"
 zstd = "0.13"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 nix = { version = "0.31", default-features = false, features = ["term", "poll"] }
 vt100 = "0.18"

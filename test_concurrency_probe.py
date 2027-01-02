@@ -35,6 +35,8 @@ class ProbeTest(unittest.TestCase):
             "--max-cache-disk": "0",
             "--kv-format": "bf16",
             "--verify-rows": "all",
+            "--activations": "bf16",
+            "--lora": "/models/muse-glimmer-1.5-thinkingless",
             "--default-reasoning-effort": "xhigh",
             "--served-model-name": "glimmer_1_5",
         }.items():

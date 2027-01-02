@@ -11,6 +11,7 @@ import shlex
 import tempfile
 import time
 import uuid
+from collections import defaultdict
 from pathlib import Path
 
 import candidate_archive
@@ -46,8 +47,9 @@ class Bridge:
         self.pending = set()
         self.store = f"/tmp/.soryu-ws/{uuid.uuid4()}"
         self.used = False
-        self.restoring = set()
-        self.main_gate = asyncio.Lock()
+        self.publishing = set()
+        self.blocked = False
+        self.gates = defaultdict(asyncio.Lock)
         self.baseline = None
         self.changes = {}
 
@@ -78,8 +80,13 @@ mkdir -p {folder}/work {folder}/root/tmp && {check}
         return f"{main[:1500]}Checker (empty workspace): {checker[:1000]}"
 
     def command(self, body):
-        command = body["command"]
         clone = body.get("isolated")
+        if "probe_command" in body:
+            if not clone or body.get("transaction") or "command" in body:
+                raise ValueError("probe requires a disposable workspace")
+            command = body["probe_command"]
+        else:
+            command = body["command"]
         if clone:
             clone = f"{self.store}/iso-{uuid.UUID(clone)}"
         if body.get("transaction"):
@@ -94,7 +101,9 @@ results=/results
             if clone:
                 prefix += f"cd {clone}/work\nresults={clone}/root/results\n"
             # Why: Dropping capabilities removes root's search access to public 0444 directories.
-            if not clone and command.startswith("operation=spawn\n"):
+            if not clone and command.startswith(
+                ("operation=spawn\n", "operation=probe\n")
+            ):
                 command += """
 if [[ "$PWD" == /app && -d "$dest/work/data" && ! -L "$dest/work/data" &&
       $(stat -c %u:%a "$dest/work/data") == 0:444 ]]; then
@@ -157,8 +166,29 @@ exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
 """
         command = "printf soryu-mounted:\n" + command
         return (
-            f"unshare -Umprf bash -c {shlex.quote(setup)} bash {shlex.quote(command)}"
+            'env -i PATH="$PATH" FREECAD_LIB="${FREECAD_LIB:-}" HOME=/tmp LANG=C.UTF-8 '
+            f"unshare -Umnprf --kill-child bash -c {shlex.quote(setup)} bash {shlex.quote(command)}"
         )
+
+    async def publish(self, command, operation):
+        async def execute(script):
+            return await self.environment.exec("bash -c " + shlex.quote(script))
+
+        if operation != "operation=commit":
+            return await execute(command)
+        try:
+            result = await execute(command)
+        except (RuntimeError, OSError, TimeoutError):
+            result = None
+        if result is not None and result.return_code == 0:
+            return result
+        # Why: The shell itself can be killed before it rolls back the last exchange.
+        recovered = await execute(
+            command.replace("operation=commit\n", "operation=recover\n", 1)
+        )
+        if result is not None and recovered.return_code == 3:
+            return result
+        return recovered
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
@@ -186,25 +216,25 @@ exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
             command = self.command(body)
             transaction = body.get("transaction")
             operation = body["command"].split("\n", 1)[0] if transaction else ""
-            restoring = operation == "operation=restore"
-            if restoring:
-                self.restoring.add(task)
-            # Why: A cancelled Rust request can leave its shell running in Harbor.
-            main = not body.get("isolated") and (
-                not transaction or restoring or operation == "operation=checkpoint"
+            publishing = operation in (
+                "operation=commit",
+                "operation=recover",
+                "operation=preserve",
             )
+            if publishing:
+                self.publishing.add(task)
+            # Why: A cancelled request can leave a shell writing to the clone being checkpointed.
+            gate = self.gates[body.get("isolated")]
             failure = "execution"
-            if main:
-                await self.main_gate.acquire()
-            try:
-                if restoring:
-                    result = await self.environment.exec(
-                        "bash -c " + shlex.quote(command)
-                    )
+            async with gate:
+                if publishing:
+                    result = await self.publish(command, operation)
                 else:
                     result = await asyncio.wait_for(
                         self.environment.exec(wrap(command, limit)), limit + 6
                     )
+                if operation == "operation=preserve" and result.return_code == 0:
+                    self.blocked = True
                 if (
                     self.baseline is not None
                     and operation == "operation=checkpoint"
@@ -222,9 +252,6 @@ exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
                         self.changes[key] = candidate_archive.dependency_diff(
                             self.baseline, current
                         )
-            finally:
-                if main:
-                    self.main_gate.release()
             stdout = result.stdout or ""
             if body.get("isolated") and not transaction:
                 if not stdout.startswith("soryu-mounted:"):
@@ -248,6 +275,7 @@ exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
             ValueError,
             OSError,
             TimeoutError,
+            RuntimeError,
             asyncio.IncompleteReadError,
         ) as error:
             code = 502
@@ -256,7 +284,7 @@ exec chroot "$root" setpriv --bounding-set=-all --no-new-privs \
                 "Harbor HTTP 502 stage=%s exit=%s", data["failure"], data.get("exit")
             )
         finally:
-            self.restoring.discard(task)
+            self.publishing.discard(task)
             self.pending.discard(task)
             payload = json.dumps(data, ensure_ascii=False).encode()
             headers = f"HTTP/1.1 {code} Tool\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
@@ -426,7 +454,7 @@ class SoryuAgent(BaseAgent):
                     if proc.returncode is None:
                         proc.kill()
                         await proc.wait()
-                    await asyncio.gather(*bridge.restoring, return_exceptions=True)
+                    await asyncio.gather(*bridge.publishing, return_exceptions=True)
                     pending = list(bridge.pending)
                     for task in pending:
                         task.cancel()
@@ -444,9 +472,13 @@ class SoryuAgent(BaseAgent):
                         (self.logs_dir / "capture.json").write_text(
                             json.dumps(metadata)
                         )
+                    if bridge.blocked:
+                        await environment.download_file(
+                            f"{bridge.store}/blocked.tar", self.logs_dir / "blocked.tar"
+                        )
                     if bridge.used:
                         await environment.exec(
-                            f"test ! -d {bridge.store}/stage.*/old && rm -rf -- {bridge.store}"
+                            f"test ! -f {bridge.store}/.cas-*/pending && test ! -f {bridge.store}/.cas-*/scratch && rm -rf -- {bridge.store}"
                         )
                     context.n_input_tokens = sum(r["prompt_tokens"] for r in calls)
                     context.n_output_tokens = sum(r["completion_tokens"] for r in calls)
