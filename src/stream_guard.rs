@@ -93,7 +93,20 @@ fn repeated(text: &str) -> bool {
         return false;
     }
     let n = s.len();
-    for period in 1..=4096 {
+    // Fast path for the smallest periods, where the original scalar check
+    // avoids iterator overhead and every period uses a 512-byte window.
+    for period in 1..=8 {
+        if s[n - 1] == s[n - 1 - period] && s[n - 512 + period..] == s[n - 512..n - period] {
+            return true;
+        }
+    }
+    // The final byte must also occur one period earlier. Search only those
+    // candidates, in increasing period order, rather than visiting 4096
+    // periods on every streamed delta. The exact suffix test stays unchanged.
+    let end = n - 1;
+    let start = end - 4096.min(n / 4);
+    for pos in memchr::memrchr_iter(s[end], &s[start..end - 8]) {
+        let period = end - (start + pos);
         // Why: Long periods need fewer repetitions than short ones to prove a loop.
         let len = if period <= 256 {
             512.max(period * 8)
@@ -103,7 +116,7 @@ fn repeated(text: &str) -> bool {
         if len > n {
             continue;
         }
-        if s[n - 1] == s[n - 1 - period] && s[n - len + period..] == s[n - len..n - period] {
+        if s[n - len + period..] == s[n - len..n - period] {
             return true;
         }
     }
@@ -175,18 +188,15 @@ fn line_repetition(text: &str) -> bool {
         return false;
     }
     let window_start = lines.len() - PAIR_WINDOW - 1;
-    let mut seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
+    let mut seen: HashSet<(&[u8], &[u8])> = HashSet::new();
     let mut repeats = 0;
     for i in window_start..window_start + PAIR_WINDOW {
-        let pair = (lines[i].clone(), lines[i + 1].clone());
-        if pair.0 != pair.1 {
-            if seen.contains(&pair) {
-                repeats += 1;
-                if repeats >= PAIR_REPEAT_THRESHOLD {
-                    return true;
-                }
+        let pair = (lines[i].as_slice(), lines[i + 1].as_slice());
+        if pair.0 != pair.1 && !seen.insert(pair) {
+            repeats += 1;
+            if repeats >= PAIR_REPEAT_THRESHOLD {
+                return true;
             }
-            seen.insert(pair);
         }
     }
     false
@@ -205,10 +215,15 @@ fn shingle_repetition(text: &str) -> bool {
     }
     let total = tail.len() - SHINGLE_SIZE + 1;
     let mut seen: HashSet<&[u8]> = HashSet::new();
+    let min_unique = (total * SHINGLE_UNIQUE_PERCENT).div_ceil(100);
     for i in 0..total {
-        seen.insert(&tail[i..i + SHINGLE_SIZE]);
+        // Cardinality can only increase; once the threshold is met the
+        // remaining hashes cannot change the non-repetitive result.
+        if seen.insert(&tail[i..i + SHINGLE_SIZE]) && seen.len() >= min_unique {
+            return false;
+        }
     }
-    seen.len() * 100 < total * SHINGLE_UNIQUE_PERCENT
+    true
 }
 
 fn quasi_repetition(text: &str) -> bool {
@@ -450,6 +465,104 @@ impl StreamGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Frozen pre-optimization predicate: compare every period.
+    fn repeated_reference(text: &str) -> bool {
+        let s = text.as_bytes();
+        let n = s.len();
+        if n < 512 {
+            return false;
+        }
+        (1..=4096).any(|period| {
+            let len = if period <= 256 {
+                512.max(period * 8)
+            } else {
+                1024.max(period * 4)
+            };
+            len <= n
+                && s[n - 1] == s[n - 1 - period]
+                && s[n - len + period..] == s[n - len..n - period]
+        })
+    }
+
+    fn shingle_reference(text: &str) -> bool {
+        let s = text.as_bytes();
+        let tail = &s[s.len().saturating_sub(SHINGLE_TAIL_BYTES)..];
+        if tail.len() < SHINGLE_SIZE {
+            return false;
+        }
+        let total = tail.len() - SHINGLE_SIZE + 1;
+        let unique = tail.windows(SHINGLE_SIZE).collect::<HashSet<_>>().len();
+        unique * 100 < total * SHINGLE_UNIQUE_PERCENT
+    }
+
+    #[test]
+    fn optimized_repetition_checks_match_exhaustive_reference() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let unique: String = (0..20_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (b' ' + (state % 95) as u8) as char
+            })
+            .collect();
+        let compare = |text: &str| {
+            assert_eq!(
+                repeated(text),
+                repeated_reference(text),
+                "length {}",
+                text.len()
+            );
+            assert_eq!(
+                shingle_repetition(text),
+                shingle_reference(text),
+                "length {}",
+                text.len()
+            );
+        };
+        for n in [
+            0, 1, 15, 16, 511, 512, 513, 1023, 1024, 1027, 1028, 2048, 4095, 4096, 4097, 8192,
+            16383, 16384, 16385, 20000,
+        ] {
+            compare(&unique[..n]);
+            compare(&"a".repeat(n));
+        }
+        for period in [
+            1, 2, 7, 8, 9, 63, 64, 65, 255, 256, 257, 258, 1024, 4095, 4096, 4097,
+        ] {
+            let cycles = if period <= 256 { 8 } else { 4 };
+            let len = (period * cycles).max(if period <= 256 { 512 } else { 1024 });
+            let looped = unique[..period].repeat(len / period + 2);
+            for n in [len - 1, len, len + 1] {
+                compare(&looped[..n]);
+                compare(&format!("{}!", &looped[..n - 1]));
+            }
+        }
+        compare(&"日本語のテキスト🙂、改行も\n".repeat(1024));
+        // The first matching byte may be much closer than the actual period.
+        compare(&"aabaaaabaaaac".repeat(160));
+    }
+    #[test]
+    fn line_pair_repetition_preserves_exact_threshold() {
+        // Among 48 adjacent pairs, the first two alternating pairs are
+        // distinct; pairs 3 through 34 contribute exactly 32 duplicates.
+        for (alternating_pairs, expect) in [(33, false), (34, true)] {
+            let mut lines = (0..=alternating_pairs)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        "alpha".into()
+                    } else {
+                        "beta".into()
+                    }
+                })
+                .collect::<Vec<String>>();
+            while lines.len() < PAIR_WINDOW + 1 {
+                let suffix = (b'A' + (lines.len() - alternating_pairs - 1) as u8) as char;
+                lines.push(format!("unique {suffix}"));
+            }
+            assert_eq!(line_repetition(&(lines.join("\n") + "\n")), expect);
+        }
+    }
     fn event(delta: Value) -> Value {
         json!({"choices":[{"delta":delta,"finish_reason":null}]})
     }
