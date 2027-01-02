@@ -34,10 +34,10 @@ pub(super) fn call(action: &str) -> (&'static str, Value) {
                 }),
             );
         }
-        "just_suite" => "python3 -m unittest test_orders",
-        "mixed_failure" => "python3 -m unittest test_orders && grep -Fx Missing import-spec.md",
+        "just_suite" => "python3 -B -m unittest test_orders",
+        "mixed_failure" => "python3 -B -m unittest test_orders && grep -Fx Missing import-spec.md",
         "after_test" => {
-            "python3 -m unittest test_orders && echo 'def count(rows): return 1' > orders.py"
+            "python3 -B -m unittest test_orders && echo 'def count(rows): return 1' > orders.py"
         }
         "path_only" => {
             "python3 -c 'from pathlib import Path; assert Path(\"orders.py\").is_file()'"
@@ -51,7 +51,7 @@ pub(super) fn call(action: &str) -> (&'static str, Value) {
         "unmarked" => {
             return (
                 "bash",
-                json!({"command":"python3 -m unittest test_orders.Orders.test_distinct"}),
+                json!({"command":"python3 -B -m unittest test_orders.Orders.test_distinct"}),
             );
         }
         "rewrite" => {
@@ -80,14 +80,14 @@ pub(super) fn call(action: &str) -> (&'static str, Value) {
                 json!({"command":"printf retry >> receipts","operation_id":"send-17"}),
             );
         }
-        "retry" => "python3 -m unittest test_orders.Orders.test_retry",
-        "distinct" => "python3 -m unittest test_orders.Orders.test_distinct",
-        "suite" => "python3 -m unittest test_orders -v 2>&1; echo exit:$?",
+        "retry" => "python3 -B -m unittest test_orders.Orders.test_retry",
+        "distinct" => "python3 -B -m unittest test_orders.Orders.test_distinct",
+        "suite" => "python3 -B -m unittest test_orders -v 2>&1; echo exit:$?",
         "wrong_expectation" => {
-            "python3 -m unittest -v test_orders && python3 -c 'from orders import count; assert count([]) == 1'"
+            "python3 -B -m unittest -v test_orders && python3 -c 'from orders import count; assert count([]) == 1'"
         }
         "extra_fail" => {
-            "python3 -m unittest -v test_orders && python3 -c 'from missing_helper import count; assert count([]) == 0'"
+            "python3 -B -m unittest -v test_orders && python3 -c 'from missing_helper import count; assert count([]) == 0'"
         }
         "inspect" => {
             return (
@@ -96,7 +96,7 @@ pub(super) fn call(action: &str) -> (&'static str, Value) {
             );
         }
         "extra" => {
-            "python3 -m unittest -v test_orders && python3 - <<'PY'\nfrom orders import count\nassert count([]) == 0\nPY"
+            "python3 -B -m unittest -v test_orders && python3 - <<'PY'\nfrom orders import count\nassert count([]) == 0\nPY"
         }
         "display" => "head -20 orders.py",
         "exists" => "test -s orders.py",
