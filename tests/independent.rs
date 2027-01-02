@@ -187,7 +187,7 @@ async fn independent_checks_only_see_frozen_public_inputs() -> Result<()> {
     assert_eq!(observations[2], "No matches.");
     assert!(observations[3].contains("ORIGINAL"));
     assert!(observations[4].contains("spec.md") && observations[5].contains("spec.md"));
-    assert!(observations[5].contains("public/my data.md"));
+    assert!(observations[5].ends_with("./public/my data.md\n./spec.md\n"));
     assert!(observations[6].contains("No matches."));
     assert!(!observations[9].contains("localhost"));
     Ok(())

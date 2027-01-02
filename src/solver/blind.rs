@@ -448,7 +448,21 @@ impl<W: ToolExecutor> ToolExecutor for ReadOnlyWorkspace<W> {
             result.stdout = tools::lines(result.stdout, args);
             return Ok(result);
         }
-        if matches!(name, "read" | "grep" | "glob" | "ls" | "_digest") {
+        if name == "glob" {
+            let mut result = self.0.execute(name, args).await?;
+            if result.code == 0 {
+                let mut paths: Vec<_> = result.stdout.lines().collect();
+                paths.sort_unstable();
+                result.stdout = paths.join("\n")
+                    + if result.stdout.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+            }
+            return Ok(result);
+        }
+        if matches!(name, "read" | "grep" | "ls" | "_digest") {
             self.0.execute(name, args).await
         } else {
             Ok(ToolOutput {
