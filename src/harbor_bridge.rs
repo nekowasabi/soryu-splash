@@ -17,7 +17,13 @@ pub struct HarborBridgeExecutor {
     token: String,
     gate: Mutex<()>,
     isolated: Option<uuid::Uuid>,
-    pub(crate) primary_deadline: Option<tokio::time::Instant>,
+    pub(crate) deadline: Option<tokio::time::Instant>,
+}
+
+enum Operation {
+    Command,
+    Transaction,
+    Probe,
 }
 
 fn quote(s: &str) -> String {
@@ -37,14 +43,22 @@ impl HarborBridgeExecutor {
             token,
             gate: Mutex::new(()),
             isolated: None,
-            primary_deadline: None,
+            deadline: None,
         })
     }
     async fn remote(&self, command: &str, limit: u64) -> Result<ToolOutput> {
-        self.request(command, limit, false).await
+        self.request(command, limit, Operation::Command).await
     }
-    async fn request(&self, command: &str, limit: u64, transaction: bool) -> Result<ToolOutput> {
-        let limit = match self.primary_deadline {
+    async fn request(&self, command: &str, limit: u64, mode: Operation) -> Result<ToolOutput> {
+        let transaction = matches!(mode, Operation::Transaction);
+        // Why: Older bridges must reject probes before running a command without network isolation.
+        let key = if matches!(mode, Operation::Probe) {
+            ensure!(self.isolated.is_some(), "missing probe workspace");
+            "probe_command"
+        } else {
+            "command"
+        };
+        let limit = match self.deadline {
             Some(end) if !transaction => {
                 let remaining = end
                     .saturating_duration_since(tokio::time::Instant::now())
@@ -63,7 +77,7 @@ impl HarborBridgeExecutor {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let body = json!({"command":command,"bash":true,"timeout":limit, "transaction":transaction,"isolated":self.isolated.map(|id|id.to_string())});
+        let body = json!({(key):command,"bash":true,"timeout":limit, "transaction":transaction,"isolated":self.isolated.map(|id|id.to_string())});
         let request = Request::post("/tool")
             .header("Host", "127.0.0.1")
             .header("Connection", "close")
@@ -113,9 +127,19 @@ impl HarborBridgeExecutor {
     async fn call(&self, name: &str, a: &Value, limit: u64) -> Result<ToolOutput> {
         let path = quote(a["path"].as_str().unwrap_or("."));
         let cmd = match name {
+            "bash" if a["probe"] == true => {
+                if let Err(error) = crate::sandbox::validate_probe(a) {
+                    return Ok(ToolOutput::failure(error));
+                }
+                let mut copy = self.isolate("probe", &WsCheckpointId::new()).await?;
+                copy.deadline = self.deadline;
+                let mut out = copy.request(&bash_script(a)?, limit, Operation::Probe).await?;
+                out.read_only = true;
+                return Ok(out);
+            }
             "bash" => bash_script(a)?,
             "_nonempty" => format!("test -f {path} && test -s {path}"),
-            "_digest" => "set -o pipefail; find . -type d \\( -name .git -o -name .audit -o -name .worktree -o -name target -o -name __pycache__ -o -name .pytest_cache -o -name node_modules \\) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum".into(),
+            "_digest" => "set -eo pipefail; [[ ! -L /results ]]; set -- .; if [[ -d /results ]]; then set -- . /results; fi; find \"$@\" -type d \\( -name .git -o -name .audit -o -name .worktree -o -name target -o -name __pycache__ -o -name .pytest_cache -o -name node_modules \\) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum".into(),
             "ls" => format!("ls -A -- {path}"),
             "glob" => format!("find {path} -type f -name {}", quote(arg(a, "pattern")?)),
             "grep" => format!("grep -rnE -- {} {path}", quote(arg(a, "pattern")?)),
@@ -160,13 +184,28 @@ impl Drop for HarborBridgeExecutor {
         {
             runtime.spawn(async move {
                 let cleanup = format!(r#"rm -rf -- "$store/iso-{id}""#);
-                let _ = timeout(Duration::from_secs(15), bridge.request(&cleanup, 10, true)).await;
+                let _ = timeout(
+                    Duration::from_secs(15),
+                    bridge.request(&cleanup, 10, Operation::Transaction),
+                )
+                .await;
             });
         }
     }
 }
 
 impl ToolExecutor for HarborBridgeExecutor {
+    async fn execute_bash(
+        &self,
+        args: &Value,
+        once: &crate::epistemic::OneShotLedger,
+    ) -> Result<Option<ToolOutput>> {
+        if once.required() || !once.admit()? {
+            return Ok(None);
+        }
+        self.execute("bash", args).await.map(Some)
+    }
+
     async fn execute(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         let _guard = self.gate.lock().await;
         let limit = seconds(args);
@@ -177,18 +216,41 @@ impl ToolExecutor for HarborBridgeExecutor {
 }
 
 impl HarborBridgeExecutor {
+    async fn isolate(&self, operation: &str, id: &WsCheckpointId) -> Result<Self> {
+        let isolated = uuid::Uuid::new_v4();
+        let mut copy = Self::new(self.port, self.token.clone())?;
+        copy.isolated = Some(isolated);
+        self.transaction(
+            operation,
+            id,
+            &format!("dest=$store/iso-{isolated}\nmkdir -p \"$dest/root/tmp\" || exit 1"),
+        )
+        .await?;
+        Ok(copy)
+    }
+
     async fn transaction(
         &self,
         operation: &str,
         id: &WsCheckpointId,
         parameters: &str,
     ) -> Result<String> {
-        let command = format!(
-            "operation={operation}\nkey={}\n{parameters}\n{}",
-            id.key()?,
-            workspace::TRANSACTION
-        );
-        let out = timeout(Duration::from_secs(128), self.request(&command, 120, true)).await??;
+        let key = id.key()?;
+        let send = async |action: &str| -> Result<ToolOutput> {
+            let command = format!(
+                "operation={action}\nkey={key}\n{parameters}\n{}",
+                workspace::transaction(action)
+            );
+            timeout(
+                Duration::from_secs(128),
+                self.request(&command, 120, Operation::Transaction),
+            )
+            .await?
+        };
+        let out = match send(operation).await {
+            Err(_) if operation == "commit" => send("recover").await?,
+            other => other?,
+        };
         ensure!(
             out.code == 0,
             "workspace {operation} failed: {} {}",
@@ -201,28 +263,41 @@ impl HarborBridgeExecutor {
 
 impl TransactionalWorkspace for HarborBridgeExecutor {
     type Isolated = Self;
+    fn set_deadline(&mut self, deadline: Option<tokio::time::Instant>) {
+        self.deadline = deadline;
+    }
     async fn checkpoint(&self) -> Result<WsCheckpointId> {
         let _guard = self.gate.lock().await;
         let id = WsCheckpointId::new();
         self.transaction("checkpoint", &id, "").await?;
         Ok(id)
     }
-    async fn restore(&self, id: &WsCheckpointId) -> Result<()> {
+    async fn public_checkpoint(
+        &self,
+        base: &WsCheckpointId,
+        paths: &[String],
+    ) -> Result<WsCheckpointId> {
+        let id = WsCheckpointId::new();
+        let args = format!(
+            "other={}\npublic_paths={}",
+            base.key()?,
+            quote(&paths.join("\n"))
+        );
+        self.transaction("public", &id, &args).await?;
+        Ok(id)
+    }
+    async fn commit_cas(&self, base: &WsCheckpointId, winner: &WsCheckpointId) -> Result<()> {
         let _guard = self.gate.lock().await;
-        self.transaction("restore", id, "").await?;
+        let args = format!("other={}", winner.key()?);
+        self.transaction("commit", base, &args).await?;
         Ok(())
     }
+    async fn preserve(&self, base: &WsCheckpointId, winner: &WsCheckpointId) -> Result<String> {
+        self.transaction("preserve", base, &format!("other={}", winner.key()?))
+            .await
+    }
     async fn spawn_isolated(&self, id: &WsCheckpointId) -> Result<Self> {
-        let isolated = uuid::Uuid::new_v4();
-        self.transaction(
-            "spawn",
-            id,
-            &format!("dest=$store/iso-{isolated}\nmkdir -p \"$dest/root/tmp\" || exit 1"),
-        )
-        .await?;
-        let mut clone = Self::new(self.port, self.token.clone())?;
-        clone.isolated = Some(isolated);
-        Ok(clone)
+        self.isolate("spawn", id).await
     }
     async fn diff_stats(
         &self,
@@ -242,7 +317,11 @@ impl TransactionalWorkspace for HarborBridgeExecutor {
             let cmd = format!(
                 "set -o pipefail; dd if={file} bs={CHUNK} skip={index} count=1 2>/dev/null | base64 | tr -d '\\n'"
             );
-            let out = timeout(Duration::from_secs(30), self.request(&cmd, 22, true)).await??;
+            let out = timeout(
+                Duration::from_secs(30),
+                self.request(&cmd, 22, Operation::Transaction),
+            )
+            .await??;
             ensure!(out.code == 0, "reading patch failed: {}", out.stderr);
             let data = STANDARD.decode(out.stdout.trim())?;
             ensure!(
@@ -252,7 +331,11 @@ impl TransactionalWorkspace for HarborBridgeExecutor {
             stats.push(&data)?;
         }
         let cleanup = format!("rm -f -- {file}");
-        let _ = timeout(Duration::from_secs(10), self.request(&cleanup, 2, true)).await;
+        let _ = timeout(
+            Duration::from_secs(10),
+            self.request(&cleanup, 2, Operation::Transaction),
+        )
+        .await;
         stats.finish()
     }
     async fn diff_text(&self, base: &WsCheckpointId, target: &WsCheckpointId) -> Result<String> {
@@ -272,10 +355,10 @@ mod tests {
         net::TcpListener,
     };
     #[tokio::test]
-    async fn primary_shell_limit_leaves_transactions_their_own_budget() -> Result<()> {
+    async fn generation_limit_leaves_transactions_their_own_budget() -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let mut bridge = HarborBridgeExecutor::new(listener.local_addr()?.port(), "t".repeat(40))?;
-        bridge.primary_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+        bridge.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(30));
         for transaction in [false, true] {
             let fake = async {
                 let (mut conn, _) = listener.accept().await?;
@@ -308,7 +391,12 @@ mod tests {
                 .await?;
                 Ok::<_, anyhow::Error>(())
             };
-            tokio::try_join!(bridge.request("true", 600, transaction), fake)?;
+            let mode = if transaction {
+                Operation::Transaction
+            } else {
+                Operation::Command
+            };
+            tokio::try_join!(bridge.request("true", 600, mode), fake)?;
         }
         Ok(())
     }

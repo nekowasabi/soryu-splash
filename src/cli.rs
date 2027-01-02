@@ -368,12 +368,20 @@ impl Endpoint {
         &self,
         id: &str,
         text: &str,
-        json_mode: bool,
+        mode: OutputMode,
         contract: bool,
         live: bool,
     ) -> Result<u8> {
         let mut progress = live.then(Progress::new);
-        let path = format!("/v1/sessions/{id}/messages");
+        let json_mode = mode == OutputMode::Json;
+        let action = if mode == OutputMode::Ooda {
+            "ooda"
+        } else {
+            "messages"
+        };
+        let path = format!("/v1/sessions/{id}/{action}");
+        let mut trace_exit = None;
+        let mut monitor_open = true;
         let mut body = self
             .request(&path, Some(json!({"content":text,"contract":contract})))
             .await?;
@@ -401,6 +409,9 @@ impl Endpoint {
                     continue;
                 };
                 if data.trim_ascii() == b"[DONE]" {
+                    if mode == OutputMode::Ooda {
+                        return trace_exit.context("OODA の終了記録がありません");
+                    }
                     let result: Outcome = outcome.context("終了結果がありません")?;
                     let summary = progress.take().map(|line| line.summary(result.status));
                     if summary.is_some() && io::stdout().is_terminal() {
@@ -417,6 +428,24 @@ impl Endpoint {
                     });
                 }
                 let event: Value = serde_json::from_slice(data)?;
+                if mode == OutputMode::Ooda {
+                    ensure!(event["type"] == "ooda", "OODA の記録ではありません");
+                    if monitor_open && let Err(err) = writeln!(io::stdout().lock(), "{event}") {
+                        monitor_open = false;
+                        if err.kind() != io::ErrorKind::BrokenPipe {
+                            eprintln!("監視出力を停止しました。依頼の処理は継続します。");
+                        }
+                    }
+                    if event["phase"] == "result" {
+                        trace_exit = match event["status"].as_str() {
+                            Some("complete") => Some(0),
+                            Some("partial" | "blocked") => Some(2),
+                            Some("error") => Some(1),
+                            _ => None,
+                        };
+                    }
+                    continue;
+                }
                 if json_mode {
                     println!("{event}");
                 } else if let Some(line) = &mut progress {
@@ -448,8 +477,15 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Text,
+    Json,
+    Ooda,
+}
+
 pub const HELP: &str =
-    "soryu [-p 指示] [--mode json] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
+    "soryu [-p 指示] [--mode json|ooda] [--resume ID | --session-id ID] [--effort low|medium|high|xhigh]
       [--priority foreground|normal|background] [--reasoning keep_recent_reasoning|lean]
       [--temperature VALUE] [--top-p VALUE] [--top-k VALUE]
 soryu --print [--priority foreground|normal|background] [--temperature VALUE] [--top-p VALUE] [--top-k VALUE] < 指示.txt
@@ -494,7 +530,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     let root = env::current_dir()?;
     let mut explicit_roots = Vec::new();
     let mut splash = env::var_os("SORYU_SPLASH_SOCKET").map(PathBuf::from);
-    let (mut json_mode, mut contract, mut print) = (false, false, false);
+    let (mut mode, mut contract, mut print) = (OutputMode::Text, false, false);
     let (mut resume, mut session, mut prompt) = (None, None, None);
     let mut effort = Effort::default();
     let mut priority: Option<Priority> = None;
@@ -507,8 +543,11 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
             "--root" if server => explicit_roots.push(PathBuf::from(value()?)),
             "--splash-socket" if server => splash = Some(value()?.into()),
             "--mode" if !server => {
-                ensure!(value()? == "json", "--mode json のみ指定可能です");
-                json_mode = true;
+                mode = match value()?.as_str() {
+                    "json" => OutputMode::Json,
+                    "ooda" => OutputMode::Ooda,
+                    _ => bail!("--mode は json または ooda を指定してください"),
+                };
             }
             "--effort" if !server => effort = parse_enum(value()?, &arg)?,
             "--priority" if !server => priority = Some(parse_enum(value()?, &arg)?),
@@ -580,6 +619,11 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         daemon::serve_projects(endpoint, &roots, &socket).await?;
         return Ok(0);
     }
+    let json_mode = mode != OutputMode::Text;
+    ensure!(
+        mode != OutputMode::Ooda || !(contract || print),
+        "--mode ooda はセッションの実行専用です"
+    );
     if print {
         ensure!(
             prompt.is_none() && resume.is_none() && session.is_none(),
@@ -592,7 +636,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
     if let Some(prompt) = &prompt
         && prompt.trim().is_empty()
     {
-        if json_mode {
+        if mode == OutputMode::Json {
             println!("{}", json!({"type": "error", "message": "empty message"}));
         }
         bail!("empty message");
@@ -695,7 +739,7 @@ pub async fn run(args: Vec<String>) -> Result<u8> {
         let retry_deadline = Instant::now() + Duration::from_secs(30);
         last = loop {
             let result = tokio::select! {
-                r=endpoint.message(id,&line,json_mode,contract,live)=>r,
+                r=endpoint.message(id,&line,mode,contract,live)=>r,
                 exit=signal_exit()=>{
                     let cancelled=tokio::time::timeout(Duration::from_secs(2),endpoint.api(&format!("/v1/sessions/{id}/cancel"),Some(json!({})))).await;
                     if !live || exit != 130 || !matches!(cancelled, Ok(Ok(ref response)) if response["cancelled"] == true) {

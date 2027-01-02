@@ -7,6 +7,17 @@ import afbr_report
 
 
 class AfbrReportTest(unittest.TestCase):
+    def test_a_skipped_check_is_not_a_complete_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            (trial / "agent").mkdir()
+            verdict = {"checks": [{"inconclusive": False}], "skipped": ["unavailable"]}
+            event = {"phase": "gate", "verdict": verdict, "hard_failures": 0}
+            (trial / "agent/events.jsonl").write_text(
+                json.dumps({"kind": "solver", "data": event})
+            )
+            self.assertFalse(afbr_report.metrics(trial)["comparison_completed"])
+
     def test_deterministic_probe_has_no_inference_timing(self):
         with tempfile.TemporaryDirectory() as directory:
             trial = Path(directory)

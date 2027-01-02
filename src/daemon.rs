@@ -1,7 +1,9 @@
 mod idle;
+#[cfg(test)]
+mod publication;
 
 use crate::{
-    agent::{Agent, History, Outcome, ReasoningPolicy, Session, Snapshot, Status},
+    agent::{Agent, History, Outcome, PendingCommit, ReasoningPolicy, Session, Snapshot, Status},
     contracts,
     sandbox::{LocalSandboxExecutor, allowed},
     skills::{self, Catalog},
@@ -108,18 +110,34 @@ struct Saved<'a> {
     history: Cow<'a, History>,
     refs: Vec<SegmentRef>,
     evidence: Option<Cow<'a, crate::epistemic::EvidenceLedger>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<(PendingCommit, Box<Saved<'a>>)>,
 }
-impl Saved<'_> {
-    fn write(data: &Path, workdir: &Path, snap: &Snapshot) -> Result<()> {
-        let path = data.join(format!("{}.json", snap.history.id.0));
-        let mut temp = tempfile::NamedTempFile::new_in(data)?;
-        let saved = Saved {
+impl<'a> Saved<'a> {
+    fn capture(workdir: &Path, snap: &'a Snapshot) -> Self {
+        Self {
             schema: 1,
             workdir: workdir.to_owned(),
             history: Cow::Borrowed(&snap.history),
             refs: snap.memory.refs(),
             evidence: Some(Cow::Borrowed(&snap.evidence)),
-        };
+            pending: None,
+        }
+    }
+
+    fn write(
+        data: &Path,
+        workdir: &Path,
+        snap: &Snapshot,
+        pending: Option<(PendingCommit, &Snapshot)>,
+    ) -> Result<()> {
+        let path = data.join(format!("{}.json", snap.history.id.0));
+        let mut temp = tempfile::NamedTempFile::new_in(data)?;
+        let mut saved = Saved::capture(workdir, snap);
+        if let Some((commit, next)) = pending {
+            saved.schema = 2;
+            saved.pending = Some((commit, Box::new(Saved::capture(workdir, next))));
+        }
         {
             let mut writer = BufWriter::new(&mut temp);
             serde_json::to_writer(&mut writer, &saved)?;
@@ -228,9 +246,10 @@ impl Project {
         .to_string()
     }
     fn save(&self, e: &Entry) -> Result<()> {
+        let _guard = e.session.try_idle()?;
         let snap = e.session.snapshot();
         let version = snap.history.version;
-        Saved::write(&self.data, e.tools.local.work(), &snap)?;
+        Saved::write(&self.data, e.tools.local.work(), &snap, None)?;
         if e.session.snapshot().history.version == version {
             e.session.mark_saved();
         }
@@ -239,8 +258,8 @@ impl Project {
     fn entry(&self, local: LocalSandboxExecutor, mut session: Session) -> Arc<Entry> {
         let data = self.data.clone();
         let workdir = local.work().to_owned();
-        session.checkpoint = Some(Box::new(move |snap| {
-            Saved::write(&data, &workdir, snap)?;
+        session.checkpoint = Some(Box::new(move |snap, pending| {
+            Saved::write(&data, &workdir, snap, pending)?;
             fs::File::open(&data)?.sync_all()?;
             Ok(())
         }));
@@ -270,18 +289,46 @@ impl Project {
     fn find(&self, id: &str) -> Result<Arc<Entry>> {
         Uuid::parse_str(id)?;
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(entry) = sessions.get(id) {
+        if let Some(entry) = sessions.get(id)
+            && !entry.session.needs_recovery()
+        {
             let entry = entry.clone();
             evict(&mut sessions, id);
             return Ok(entry);
         }
         let file = fs::File::open(self.data.join(format!("{id}.json")))?;
-        let saved: Saved = serde_json::from_reader(BufReader::new(file))?;
+        let mut saved: Saved = serde_json::from_reader(BufReader::new(file))?;
         let local = self.local(&saved.workdir)?;
         ensure!(
             saved.history.id.0 == id && saved.history.salt == self.scope(&local),
             "session scope mismatch"
         );
+        let recovering = saved.schema == 2;
+        if let Some((commit, next)) = saved.pending.take() {
+            ensure!(
+                recovering
+                    && saved.history.version == commit.version
+                    && next.history.version > commit.version
+                    && next.history.id == saved.history.id
+                    && next.history.salt == saved.history.salt
+                    && next.workdir == saved.workdir
+                    && next.schema == 1
+                    && next.pending.is_none(),
+                "invalid pending publication"
+            );
+            if commit.confirm(local.work())? {
+                saved = *next;
+            } else {
+                saved.schema = 1;
+                saved
+                    .evidence
+                    .as_mut()
+                    .context("missing prior evidence")?
+                    .to_mut()
+                    .unverified_action();
+                saved.history.to_mut().instruct("Publication was interrupted or the workspace changed. Inspect files before retrying.");
+            }
+        }
         if saved.schema != 0 {
             ensure!(
                 saved
@@ -307,6 +354,9 @@ impl Project {
             _ => anyhow::bail!("unsupported or incomplete saved session"),
         }
         let e = self.entry(local, Session::restore(snapshot));
+        if recovering {
+            self.save(&e)?;
+        }
         sessions.insert(id.to_owned(), e.clone());
         evict(&mut sessions, id);
         Ok(e)
@@ -511,6 +561,7 @@ async fn drive(
         lock=e.serial.lock()=>lock,
     };
     let h = e.session.snapshot().history;
+    crate::ooda::saved(&e.session, crate::ooda::Step::Start);
     ensure!(
         req.base_version.is_none_or(|v| v == h.version),
         "stale history version"
@@ -593,8 +644,19 @@ async fn drive(
     } else {
         expanded
     };
-    e.session.submit(&req.content, text).await;
+    e.session
+        .submit(&req.content, text, req.base_version)
+        .await?;
     s.save(&e)?;
+    let automatic = matches!(kind, DriveKind::Normal)
+        && env::var_os("SORYU_SEARCH_ON_STALL").as_deref() == Some(OsStr::new("1"));
+    let base = automatic.then(|| e.session.search_base()).flatten();
+    let _serial = if base.is_some() {
+        drop(_lock);
+        None
+    } else {
+        Some(_lock)
+    };
     let workers = Workers {
         agent: s.agent.clone(),
         global: s.global.clone(),
@@ -607,6 +669,19 @@ async fn drive(
     let result = match kind {
         DriveKind::Arena(sampling, task) => workers.arena(&task, sampling).await,
         DriveKind::Interrogate(task) => workers.group("interrogate", &task).await,
+        DriveKind::Normal if base.is_some() => {
+            let mut solver = crate::solver::SearchOrchestrator::new(&s.agent);
+            solver.on_stall = base;
+            solver
+                .solve(
+                    &e.session,
+                    &e.tools,
+                    None,
+                    &cancel,
+                    &mut forward(tx.clone()),
+                )
+                .await
+        }
         DriveKind::Normal => {
             s.agent
                 .run(
@@ -620,7 +695,11 @@ async fn drive(
         }
     };
     let remaining = workers.collect().await;
-    if cancel.is_cancelled() && result.is_err() {
+    if cancel.is_cancelled()
+        && result.is_err()
+        && let Some(_guard) = _serial.or_else(|| e.serial.try_lock().ok())
+        && base.is_none_or(|v| e.session.snapshot().history.version == v)
+    {
         // Why: The request was saved before inference. Its interruption must survive resume and compaction too.
         e.session
             .append(
@@ -628,8 +707,13 @@ async fn drive(
                 "[soryu] The previous request was interrupted. Do not resume it unless asked. Check the workspace before retrying.".into(),
             )
             .await;
+        s.save(&e)?;
+    } else if base.is_none() {
+        s.save(&e)?;
     }
-    s.save(&e)?;
+    if base.is_some() && result.as_ref().is_err_and(|e| e.is::<Approval>()) {
+        e.tools.record_approval().await?;
+    }
     match result {
         Err(err) if err.is::<Approval>() => Ok(Outcome {
             stop_reason: "command",
@@ -657,6 +741,28 @@ async fn messages(
     Param(id): Param<String>,
     Json(req): Json<Message>,
 ) -> Response {
+    run_message(service, s, id, req, false)
+}
+
+async fn trace_ooda(
+    State(service): State<Shared>,
+    Selected(s): Selected,
+    Param(id): Param<String>,
+    Json(req): Json<Message>,
+) -> Response {
+    if req.contract {
+        return error(StatusCode::BAD_REQUEST, "unsupported contract");
+    }
+    run_message(service, s, id, req, true)
+}
+
+fn run_message(
+    service: Shared,
+    s: Arc<Project>,
+    id: String,
+    req: Message,
+    tracing: bool,
+) -> Response {
     let Ok(e) = s.find(&id) else {
         return error(StatusCode::NOT_FOUND, "session not found");
     };
@@ -667,17 +773,33 @@ async fn messages(
     let (tx, rx) = unbounded_channel();
     tokio::spawn(async move {
         let _turn = turn;
-        let task = drive(s, e, req, cancel.clone(), tx.clone());
-        tokio::pin!(task);
-        let result = tokio::select! {
-            res=&mut task=>res,
-            _=tx.closed()=>{cancel.cancel();task.await}
+        let run = async {
+            let events = if tracing {
+                unbounded_channel().0
+            } else {
+                tx.clone()
+            };
+            let task = drive(s, e.clone(), req, cancel.clone(), events);
+            tokio::pin!(task);
+            let result = tokio::select! {
+                res=&mut task=>res,
+                _=tx.closed()=>{cancel.cancel();task.await}
+            };
+            if tracing {
+                crate::ooda::finish(result.ok().map(|out| out.status));
+            } else {
+                let event = match result {
+                    Ok(out) => json!({"type":"result","data":out}),
+                    Err(e) => json!({"type":"error","message":e.to_string()}),
+                };
+                let _ = tx.send(event);
+            }
         };
-        let event = match result {
-            Ok(out) => json!({"type":"result","data":out}),
-            Err(e) => json!({"type":"error","message":e.to_string()}),
-        };
-        let _ = tx.send(event);
+        if tracing {
+            crate::ooda::scope(tx.clone(), run).await;
+        } else {
+            run.await;
+        }
         let _ = tx.send(Value::Null);
     });
     stream(rx)
@@ -781,6 +903,7 @@ pub async fn serve_projects(endpoint: Endpoint, roots: &[PathBuf], splash: &Path
         .route("/v1/sessions/{id}", get(info))
         .route("/v1/sessions/{id}/fork", post(fork))
         .route("/v1/sessions/{id}/messages", post(messages))
+        .route("/v1/sessions/{id}/ooda", post(trace_ooda))
         .route("/v1/sessions/{id}/cancel", post(cancel))
         .route("/v1/sessions/{id}/input", get(input))
         .route("/v1/chat/completions", post(chat))
@@ -1011,7 +1134,7 @@ mod tests {
         }
         map
     }
-    fn project_for(root: &Path) -> Project {
+    pub(super) fn project_for(root: &Path) -> Project {
         Project {
             agent: Arc::new(Agent::new(Splash::new(PathBuf::from("/")))),
             global: Arc::new(Catalog::default()),

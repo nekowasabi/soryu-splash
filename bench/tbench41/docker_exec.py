@@ -10,6 +10,13 @@ class Container:
     def __init__(self, id):
         self.id = id
 
+    async def download_file(self, source_path, target_path):
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "cp", f"{self.id}:{source_path}", str(target_path)
+        )
+        if await proc.wait():
+            raise RuntimeError("候補の差分を保存できませんでした")
+
     async def exec(self, command):
         proc = await asyncio.create_subprocess_exec(
             "docker",

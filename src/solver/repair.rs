@@ -7,6 +7,31 @@ fn reference_failed(check: &FalsifierCheck) -> bool {
         .is_some_and(|control| control.reference_error.is_some())
 }
 
+impl GateVerdict {
+    pub(super) fn interrupted(&self, suite: &FalsifierSuite) -> Option<FalsifierSuite> {
+        if self.satisfies_requirements()
+            || !self.skipped.is_empty()
+            || self.missing().is_some()
+            || self.hard_failures().next().is_some()
+        {
+            return None;
+        }
+        let mut remaining = FalsifierSuite::default();
+        for observation in self.checks.iter().filter(|e| e.inconclusive) {
+            let check = suite.checks.iter().find(|c| c.id == observation.id)?;
+            if observation.interrupted_before_observation
+                && (observation.artifact_present
+                    || check.deterministic && check.artifact.is_empty())
+                && !reference_failed(check)
+                && check.public_problem().is_none()
+            {
+                remaining.checks.push(check.clone());
+            }
+        }
+        (!remaining.checks.is_empty()).then_some(remaining)
+    }
+}
+
 impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Search<'_, '_, B, W> {
     pub(super) async fn verify_primary(
         &mut self,
@@ -16,6 +41,9 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
     ) -> Result<()> {
         let parallelism = self.solver.config.cpu_parallelism;
         primary.gate = verify(self.workspace, primary, suite, parallelism).await?;
+        primary
+            .confirm_originals(self.input, self.workspace)
+            .await?;
         self.solver.archive("blind", primary, suite, &primary.gate);
         self.record(primary, observer);
         self.repair_once(primary, suite, observer).await?;
@@ -31,52 +59,23 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
         Ok(())
     }
 
-    async fn repair_once(
+    pub(super) async fn repaired_checks(
         &mut self,
-        primary: &mut Candidate,
-        suite: &mut FalsifierSuite,
+        suite: &FalsifierSuite,
         observer: &mut Observer<'_>,
-    ) -> Result<()> {
-        let complete = primary.outcome.status == Status::Complete
-            && !primary
-                .gate
-                .missing()
-                .is_some_and(|path| suite.outputs.iter().any(|o| o == path));
-        let no_hard = suite.skipped.is_empty()
-            && !suite
-                .checks
-                .iter()
-                .any(|c| c.tier == CheckTier::HardInvariant);
+    ) -> Result<FalsifierSuite> {
         let mut repairs = vec![];
         let mut direct = true;
-        for evidence in &primary.gate.checks {
-            if evidence.deterministic || (!evidence.inconclusive && !no_hard) {
+        for check in &suite.checks {
+            let Some(problem) = check.public_problem() else {
                 continue;
-            }
-            let check = suite.checks.iter().find(|c| c.id == evidence.id).unwrap();
-            // Why: Both workspaces can lack a module that a later submission supplies.
-            if !reference_failed(check)
-                && (!complete
-                    || evidence.detail.lines().any(|line| {
-                        line.starts_with("ModuleNotFoundError:") || line.starts_with("ImportError:")
-                    }))
-            {
-                continue;
-            }
-            // Why: Only public diagnostics and fixed reasons may cross the blind boundary.
-            let hint = evidence
-                .inconclusive
-                .then(|| check.reference_error_hint())
-                .flatten();
-            direct &= hint.is_some();
-            repairs.push(
-                json!({"check":check.source(),"problem":hint.or(evidence.reason).unwrap_or(
-                    "No hard comparison. Supply tier HardInvariant only with an independently justified reference and a cited requirement."),
-                "public_run":check.control.as_ref().map(|c| &c.diagnostic)}),
-            );
+            };
+            direct &= check.reference_error_hint().is_some();
+            repairs.push(json!({"check":check.source(),"problem":problem,
+                "public_run":check.control.as_ref().map(|c| &c.diagnostic)}));
         }
         if repairs.is_empty() {
-            return Ok(());
+            return Ok(FalsifierSuite::default());
         }
         emit(
             self.turn,
@@ -89,17 +88,13 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             json!(repairs)
         );
         let review: Result<Value> = self
-            .solver
             .review(
-                self.v0,
-                self.workspace.spawn_isolated(self.base).await?,
                 prompt,
                 if direct {
                     Review::DirectRepair
                 } else {
                     Review::Check
                 },
-                self.cancel,
                 observer,
             )
             .await;
@@ -126,16 +121,28 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 if let Some(patch) = matching.next()
                     && matching.next().is_none()
                     && let Ok(mut one) = suite.patched(json!({"checks":[patch]}))
-                    && one.validate(self.v0).is_ok()
+                    && one.validate(&self.input.history).is_ok()
                 {
                     corrected.checks.append(&mut one.checks);
                 }
             }
         }
+        corrected
+            .controls(self.workspace, &self.input.files)
+            .await?;
+        Ok(corrected)
+    }
+
+    async fn repair_once(
+        &mut self,
+        primary: &mut Candidate,
+        suite: &mut FalsifierSuite,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let mut corrected = self.repaired_checks(suite, observer).await?;
         if corrected.checks.is_empty() {
             return Ok(());
         }
-        corrected.controls(self.workspace, self.base).await?;
         let outcome = verify(
             self.workspace,
             primary,

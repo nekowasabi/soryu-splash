@@ -90,7 +90,7 @@ async fn invalid_references_cannot_be_replaced_by_a_fallback_value() -> Result<(
         "pass",
     ] {
         let mut suite: FalsifierSuite = serde_json::from_str(&program(reference))?;
-        suite.validate(&snapshot)?;
+        suite.validate(&snapshot.history)?;
         suite.controls(&workspace, &base).await?;
         let control = suite.checks[0].control.as_ref().unwrap();
         assert!(control.reference_error.is_some(), "{reference}");
@@ -175,7 +175,7 @@ expected=cur"#;
             "import datetime as dt\nactual=dt.{kind}.fromisoformat(open('answer').read())\ncompare('0 9 15 * 1','next_run',expected,actual)"
         ));
         let mut checks: FalsifierSuite = serde_json::from_value(wire)?;
-        checks.validate(&snapshot)?;
+        checks.validate(&snapshot.history)?;
         checks.controls(&workspace, &base).await?;
         *workspace.answer.lock().unwrap() = observed.into();
         let outcome = Outcome {
@@ -235,7 +235,7 @@ async fn public_reference_accepts_one_json_value_or_expected_binding() -> Result
         ),
     ] {
         let mut suite: FalsifierSuite = serde_json::from_str(&program(source))?;
-        suite.validate(&snapshot)?;
+        suite.validate(&snapshot.history)?;
         suite.controls(&workspace, &base).await?;
         let control = suite.checks[0].control.as_ref().unwrap();
         assert_eq!(control.reference_error, None, "{}", control.diagnostic);
@@ -313,7 +313,7 @@ async fn nested_token_bucket_trace_is_exact_but_a_measurement_needs_units() -> R
             "actual=json.load(open('answer'))\ncompare(['a','b','c','d'],'eviction trace',expected,actual{options})"
         ));
         let mut checks: FalsifierSuite = serde_json::from_value(wire)?;
-        checks.validate(&snapshot)?;
+        checks.validate(&snapshot.history)?;
         checks.controls(&workspace, &base).await?;
         *workspace.answer.lock().unwrap() = observed.to_string();
         let outcome = Outcome {
@@ -329,7 +329,8 @@ async fn nested_token_bucket_trace_is_exact_but_a_measurement_needs_units() -> R
         let check = &gate.checks[0];
         assert_eq!(check.code, code, "{}", check.detail);
         assert_eq!(gate.conclusive(), code != 2, "{:?}", check.reason);
-        assert_eq!(gate.hard_failures().count(), usize::from(code == 42));
+        assert_eq!(gate.hard_failures().count(), 0);
+        assert!(check.tier == super::super::CheckTier::GeneralizationProbe);
     }
     Ok(())
 }
@@ -396,7 +397,7 @@ fn patch_keeps_original_fields_and_rechecks_validation() -> Result<()> {
     )?
     .snapshot();
     let mut original: FalsifierSuite = serde_json::from_str(&program("expected=1"))?;
-    original.validate(&snapshot)?;
+    original.validate(&snapshot.history)?;
     let patch = |entry| original.patched(json!({"checks":[entry]}));
     for entry in [
         json!({"id":"missing","reference":"expected=2"}),
@@ -406,9 +407,9 @@ fn patch_keeps_original_fields_and_rechecks_validation() -> Result<()> {
         assert!(patch(entry).is_err());
     }
     let mut invalid = patch(json!({"id":"measure","timeout_secs":0}))?;
-    assert!(invalid.validate(&snapshot).is_err());
+    assert!(invalid.validate(&snapshot.history).is_err());
     let mut corrected = patch(json!({"id":"measure","reference":"expected=1+2"}))?;
-    corrected.validate(&snapshot)?;
+    corrected.validate(&snapshot.history)?;
     let c = &corrected.checks[0];
     assert_eq!(c.artifact, "answer");
     assert_eq!(c.timeout_secs, 10);
@@ -443,14 +444,14 @@ actual = json.load(open('answer'))
 compare(ops,'unescape_order',expected,actual)"#
     );
     let mut initial: FalsifierSuite = serde_json::from_value(wire)?;
-    initial.validate(&snapshot)?;
+    initial.validate(&snapshot.history)?;
     let reference = r#"def _decode(p):
     return p[1:].replace('~1', '/').replace('~0', '~') if p else ''
 key = _decode(ops[0]['path'])
 expected = {**doc, key: ops[0]['value']}"#;
     let mut patched =
         initial.patched(json!({"checks":[{"id":"measure","reference":reference}]}))?;
-    patched.validate(&snapshot)?;
+    patched.validate(&snapshot.history)?;
     patched.controls(&workspace, &base).await?;
     let expected = json!({"~1":100,"/":99});
     assert_eq!(
@@ -531,7 +532,7 @@ async fn oversized_generated_checks_are_unmeasured_and_do_not_reach_repair() -> 
         format!("expected=42\n#{}", "z".repeat(70000)),
     ] {
         let mut suite: FalsifierSuite = serde_json::from_str(&program(&reference))?;
-        suite.validate(&snapshot)?;
+        suite.validate(&snapshot.history)?;
         suite.controls(&workspace, &base).await?;
         assert!(suite.checks.is_empty());
         assert_eq!(suite.skipped, ["measure"]);

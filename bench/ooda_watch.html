@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>OODA 実行モニター | soryu</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #152737;
+  --muted: #586875;
+  --line: #dce3e4;
+  --accent: #076c5e;
+  --tint: #def4ee;
+  --alert: #a54914;
+  background: #f4f6f5;
+  color: var(--ink);
+  font: 14px/1.6 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Yu Gothic",sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body { margin: auto; max-width: 1410px; padding: 0 clamp(16px,3.4vw,54px) 24px }
+h1,h2,p { margin: 0 }
+h1,h2 { font-size: 16px }
+p { margin: 8px 0 }
+a { color: var(--accent) }
+button { background: white; font: inherit; color: inherit; cursor: pointer; border: 0 }
+button:hover:enabled { background: #eff7f5 }
+button:disabled { color: #63717b; cursor: default }
+:focus-visible { outline: 3px solid #237dc0; outline-offset: -3px }
+header, .feed, .meta, nav, .controls { display: flex; align-items: center; gap: 10px }
+header { padding: 22px 0; border-bottom: 1px solid #ced8d9 }
+header strong { font-size: 24px; letter-spacing: -.04em }
+h1 { border-left: 1px solid #c7d2d4; padding-left: 20px; margin-left: 10px }
+.feed { margin-left: auto; font-weight: 600; font-size: 13px }
+#demo { background: #dfe6ea; padding: 2px 9px; border-radius: 4px }
+#live::before { content: ""; display: inline-block; width: 8px; height: 8px; margin: 0 8px 1px 0; border-radius: 50%; background: currentColor }
+#notice:not(:empty) { background: #fff1dc; padding: 9px 14px; border-left: 3px solid; margin-top: 14px }
+.warn,#notice { color: var(--alert) }
+.good { color: var(--accent) }
+main { display: grid; grid-template-columns: minmax(0,1fr) minmax(314px,28%); gap: clamp(24px,3vw,48px) }
+.meta { justify-content: space-between; flex-wrap: wrap; gap: 4px 8px }
+.meta>span,.note,.caption { color: var(--muted); font-size: 12px }
+nav,.sessions>.meta,aside>.meta { min-height: 70px }
+nav a { display: none }
+.controls { margin-left: auto; gap: 6px }
+.controls button { border: 1px solid #cbd6d7; border-radius: 6px; font-size: 13px; padding: 7px 13px }
+#latest:enabled { background: var(--accent); color: white; border-color: var(--accent) }
+#latest:hover:enabled { background: #07554c }
+.sheet { display: grid; grid-template-columns: 46% 54%; border-radius: 14px; overflow: hidden; box-shadow: 0 1px 5px #10223614; background: white }
+.instrument { display: flex; flex-direction: column; background: var(--ink); color: white; padding: 19px }
+.instrument .meta span,.caption,#turn { color: #b3c6d1; font-size: 12px }
+time { font: 13px ui-monospace,monospace }
+.caption { text-align: center }
+.loop { position: relative; width: min(100%,340px); aspect-ratio: 1; display: grid; place-items: center; margin: auto }
+.loop svg { position: absolute; inset: 0; width: 100%; height: 100% }
+.node { position: absolute; width: 23%; background: #233645; font-size: 14px; text-align: center; line-height: 1.45; border-radius: 7px; padding: 6px 0; font-weight: 600 }
+.node small { display: block; font-size: 12px; font-weight: 400; color: #b3c6d1 }
+.node:nth-of-type(1) { top: 3.2% }
+.node:nth-of-type(2) { right: 0 }
+.node:nth-of-type(3) { bottom: 3.2% }
+.node:nth-of-type(4) { left: 0 }
+.node.active { color: #112432; background: #95ecd6 }
+.node.active small { color: inherit }
+.hub { text-align: center; display: grid; max-width: 50%; overflow-wrap: anywhere; gap: 4px; line-height: 1.4; font-size: 13px; color: #99edd6 }
+.hub b { font-size: clamp(18px,1.55vw,23px); color: white }
+.summary { padding: clamp(18px,2.2vw,34px); align-self: center }
+#lineage { margin-top: 10px; font-size: 19px; font-weight: 650; overflow-wrap: anywhere }
+#context { font-size: 13px; min-height: 3.2em }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; color: var(--muted); font-size: 13px }
+.pair b { display: block; font-size: 19px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere }
+.pair b.good { color: var(--accent) }
+.pair b.warn { color: var(--alert) }
+meter { width: 100%; height: 10px; margin: 6px 0; border: 0; background: #e4ebeb; border-radius: 2px }
+meter::-webkit-meter-bar { background: #e4ebeb; border: 0; border-radius: 2px; height: 6px }
+meter::-webkit-meter-optimum-value { background: #168679 }
+meter::-moz-meter-bar { background: #168679 }
+hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0 }
+#branches,#events { overflow: auto; background: white; border: 1px solid var(--line); border-radius: 10px }
+#branches { max-height: 330px }
+#branches p { padding: 12px 16px }
+.branch,.event { display: grid; text-align: left; width: 100%; align-items: center; padding: 12px 16px; font-size: 13px; gap: 4px 12px; overflow-wrap: anywhere }
+.branch { grid-template-columns: 1.15fr 1.35fr 1fr 1.25fr }
+.branch+.branch,.event+.event { border-top: 1px solid #e4e9e9 }
+.branch[aria-current],.event[aria-current] { background: var(--tint); box-shadow: inset 3px 0 var(--accent) }
+aside { position: sticky; top: 0; align-self: start }
+#events { max-height: calc(100dvh - 216px); min-height: 146px; overscroll-behavior: contain }
+#notice:not(:empty)+main #events { max-height: calc(100dvh - 272px) }
+#events:empty::after { content: "記録はまだありません"; display: block; padding: 24px; color: var(--muted); text-align: center }
+.event { grid-template-columns: 1fr auto; gap: 2px 8px; padding: 10px 15px }
+.event b { font-size: 14px }
+.event time { color: var(--muted); text-align: right; font-size: 12px }
+.event span:last-child { text-align: right }
+@media(max-width:1120px) {
+  main { grid-template-columns: 1fr; gap: 0 }
+  nav a { display: inline; font-size: 12px }
+  aside { position: static }
+  #events,#notice:not(:empty)+main #events { max-height: 65dvh }
+}
+@media(max-width:720px) {
+  body { padding: 0 12px 20px }
+  header { padding: 14px 0; gap: 6px; flex-wrap: wrap }
+  header strong { font-size: 20px }
+  header svg { width: 24px }
+  h1,h2 { font-size: 14px }
+  h1 { margin-left: 4px; padding-left: 10px }
+  .feed { font-size: 12px; gap: 6px }
+  nav,.sessions>.meta,aside>.meta { min-height: 58px }
+  nav { gap: 6px; flex-wrap: wrap; padding: 8px 0 }
+  .controls { gap: 4px }
+  .controls button { padding: 8px }
+  .sheet { grid-template-columns: 1fr }
+  .instrument { padding: 14px }
+  .loop { max-width: 292px }
+  .node { font-size: 13px }
+  #context { min-height: 0; margin-bottom: 14px }
+  .branch { grid-template-columns: 1fr 1fr }
+}
+</style>
+</head>
+<body>
+<header>
+  <svg aria-hidden="true" width="30" height="30" viewBox="0 0 32 32" fill="none" stroke-width="5">
+    <circle cx="16" cy="16" r="13" stroke="#152737" stroke-dasharray="17 3.42"/>
+    <path d="M16 3A13 13 0 0 1 29 16" stroke="#107969"/>
+    <circle cx="16" cy="16" r="3.5" fill="#107969"/>
+  </svg>
+  <strong>soryu</strong>
+  <h1>OODA 実行モニター</h1>
+  <div class="feed"><span id="demo" hidden>模擬推論</span><span id="live" role="status">接続中</span></div>
+</header>
+<noscript>記録の表示には JavaScript が必要です。</noscript>
+<div id="notice" role="status"></div>
+<main>
+  <div>
+    <nav aria-label="記録の選択">
+      <h2 id="focus">最新の記録</h2>
+      <a href="#log">履歴へ ↓</a>
+      <div class="controls">
+        <button id="replay" disabled>再生</button>
+        <button id="prev" disabled>← 前へ</button>
+        <button id="next" disabled>次へ →</button>
+        <button id="latest" disabled>最新へ</button>
+      </div>
+    </nav>
+    <section class="sheet" aria-label="選択中の記録">
+      <div class="instrument">
+        <div class="meta"><span id="request">受信待ち</span><time id="clock"></time></div>
+        <div class="loop">
+          <svg viewBox="0 0 300 300" fill="none" aria-hidden="true">
+            <circle cx="150" cy="150" r="135" stroke="#526576" stroke-width="7" stroke-dasharray="1 8.425"/>
+            <circle cx="150" cy="150" r="87" stroke="#425564" stroke-dasharray="2 4"/>
+            <g id="arc" stroke="#7a92a0" stroke-width="1.5">
+              <path d="M192 44 A114 114 0 0 1 256 108 m-9 -5 l9 6 l2 -11"/>
+            </g>
+            <use href="#arc" transform="rotate(90 150 150)"/>
+            <use href="#arc" transform="rotate(180 150 150)"/>
+            <use href="#arc" transform="rotate(270 150 150)"/>
+          </svg>
+          <div class="hub"><span id="phase">OODA</span><b id="action">待機中</b><span id="turn"></span></div>
+        </div>
+        <div class="caption" id="scope">各工程の記録数</div>
+      </div>
+      <div class="summary">
+        <div class="meta"><h2>コンテキスト</h2><span id="version"></span></div>
+        <div id="lineage">記録を待っています</div>
+        <p id="context"></p>
+        <div class="pair">
+          <div>メッセージ<b id="messages">―</b><meter id="messagesBar" aria-label="共通のメッセージ" hidden></meter></div>
+          <div>VCM セグメント<b id="segments">―</b><meter id="segmentsBar" aria-label="共通のセグメント" hidden></meter></div>
+        </div>
+        <div class="meta note"><span>共通と確認できた数 / 全体</span><span id="tokens"></span></div>
+        <hr>
+        <div class="pair">
+          <div>検証の根拠<b id="evidence">―</b></div>
+          <div>最終結果<b id="result">―</b></div>
+        </div>
+        <p class="note" id="checks"></p>
+        <div class="note">検証の根拠は実行時の判定です。回答の正しさは独立採点で確認します。</div>
+      </div>
+    </section>
+    <section class="sessions" aria-labelledby="sessionsTitle">
+      <div class="meta"><h2 id="sessionsTitle">セッション別の最新記録</h2><span id="which"></span></div>
+      <div id="branches"><p class="note">セッションが始まると、分岐元と共有状態を表示します。</p></div>
+    </section>
+  </div>
+  <aside id="log" aria-label="記録の履歴">
+    <div class="meta"><h2>実行履歴</h2><span id="count">0 件</span></div>
+    <div id="events" tabindex="0" aria-label="記録を選ぶと、その時点を表示します"></div>
+    <p class="note">記録を選ぶと、その時点を表示します。受信は続きます。</p>
+  </aside>
+</main>
+<script>
+'use strict';
+
+const roles = {main:'本体', primary:'主候補', branch:'別候補', review:'独立検査', plan:'別案の計画', worker:'子タスク', arena:'アリーナ'};
+const loop = {observe:'観察', orient:'状況判断', decide:'意思決定', act:'行動'};
+const phases = {...loop, context:'文脈', result:'結果'};
+const actions = {
+  start:'開始', resume:'再開', fork:'分岐', isolate:'分離', prepare:'準備', infer:'推論',
+  tools:'ツール操作', answer:'回答', recheck:'再確認', yield:'探索へ', verify:'検証',
+  commit:'ターン確定', publish:'採用', hold:'保留', finish:'終了'
+};
+const contexts = {
+  initial:['初期状態','最初の入力です。'],
+  resumed:['再開','保存済みの文脈を引き継ぎました。'],
+  shared:['共有','参照元の文脈を引き継ぎました。'],
+  rebuilt:['再構築','履歴を組み直しました。'],
+  isolated:['意図的に分離','独立性を保つため、公開情報だけを使います。'],
+  mismatch:['不一致','参照元と文脈が一致しません。'],
+  unknown:['不明','共有状態を確認できません。']
+};
+const results = {complete:'完了', partial:'一部完了', blocked:'続行不可', error:'エラー'};
+const numbers = ['elapsed_ms','turn','version','messages','segments','checks','pending',
+                 'shared_messages','shared_segments','tokens'];
+const enums = {role:roles,phase:phases,action:actions,context:contexts};
+const uint = n => Number.isSafeInteger(n) && n >= 0;
+const positive = n => uint(n) && n > 0;
+const member = (map, value) => typeof value === 'string' && Object.hasOwn(map, value);
+
+function valid(e) {
+  return e?.type === 'ooda' && Object.keys(e).length === 20 &&
+    positive(e.seq) && positive(e.session) && (e.parent === null || positive(e.parent)) &&
+    numbers.every(key => uint(e[key])) && typeof e.verified === 'boolean' &&
+    Object.entries(enums).every(([key, map]) => member(map, e[key])) &&
+    (e.status === null || member(results, e.status));
+}
+
+const $ = id => document.getElementById(id);
+function element(tag, text, className = '') {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = className;
+  return el;
+}
+const nodes = {};
+for (const [key,label] of Object.entries(loop)) {
+  const node = element('div', label, 'node');
+  node.append(element('small', '―'));
+  document.querySelector('.hub').before(node);
+  nodes[key] = node;
+}
+
+const events = [];
+let cursor = 0, request = 0, dropped = 0, rejected = 0, invalid = 0, expired = 0;
+let pinned = null, done = false;
+let gaps = 0, mismatches = 0, replayTimer = null;
+
+const seconds = e => (e.elapsed_ms / 1000).toFixed(3) + ' 秒';
+const session = e => 'S' + e.session + ' ' + roles[e.role];
+const result = e => e?.phase === 'result' && e.action === 'finish' && results[e.status];
+const tone = e => e.context === 'mismatch' ? 'warn' : '';
+function transfer(e) {
+  if (!e.parent) return e.action === 'resume' ? '再開' : '―';
+  if (e.action === 'publish' || e.action === 'finish' && e.role === 'main') return '採用 S' + e.parent + ' → S' + e.session;
+  if (e.context === 'isolated') return '親 S' + e.parent + ' ┊ S' + e.session;
+  return '親 S' + e.parent + ' → S' + e.session;
+}
+
+function showStep(e, previous) {
+  $('request').textContent = '依頼 ' + e.request + '　#' + e.seq;
+  $('clock').textContent = seconds(e);
+  $('phase').textContent = phases[e.phase];
+  $('action').textContent = actions[e.action];
+  $('turn').textContent = 'ターン ' + e.turn;
+  const aggregate = e.role === 'main';
+  const scope = aggregate ? previous : previous.filter(row => row.session === e.session);
+  const turns = new Map();
+  const ordered = Object.keys(loop);
+  for (const row of scope) {
+    const key = row.session + '/' + row.turn;
+    const next = turns.get(key) || 0;
+    if (row.phase === ordered[next] && (row.phase !== 'act' || row.action === 'commit')) turns.set(key,next+1);
+  }
+  const completed = [...turns.values()].filter(n => n === ordered.length).length;
+  $('scope').textContent = (aggregate ? '依頼全体' : session(e)) + '　4工程を確認 ' + completed + ' 周（表示範囲）';
+  for (const [key,node] of Object.entries(nodes)) {
+    node.classList.toggle('active', e.phase === key);
+    const distinct = new Set(scope.filter(row => row.phase === key).map(row => row.session + '/' + row.turn));
+    node.lastChild.textContent = distinct.size + '回';
+  }
+
+  $('version').textContent = '版 ' + e.version;
+  $('lineage').textContent = e.parent ? transfer(e) + '　' + roles[e.role] : session(e);
+  const [label,detail] = contexts[e.context];
+  const reference = e.action === 'infer' && e.context === 'shared' ? '前回の推論入力か分岐元と先頭から照合しました。' :
+    e.context === 'isolated' && e.role === 'plan' ? '公開情報と失敗の要約を使って別案を計画します。' : detail;
+  $('context').textContent = label + '　' + reference;
+  $('context').className = tone(e);
+  for (const key of ['messages','segments']) {
+    const common = e['shared_' + key], total = e[key];
+    $(key).textContent = common + ' / ' + total;
+    const bar = $(key + 'Bar');
+    bar.hidden = !total || common > total;
+    bar.max = total || 1;
+    bar.value = common;
+  }
+  $('tokens').textContent = '入力 ' + (e.tokens ? e.tokens.toLocaleString('ja-JP') + ' トークン' : '未計測');
+  $('evidence').textContent = e.verified ? 'あり' : 'なし';
+  $('evidence').className = e.verified ? 'good' : '';
+  $('checks').textContent = '検査 ' + e.checks + ' 項目（成否を問わず）・未受領のツール結果 ' + e.pending + ' 件';
+}
+
+function showSessions(e, rows) {
+  $('which').textContent = '依頼 ' + e.request;
+  const sessions = new Map();
+  for (const row of rows) {
+    const branch = sessions.get(row.session) || {};
+    if (!branch.origin || ['fork','isolate','publish','resume'].includes(row.action)) branch.origin = row;
+    branch.last = row;
+    sessions.set(row.session, branch);
+  }
+  const buttons = [];
+  for (const {origin,last} of sessions.values()) {
+    const button = element('button', '', 'branch');
+    if (last.session === e.session) button.setAttribute('aria-current','true');
+    button.append(element('b',session(last)), element('span',transfer(origin)),
+      element('span',origin.context === 'isolated' && last.context !== 'mismatch' ?
+        (last.role === 'plan' ? '公開情報と失敗の要約' : '公開情報のみ') : contexts[last.context][0],tone(last)),
+      element('span','#' + last.seq + '　' + (result(last) || actions[last.action])));
+    button.onclick = () => select(last);
+    buttons.push(button);
+  }
+  const list = $('branches');
+  const focus = Array.prototype.indexOf.call(list.children,document.activeElement);
+  list.replaceChildren(...buttons);
+  buttons[focus]?.focus({preventScroll:true});
+}
+
+function eventButton(e) {
+  const button = element('button', '', 'event');
+  const step = phases[e.phase] + '　' + actions[e.action];
+  const state = result(e) || contexts[e.context][0];
+  button.append(element('span','依頼 ' + e.request + '　#' + e.seq + '　' + session(e),'note'),
+    element('time',seconds(e)), element('b',step), element('span',state,tone(e)));
+  button.onclick = () => select(e);
+  return button;
+}
+
+function announce(id, text) {
+  if ($(id).textContent !== text) $(id).textContent = text;
+}
+
+function showWarnings() {
+  const warnings = [];
+  if (mismatches) warnings.push('コンテキストの不一致を ' + mismatches + ' 件検出しました。');
+  if (gaps) warnings.push('記録の連番に ' + gaps + ' か所の欠落があります。');
+  if (rejected + invalid) warnings.push('形式が異なる記録を ' + (rejected + invalid) + ' 件除外しました。');
+  if (dropped) warnings.push('取得できなかった記録が ' + dropped + ' 件あります。');
+  if (pinned && !events.includes(pinned)) warnings.push('選択した記録は履歴の保持範囲外です。');
+  if (done && !result(events.at(-1))) warnings.push('最終結果を受け取らずに入力が終了しました。');
+  announce('notice', warnings.join('　'));
+}
+
+function render(reveal) {
+  showWarnings();
+  const e = pinned || events.at(-1);
+  if (!e) {
+    if (done) {
+      $('request').textContent = '受信終了';
+      $('action').textContent = '記録なし';
+      $('lineage').textContent = '記録がありません';
+      $('branches').replaceChildren(element('p','セッションの記録がありません。','note'));
+    }
+    return;
+  }
+  const index = events.indexOf(e);
+  $('replay').disabled = events.length < 2;
+  const rows = events.filter(row => row.request === e.request);
+  if (!pinned || reveal) showStep(e, rows.filter(row => row.seq <= e.seq));
+  $('result').textContent = result(e) || (done && e === events.at(-1) ? '記録なし' : '未確定');
+  $('result').className = result(e) ? (e.status === 'complete' ? 'good' : 'warn') : '';
+  if (rows.length) showSessions(e, rows);
+  else $('branches').replaceChildren(element('p','この依頼の履歴は保持範囲外です。','note'));
+
+  $('focus').textContent = pinned ? '履歴を表示中' : '最新の記録';
+  $('prev').disabled = index <= 0;
+  $('next').disabled = index < 0 || index === events.length - 1;
+  $('latest').textContent = pinned && index >= 0 && index < events.length - 1 ?
+    '最新へ +' + (events.length - index - 1) : '最新へ';
+  $('latest').disabled = !pinned && atBottom();
+  const log = $('events');
+  log.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  const current = log.children[index];
+  if (!current) return;
+  current.setAttribute('aria-current','step');
+  if (reveal) {
+    const delta = current.getBoundingClientRect().top - log.getBoundingClientRect().top;
+    if (delta < 0 || delta + current.offsetHeight > log.clientHeight) {
+      log.scrollTop += delta - (log.clientHeight - current.offsetHeight) / 2;
+    }
+  }
+}
+
+function stopReplay() {
+  clearInterval(replayTimer);
+  replayTimer = null;
+  $('replay').textContent = '再生';
+}
+function select(e) {
+  stopReplay();
+  pinned = e;
+  render(true);
+  if (matchMedia('(max-width:1120px)').matches && !document.activeElement.closest('nav')) {
+    document.querySelector('nav').scrollIntoView();
+    if (pinned) $('latest').focus({preventScroll:true});
+  }
+}
+function atBottom() {
+  const log = $('events');
+  return log.scrollHeight - log.scrollTop - log.clientHeight < 4;
+}
+$('events').onscroll = () => { $('latest').disabled = !pinned && atBottom(); };
+$('prev').onclick = () => select(events[events.indexOf(pinned || events.at(-1)) - 1]);
+$('next').onclick = () => select(events[events.indexOf(pinned) + 1]);
+$('latest').onclick = () => select(null);
+$('replay').onclick = () => {
+  if (replayTimer !== null) return stopReplay();
+  if (!pinned || !events.includes(pinned) || pinned === events.at(-1)) pinned = events[0];
+  $('replay').textContent = '一時停止';
+  render(true);
+  replayTimer = setInterval(() => {
+    const i = events.indexOf(pinned);
+    if (i < 0 || !events[i+1]) return stopReplay();
+    pinned = events[i+1];
+    render(true);
+    if (pinned === events.at(-1)) stopReplay();
+  }, 450);
+};
+
+function receive(batch) {
+  const log = $('events');
+  const following = !pinned && atBottom();
+  const buttons = document.createDocumentFragment();
+  for (const row of batch.events) {
+    if (!valid(row)) {
+      invalid++;
+      continue;
+    }
+    if (!request || row.seq === 1) request++;
+    if (row.seq !== 1 && row.seq !== (events.at(-1)?.seq || 0)+1) gaps++;
+    if (row.context === 'mismatch') mismatches++;
+    const e = {...row,request};
+    events.push(e);
+    buttons.append(eventButton(e));
+  }
+  cursor = batch.cursor;
+  dropped += batch.dropped;
+  rejected = batch.rejected;
+  done = batch.done;
+  $('demo').hidden = !batch.demo;
+  const last = events.at(-1);
+  announce('live', done ? '受信終了' : last ? '受信中　S' + last.session + '・' + phases[last.phase] : '受信待ち');
+  $('live').className = done ? '' : 'good';
+  if (buttons.childElementCount || done) {
+    log.append(buttons);
+    while (events.length > 1024) {
+      events.shift();
+      log.firstChild.remove();
+      expired++;
+    }
+    $('count').textContent = (expired ? '直近 ' : '') + events.length + ' 件';
+    render(false);
+    if (following) log.scrollTop = log.scrollHeight;
+  } else showWarnings();
+}
+
+async function poll() {
+  try {
+    const response = await fetch('/api/trace?after=' + cursor, {
+      cache:'no-store', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(5000)
+    });
+    if (!response.ok) throw Error();
+    const batch = await response.json();
+    if (!uint(batch.cursor) || !uint(batch.rejected) || !uint(batch.dropped) ||
+        !Array.isArray(batch.events) || batch.events.length > 1024 ||
+        batch.cursor !== cursor + batch.dropped + batch.events.length ||
+        typeof batch.done !== 'boolean' || typeof batch.demo !== 'boolean') throw Error();
+    receive(batch);
+    if (!done) setTimeout(poll, 250);
+  } catch {
+    $('live').className = 'warn';
+    announce('live','受信できません。再接続中');
+    setTimeout(poll, 1500);
+  }
+}
+poll();
+</script>
+</body>
+</html>

@@ -11,6 +11,29 @@ pub(super) fn call(action: &str) -> (&'static str, Value) {
     };
     let cmd = match action {
         "module" => return ("read", json!({"path":"orders.py"})),
+        "isolated_assert" => {
+            r#"python3 -IB -c 'import sys; sys.path.insert(0, "."); from orders import count; assert count([]) == 0'"#
+        }
+        "optimized_assert" => {
+            r#"python3 -IBO -c 'import sys; sys.path.insert(0, "."); from orders import count; assert count([]) == 1'"#
+        }
+        "experiment" => {
+            return (
+                "bash",
+                json!({
+                    "command":"printf 'trial' > experiment.txt && test -s experiment.txt",
+                    "probe":true,"verify":true
+                }),
+            );
+        }
+        "forbidden_experiment" => {
+            return (
+                "bash",
+                json!({
+                    "command":"printf 'once' >> receipts","probe":true,"one_shot":true
+                }),
+            );
+        }
         "just_suite" => "python3 -m unittest test_orders",
         "mixed_failure" => "python3 -m unittest test_orders && grep -Fx Missing import-spec.md",
         "after_test" => {
@@ -254,6 +277,7 @@ async fn a_fix_must_preserve_previously_passing_behavior() -> Result<()> {
         .as_str()
         .unwrap();
     assert!(pending.contains("test_retry"), "{pending}");
+    assert!(!pending.contains("test_distinct"), "{pending}");
     Ok(())
 }
 
@@ -519,6 +543,100 @@ async fn changing_the_physical_owner_of_observations_does_not_change_inference_i
         inputs.push(serde_json::to_vec(&*agent.backend.sent.lock().unwrap())?);
     }
     assert_eq!(inputs[0], inputs[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_probe_does_not_verify_the_original_or_dispatch_a_one_shot() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let worker = workspace(root.path())?;
+    let (agent, _, history) = setup(&["case:experiment case:forbidden_experiment", "done"]);
+    let mut ended = Vec::new();
+    let outcome = agent
+        .run(
+            &Session::new(history, state.path())?,
+            &worker,
+            None,
+            &CancellationToken::new(),
+            &mut |e| {
+                if e.kind == "tool_end" {
+                    ended.push(e.data);
+                }
+            },
+        )
+        .await?;
+    assert_eq!(outcome.status, Status::Partial);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["effect"], "ephemeral_probe");
+    assert_eq!(ended[0]["verified"], false);
+    assert_eq!(ended[0]["code"], 0);
+    assert!(!root.path().join("experiment.txt").exists());
+    assert!(!root.path().join("receipts").exists());
+    let sent = agent.backend.sent.lock().unwrap();
+    assert!(
+        sent[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["function"]["name"] == "bash"
+                && d["function"]["parameters"]["properties"]["probe"]["type"] == "boolean")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn isolated_python_must_execute_the_actual_assertion() -> Result<()> {
+    let verified = run(&["case:isolated_assert", "done"]).await?;
+    assert_eq!(verified.checks, [(0, true)]);
+    assert_eq!(verified.status, Status::Complete);
+    let skipped = run(&["case:optimized_assert", "done"]).await?;
+    assert_eq!(skipped.checks, [(0, false)]);
+    assert_eq!(skipped.status, Status::Partial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn solver_can_act_on_incomplete_verification_before_answering() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["write", "case:display", "verify", "done"]);
+    let outcome = agent
+        .run_episode(
+            &Session::new(history, state.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+            Some((Episode::default(), |_| async { Ok(()) })),
+        )
+        .await?;
+    let sent = agent.backend.sent.lock().unwrap();
+    let last = sent[2]["messages"].as_array().unwrap().last().unwrap();
+    assert!(last["content"].as_str().unwrap().contains("assertion"));
+    assert_eq!(outcome.status, Status::Complete);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_probe_is_not_forwarded_to_an_executor_without_isolation() -> Result<()> {
+    let state = tempfile::tempdir()?;
+    let (agent, tools, history) = setup(&["case:experiment", "done"]);
+    let outcome = agent
+        .run(
+            &Session::new(history, state.path())?,
+            &tools,
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await?;
+    assert_eq!(outcome.status, Status::Partial);
+    assert!(tools.calls.lock().unwrap().is_empty());
+    assert!(
+        agent.backend.sent.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("Isolated execution unavailable")
+    );
     Ok(())
 }
 

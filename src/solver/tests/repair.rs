@@ -138,8 +138,10 @@ async fn missing_submission_import_does_not_disable_later_candidates() -> Result
     let cancel = CancellationToken::new();
     let mut search = Search {
         solver: &solver,
+        budget: solver.config.limits(None),
         workspace: &workspace,
         v0: &snapshot,
+        input: &super::super::BlindInput::capture(&snapshot, None, &workspace, &base).await?,
         base: &base,
         cancel: &cancel,
         turn: &mut turn,
@@ -153,7 +155,7 @@ async fn missing_submission_import_does_not_disable_later_candidates() -> Result
         let mut suite: FalsifierSuite =
             serde_json::from_value(json!({"checks":[check("expected=sum([3,3])",observation)]}))?;
         suite.checks[0].deterministic = deterministic;
-        suite.validate(&snapshot)?;
+        suite.validate(&snapshot.history)?;
         suite.controls(&workspace, &base).await?;
         let outcome = Outcome {
             stop_reason: "fixture",
@@ -184,47 +186,59 @@ async fn missing_submission_import_does_not_disable_later_candidates() -> Result
 }
 
 #[tokio::test]
-async fn promote_only_a_valid_replacement_for_a_probe() -> Result<()> {
-    let mut initial: Value = serde_json::from_str(&suite("distinguish"))?;
-    initial["checks"][0]["tier"] = json!("GeneralizationProbe");
-    for (command, success) in [("distinguish", true), ("timeout", false)] {
-        let patch =
-            json!({"checks":[{"id":"distinguish","tier":"HardInvariant","command":command}]});
-        let root = tempfile::tempdir()?;
-        let session = Session::new(
-            History::new(SessionId("probe".into()), "salt".into(), vec![]),
-            root.path(),
-        )?;
-        let steps = VecDeque::from([
+async fn a_generated_path_is_not_a_required_artifact() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("auxiliary".into()), "scope".into(), vec![]),
+        root.path(),
+    )?;
+    let mut candidate: Value = serde_json::from_str(&suite("distinguish"))?;
+    candidate["checks"][0]["artifact"] = json!("receipt.csv");
+    candidate["checks"][0]["tier"] = json!("GeneralizationProbe");
+    let agent = Agent::new(Script(
+        Mutex::new(VecDeque::from([
             "submit primary".into(),
             "primary".into(),
-            initial.to_string(),
-            patch.to_string(),
-        ]);
-        let agent = Agent::new(Script(Mutex::new(steps), Mutex::default()));
-        let mut events = vec![];
-        let outcome = SearchOrchestrator::new(&agent)
-            .solve(
-                &session,
-                &Workspace::default(),
-                Some("produce answer".into()),
-                &CancellationToken::new(),
-                &mut |event| events.push(event.data),
+            candidate.to_string(),
+        ])),
+        Mutex::default(),
+    ));
+    let mut solver = SearchOrchestrator::new(&agent);
+    solver.config.max_branches = 1;
+    let mut events = Vec::new();
+    let outcome = solver
+        .solve(
+            &session,
+            &Workspace::default(),
+            Some("produce answer".into()),
+            &CancellationToken::new(),
+            &mut |e| events.push(e.data),
+        )
+        .await?;
+    assert!(!outcome.text.contains("receipt.csv"));
+    assert_eq!(events.last().unwrap()["outputs"], json!({}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repair_cannot_promote_a_probe_to_an_authoritative_check() -> Result<()> {
+    let mut initial: Value = serde_json::from_str(&suite("distinguish"))?;
+    initial["checks"][0]["tier"] = json!("GeneralizationProbe");
+    let frozen: super::super::FalsifierSuite = serde_json::from_value(initial.clone())?;
+    assert!(
+        frozen
+            .patched(
+                json!({"checks":[{"id":"distinguish","tier":"HardInvariant","command":"shared"}]})
             )
-            .await?;
-        assert!(agent.backend.0.lock().unwrap().is_empty());
-        assert_eq!(outcome.status == crate::agent::Status::Complete, success);
-        let gates: Vec<_> = events
-            .iter()
-            .filter(|event| event["phase"] == "gate")
-            .collect();
-        let last = &gates.last().unwrap()["verdict"]["checks"][0];
-        assert_eq!(last["inconclusive"], false);
-        assert_eq!(last["tier"] == "HardInvariant", success);
-        if !success {
-            assert_eq!(last, &gates[0]["verdict"]["checks"][0]);
-        }
-    }
+            .is_err()
+    );
+    let (_, events) = solve(1200, vec![initial.to_string()], "primary").await?;
+    assert!(!events.iter().any(|event| event["phase"] == "repair_checks"));
+    let gate = events
+        .iter()
+        .find(|event| event["phase"] == "gate")
+        .unwrap();
+    assert_eq!(gate["verdict"]["checks"][0]["tier"], "GeneralizationProbe");
     Ok(())
 }
 
@@ -250,17 +264,103 @@ async fn invalid_suite_shape_gets_one_blind_retry() -> Result<()> {
             ])),
             Mutex::default(),
         ));
-        let result = SearchOrchestrator::new(&agent)
-            .falsify(
-                &snapshot,
-                &workspace,
-                &base,
-                &CancellationToken::new(),
-                &mut |_| {},
-            )
-            .await;
+        let solver = SearchOrchestrator::new(&agent);
+        let result = super::super::Search {
+            solver: &solver,
+            budget: solver.config.limits(None),
+            workspace: &workspace,
+            v0: &snapshot,
+            input: &super::super::BlindInput::capture(&snapshot, None, &workspace, &base).await?,
+            base: &base,
+            cancel: &CancellationToken::new(),
+            turn: &mut TurnEnvelope::new(
+                snapshot.history.id.clone(),
+                snapshot.history.version,
+                1,
+                "salt".into(),
+            ),
+        }
+        .falsify(&mut |_| {})
+        .await;
         assert_eq!(result.is_ok(), second != "{}");
         assert!(agent.backend.0.lock().unwrap().is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_original_can_supply_the_missing_proof_for_an_unverified_reply() -> Result<()> {
+    use super::super::{BlindInput, Candidate, FalsifierSuite, Status, verify};
+    let root = tempfile::tempdir()?;
+    let workspace = Workspace::default();
+    let base = workspace.checkpoint().await?;
+    let reply = format!("{}ready", crate::agent::UNVERIFIED_PREFIX);
+    let history = History::new(
+        SessionId("draft".into()),
+        "scope".into(),
+        vec![
+            json!({"role":"user","content":"Run test_a.py and test_b.py."}),
+            json!({"role":"assistant","content":reply}),
+        ],
+    );
+    let mut snapshot = Session::new(history, root.path())?.snapshot();
+    snapshot.evidence.require_behavior();
+    let input = BlindInput::capture(&snapshot, None, &workspace, &base).await?;
+    let mut suite: FalsifierSuite = serde_json::from_value(json!({"checks":[
+        {"id":"test_a.py","kind":"existing_test","tier":"HardInvariant","artifact":"answer","command":"given"},
+        {"id":"test_b.py","kind":"existing_test","tier":"HardInvariant","artifact":"answer","command":"interrupted"}
+    ]}))?;
+    for check in &mut suite.checks {
+        check.deterministic = true;
+    }
+    suite.controls(&workspace, &base).await?;
+    *workspace.answer.lock().unwrap() = "primary".into();
+    let outcome = snapshot.outcome(Status::Partial, "unverified", reply);
+    let mut draft = Candidate::new(&workspace, &base, snapshot, outcome, "primary".into()).await?;
+    draft.gate = verify(&workspace, &mut draft, &suite, 1).await?;
+    draft.confirm_originals(&input, &workspace).await?;
+    assert_eq!(
+        *workspace.checks.lock().unwrap(),
+        ["given", "interrupted", "interrupted"]
+    );
+    assert_eq!(draft.adoption_status(true), Status::Complete);
+    assert_eq!(draft.outcome.text, "ready");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_inconclusive_check_runs_again_on_the_same_submission() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = Session::new(
+        History::new(SessionId("retry".into()), "salt".into(), vec![]),
+        root.path(),
+    )?;
+    let workspace = Workspace::default();
+    let checks = ["given", "interrupted"].map(|cmd| json!({
+        "id":cmd, "tier": if cmd == "given" {"GeneralizationProbe"} else {"HardInvariant"}, "kind":"example",
+        "basis":"produce → answer", "artifact":"answer", "command":cmd
+    }));
+    let script = VecDeque::from([
+        "submit primary".into(),
+        "ready".into(),
+        json!({"checks":checks}).to_string(),
+    ]);
+    let agent = Agent::new(Script(Mutex::new(script), Mutex::default()));
+    let mut events = Vec::new();
+    let result = SearchOrchestrator::new(&agent)
+        .solve(
+            &session,
+            &workspace,
+            Some("produce answer\nproduce → answer".into()),
+            &CancellationToken::new(),
+            &mut |e| events.push(e.data),
+        )
+        .await?;
+    assert_eq!(result.status, crate::agent::Status::Complete);
+    assert_eq!(workspace.restores.into_inner().unwrap(), ["primary"]);
+    let calls = workspace.checks.lock().unwrap();
+    assert_eq!(calls.iter().filter(|s| *s == "given").count(), 2);
+    assert_eq!(calls.iter().filter(|s| *s == "interrupted").count(), 3);
+    assert!(!events.iter().any(|e| e["phase"] == "plan"));
     Ok(())
 }

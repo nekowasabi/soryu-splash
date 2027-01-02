@@ -1,6 +1,81 @@
 use super::*;
 
+pub(super) struct Counterexample {
+    pub preview: String,
+    full: Option<Vec<u8>>,
+}
+
+impl Counterexample {
+    pub fn new(mut observation: Value) -> Self {
+        let fields = [
+            "input",
+            "target",
+            "expected",
+            "actual",
+            "unit",
+            "relation",
+            "tolerance",
+        ];
+        let mut truncated = false;
+        let preview = fields
+            .iter()
+            .filter(|key| !observation[**key].is_null())
+            .map(|key| {
+                let value = observation[*key].to_string();
+                truncated |= value.len() > 140;
+                format!("{key}={}", clip(&value, 140))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let full = truncated.then(|| {
+            observation
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| fields.contains(&key.as_str()));
+            observation.to_string().into_bytes()
+        });
+        Self { preview, full }
+    }
+}
+
+pub(super) async fn until(
+    child: &Session,
+    end: Option<Instant>,
+    run: impl Future<Output = Result<EpisodeExit>>,
+) -> Result<EpisodeExit> {
+    if let Some(end) = end {
+        tokio::time::timeout_at(end, run).await.unwrap_or_else(|_| {
+            Ok(child
+                .snapshot()
+                .outcome(Status::Partial, "deadline", "deadline reached")
+                .into())
+        })
+    } else {
+        run.await
+    }
+}
+
 impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Search<'_, '_, B, W> {
+    async fn generate(
+        &self,
+        child: &Session,
+        tools: &mut W,
+        episode: Episode,
+        observer: &mut Observer<'_>,
+    ) -> Result<EpisodeExit> {
+        let end = episode.deadline;
+        tools.set_deadline(end);
+        let run = self.solver.agent.drive(
+            child,
+            tools,
+            None,
+            self.cancel,
+            observer,
+            Some(Run::bounded(episode, &self.budget, Stage::Branch)),
+        );
+        until(child, end, run).await
+    }
+
     pub(super) async fn branch(
         &mut self,
         plan: PlanSpec,
@@ -11,13 +86,14 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
         observer: &mut Observer<'_>,
     ) -> Result<Candidate> {
         let start = parent.map_or(self.base, |c| &c.id);
-        let tools = self.workspace.spawn_isolated(start).await?;
+        let mut tools = self.workspace.spawn_isolated(start).await?;
         let mut attempt = Attempt::start(
             self.solver.attempts.as_ref(),
             parent,
             &plan.family_id,
             &format!("{mode:?}"),
             episode,
+            &self.budget,
         );
         emit(
             self.turn,
@@ -28,18 +104,20 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 "remaining_ms":episode.deadline.map(|t|t.saturating_duration_since(Instant::now()).as_millis()),
                 "score":parent.and_then(|c|c.gate.measured_score())}),
         );
-        let child = fork(
-            if mode == Mode::Continue {
-                &parent.unwrap().snapshot
-            } else {
-                self.v0
-            },
-            None,
+        let seed = if mode == Mode::Continue {
+            &parent.unwrap().snapshot
+        } else {
+            self.v0
+        };
+        let mut child = seed.fork(
+            SessionId(uuid::Uuid::new_v4().to_string()),
+            seed.history.version,
         )?;
+        child.history.require_verification = true;
         let directive = match mode {
             Mode::Continue => "Finish missing deliverables immediately using the work so far.",
             Mode::Deeper => {
-                "Locally repair the current best solution. Preserve working behavior and improve the measured failures."
+                "Inspect the counterexample against the specification before making a local repair. Generated expectations may be wrong. Preserve previously passing requirements and rerun them. Keep the solution if the discrepancy is a checker error."
             }
             Mode::Wider => &plan.directive,
         };
@@ -63,21 +141,37 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
                 json!({"phase":"deeper_summary","candidate_id":attempt.as_ref().map(|a| &a.id),"bytes":summary.len()}),
             );
         }
-        let mut verified = false;
+        if mode == Mode::Deeper
+            && let Some(previous) = parent
+        {
+            for check in &previous.gate.checks {
+                if let Some(full) = check.discrepancy.as_ref().and_then(|e| e.full.as_deref()) {
+                    let (id, _) = child.memory.save(child.history.version, full)?;
+                    prompt.push_str(&format!(
+                        "\nFull comparison for {:?}: mem_read id {}.",
+                        clip(&check.id, 40),
+                        id.0
+                    ));
+                }
+            }
+        }
+        child.history.instruct(&prompt);
+        crate::ooda::event(
+            &child,
+            crate::ooda::Step::Fork(seed, crate::ooda::Role::Branch),
+        );
+        let child = Session::restore(child);
         let result = self
-            .solver
-            .agent
-            .run_episode(
+            .generate(
                 &child,
-                &tools,
-                Some(prompt),
-                self.cancel,
-                &mut track_verification(observer, &mut verified, attempt.as_ref()),
-                Some((episode, |_| async { Ok(()) })),
+                &mut tools,
+                episode,
+                &mut tag_attempt(observer, attempt.as_ref()),
             )
-            .await;
-        let result = Attempt::generated(&mut attempt, &tools, result, self.cancel).await?;
-        let mut candidate = Candidate::capture(
+            .await
+            .map(EpisodeExit::finished);
+        let result = Attempt::generated(&mut attempt, Some(&tools), result, self.cancel).await?;
+        Candidate::capture(
             &tools,
             self.base,
             child.snapshot(),
@@ -85,9 +179,7 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             plan.family_id,
             attempt,
         )
-        .await?;
-        candidate.verified = verified;
-        Ok(candidate)
+        .await
     }
 
     pub(super) async fn retry_once(
@@ -124,6 +216,7 @@ impl<B: InferenceBackend, W: TransactionalWorkspace<Isolated = W> + 'static> Sea
             )
             .await?;
         other.gate = verify(self.workspace, &mut other, suite, config.cpu_parallelism).await?;
+        other.confirm_originals(self.input, self.workspace).await?;
         self.solver.archive("branch", &other, suite, &other.gate);
         self.record(&mut other, observer);
         candidates.push(other);

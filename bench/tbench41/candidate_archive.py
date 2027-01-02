@@ -106,6 +106,7 @@ def public_solver_data(data):
         "elapsed_ms",
         "max_turns",
         "remaining_ms",
+        "remaining_turns",
         "max_tokens",
         "thinking_token_budget",
         "hard_failures",

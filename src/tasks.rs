@@ -83,7 +83,7 @@ impl GatedTools {
         Err(Approval.into())
     }
 
-    async fn record_approval(&self) -> Result<()> {
+    pub(crate) async fn record_approval(&self) -> Result<()> {
         let report = json!({"v":1,"items":[{"kind":"approval","goal":"コマンド実行の承認","next":"承認記録を確認してから同じセッションを再開する","refs":[],"done_when":[]}]});
         let out = self
             .local
@@ -174,6 +174,10 @@ fn child_scope(
     Ok(scope)
 }
 impl ToolExecutor for GatedTools {
+    fn shared_read(&self, name: &str, args: &Value) -> bool {
+        (name != "bash" || self.hook.is_none()) && self.local.shared_read(name, args)
+    }
+
     async fn execute_bash(&self, args: &Value, once: &OneShotLedger) -> Result<Option<ToolOutput>> {
         self.bash(args, Some(once)).await
     }
@@ -201,8 +205,22 @@ impl TransactionalWorkspace for GatedTools {
         self.local.checkpoint().await
     }
 
-    async fn restore(&self, id: &WsCheckpointId) -> Result<()> {
-        self.local.restore(id).await
+    async fn public_checkpoint(
+        &self,
+        base: &WsCheckpointId,
+        paths: &[String],
+    ) -> Result<WsCheckpointId> {
+        self.local.public_checkpoint(base, paths).await
+    }
+
+    async fn commit_cas(&self, base: &WsCheckpointId, winner: &WsCheckpointId) -> Result<()> {
+        self.local.commit_cas(base, winner).await
+    }
+    fn recovery_store(&self) -> Option<&std::path::Path> {
+        self.local.recovery_store()
+    }
+    async fn preserve(&self, base: &WsCheckpointId, winner: &WsCheckpointId) -> Result<String> {
+        self.local.preserve(base, winner).await
     }
 
     async fn spawn_isolated(&self, id: &WsCheckpointId) -> Result<Self> {
@@ -317,6 +335,10 @@ impl Workers {
             let id = Uuid::new_v4().to_string();
             let branch = format!("soryu-{id}");
             let scope = child_scope(&snapshot, SessionId(id), effort, &sampling)?;
+            crate::ooda::event(
+                &scope,
+                crate::ooda::Step::Fork(&snapshot, crate::ooda::Role::Worker),
+            );
             let index = jobs.len() + 1;
             let prompt = format!(
                 "{worker}This is independent worker {index} of {count}. Do the assigned task directly with no further delegation. Use relative paths in your own checkout. For the final check set bash verify=true.\n{prompt}\nFocus: {}.",
@@ -333,7 +355,7 @@ impl Workers {
             let cancel = self.cancel.child_token();
             let tx = self.events.clone();
             let patch = shared.clone();
-            jobs.spawn(async move {
+            jobs.spawn(crate::ooda::inherit(async move {
                 let workspace = local
                     .local
                     .fork_worktree(&branch, patch.as_deref(), &global)
@@ -356,7 +378,7 @@ impl Workers {
                 }
                 .run(&agent, &cancel, tx)
                 .await
-            });
+            }));
         }
         Ok(count)
     }
@@ -389,7 +411,8 @@ impl Workers {
             h.salt.clone(),
         );
         let mut observer = forward(self.events.clone());
-        let (mut body, n) = self
+        let priority = h.priority;
+        let mut input = self
             .agent
             .prepare(
                 &mut snap,
@@ -400,20 +423,20 @@ impl Workers {
                 &mut observer,
             )
             .await?;
-        let h = &mut snap.history;
-        body["max_tokens"] = json!(512);
-        body["thinking_token_budget"] = json!(256);
+        input.body["max_tokens"] = json!(512);
+        input.body["thinking_token_budget"] = json!(256);
         let reply = self
             .agent
             .infer_turn(
                 &self.cancel,
-                h.priority,
+                priority,
                 512,
                 &mut turn,
                 &mut observer,
-                async move { Ok::<_, anyhow::Error>((body, n)) },
+                async move { Ok::<_, anyhow::Error>(input) },
             )
             .await?;
+        let h = &mut snap.history;
         if reply.finish_reason == "stop" {
             // Why: Keep this instruction for preload even if prepare compacts history, then omit it from later rebuilds.
             if let Some(saved) = h.messages.iter_mut().rfind(|m| **m == instruction) {
@@ -422,6 +445,7 @@ impl Workers {
             h.retain_interventions(&turn);
             h.messages.push(reply.message);
             self.parent.commit(&mut snap);
+            crate::ooda::event(&snap, crate::ooda::Step::Commit);
         }
         Ok(())
     }
@@ -442,6 +466,10 @@ impl Workers {
             snapshot.history.effort,
             &sampling,
         )?);
+        crate::ooda::saved(
+            &session,
+            crate::ooda::Step::Fork(&snapshot, crate::ooda::Role::Arena),
+        );
         let source = &self.tools.local;
         let has_git = source.work().join(".git").exists();
         let local = if has_git {
@@ -503,6 +531,7 @@ impl Workers {
         };
         let text = format!("{SKIP}\n作業ディレクトリ {}\n{}", path.display(), answer);
         self.parent.append("assistant", text.clone()).await;
+        crate::ooda::saved(&self.parent, crate::ooda::Step::Commit);
         Ok(Outcome {
             stop_reason: "command",
             session_id: snapshot.history.id,
@@ -562,6 +591,7 @@ impl Workers {
             reply.message["content"].as_str().context("no review")?,
         );
         self.parent.append("assistant", text.clone()).await;
+        crate::ooda::saved(&self.parent, crate::ooda::Step::Commit);
         Ok(Outcome {
             stop_reason: "command",
             session_id: h.id.clone(),

@@ -68,6 +68,13 @@ impl ToolOutput {
 }
 
 pub trait ToolExecutor: Send + Sync {
+    fn shared_read(&self, _name: &str, _args: &Value) -> bool {
+        false
+    }
+
+    fn tool_definitions(&self) -> Vec<Value> {
+        definitions()
+    }
     fn extra_tools(&self) -> Vec<Value> {
         vec![]
     }
@@ -78,6 +85,11 @@ pub trait ToolExecutor: Send + Sync {
         once: &crate::epistemic::OneShotLedger,
     ) -> impl Future<Output = Result<Option<ToolOutput>>> + Send {
         async move {
+            if args["probe"] == true {
+                return Ok(Some(ToolOutput::failure(
+                    "No experiment ran. Isolated execution unavailable.",
+                )));
+            }
             if !once.admit()? {
                 return Ok(None);
             }
@@ -114,8 +126,8 @@ pub fn definitions() -> Vec<Value> {
         ),
         definition(
             "bash",
-            "Run Bash. For an actual check use verify=true (set -eo pipefail). Use one_shot=true for one-time or external effects with a stable operation_id identifying the target action. Never retry them. Timeout in seconds, default 120, maximum 600.",
-            json!({"command":text,"verify":{"type":"boolean"},"one_shot":{"type":"boolean"},"operation_id":{"type":"string","minLength":1,"maxLength":128},"timeout":{"type":"integer","minimum":1,"maximum":600}}),
+            "Run Bash. verify=true checks the current files with set -eo pipefail. probe=true runs a disposable isolated experiment; changes are discarded and do not verify the original. For one-time or external effects use one_shot=true with a stable operation_id. Never retry them. Timeout in seconds, default 120, maximum 600.",
+            json!({"command":text,"verify":{"type":"boolean"},"probe":{"type":"boolean"},"one_shot":{"type":"boolean"},"operation_id":{"type":"string","minLength":1,"maxLength":128},"timeout":{"type":"integer","minimum":1,"maximum":600}}),
             &["command"],
         ),
         definition(

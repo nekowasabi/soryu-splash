@@ -1,10 +1,11 @@
 use crate::{
     action_guard::ActionLoopGuard,
     epistemic::{Decision, EvidenceLedger, Proposal, decide},
+    ooda::{self, Step},
     scheduler::TurnScheduler,
     splash::{InferenceBackend, Observer, emit},
     stream_guard::ToolCall,
-    tools::{self, ToolExecutor},
+    tools::ToolExecutor,
     types::{Effort, HistoryVersion, Priority, Sampling, SessionId, TurnEnvelope},
     vcm::{self, HIGH_WATER, OUTPUT, VcmStore, WINDOW, WorkingMemory},
 };
@@ -21,15 +22,20 @@ use std::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+mod adoption;
+pub(crate) use adoption::PendingCommit;
+mod budget;
+pub(crate) use budget::{Budget, EpisodeExit, MAX_SEARCH_TURNS, Run, Stage};
 mod inspections;
 mod operations;
 use inspections::{REPEAT_INSTRUCTION, compact_repeat};
-use operations::workspace_digest;
+pub(crate) use operations::workspace_digest;
 // Why: Reserve headroom so a summary request can be appended to the counted body without overflowing the window.
 const HANDOFF_HEADROOM: u32 = 4096;
 const THINKING_BUDGET: u32 = 12288;
 const SUMMARY_MAX_TOKENS: u32 = 2048;
 const SUMMARY_THINKING_BUDGET: u32 = 1024;
+pub(crate) const UNVERIFIED_PREFIX: &str = "【未検証】";
 // Why: Prompt-heavy turns predict little, so rebuild early before the window fills.
 const PROMPT_RATIO_TOKENS: u32 = 64_000;
 const PROMPT_RATIO_SAMPLES: usize = 8;
@@ -57,12 +63,21 @@ pub struct History {
     pub sampling: Sampling,
     guard: ActionLoopGuard,
     todos: Value,
-    turn: u64,
+    pub(crate) turn: u64,
     // Why: Saved sessions predate this field, so restore them with an empty sample window.
     #[serde(default)]
     recent_timings: Vec<(u64, u64)>,
 }
 impl History {
+    pub(crate) fn user_request(message: &Value) -> Option<&str> {
+        if message["role"] != "user" || message["internal"] == true {
+            return None;
+        }
+        message["original_request"]
+            .as_str()
+            .or_else(|| message["content"].as_str())
+    }
+
     pub fn new(id: SessionId, salt: String, messages: Vec<Value>) -> Self {
         Self {
             id,
@@ -110,7 +125,7 @@ impl History {
             .filter(|s| !s.trim().is_empty())
     }
 
-    pub(crate) fn request(&self, defs: &[Value], penalty: bool) -> Value {
+    pub(crate) fn input_messages(&self) -> Vec<Value> {
         // Why: Many short repeated messages make input counting slow, so aggregate only old identical repeats and keep recent ones intact.
         let mut messages = compact_repeat(&self.messages);
         for m in &mut messages {
@@ -133,10 +148,16 @@ impl History {
                     obj.insert("content".into(), Value::String(numbered));
                 }
                 obj.remove("internal");
+                obj.remove("original_request");
                 obj.remove("tool_notes");
                 obj.remove("handoff_note");
             }
         }
+        messages
+    }
+
+    pub(crate) fn request(&self, defs: &[Value], penalty: bool) -> Value {
+        let messages = self.input_messages();
         let mut body = json!({"model":"glimmer_1_5","messages":messages,"tools":defs,"cache_salt":self.salt,
             "reasoning_effort":self.effort,"priority":self.priority,"max_tokens":OUTPUT,"thinking_token_budget":THINKING_BUDGET,"temperature":0});
         self.sampling.apply(&mut body);
@@ -154,7 +175,7 @@ impl History {
         self.messages
             .push(json!({"role":"user","content":text,"internal":true}))
     }
-    fn append(&mut self, role: &str, text: String) {
+    pub(crate) fn append(&mut self, role: &str, text: String) {
         if role == "user" && self.repeats_inspection(&text) {
             self.instruct(REPEAT_INSTRUCTION);
         }
@@ -269,7 +290,7 @@ impl Snapshot {
             .iter()
             .skip(2)
             .filter(real)
-            .filter_map(|m| m["content"].as_str().map(str::to_owned))
+            .filter_map(|m| History::user_request(m).map(str::to_owned))
             .collect();
         WorkingMemory::rebuild_with_handoff(&mut h.messages, &h.todos, handoff);
         let kept = h.messages.iter().skip(2).filter(real).count();
@@ -304,13 +325,15 @@ impl Snapshot {
     }
 }
 
-type Checkpoint = Box<dyn Fn(&Snapshot) -> Result<()> + Send + Sync>;
+type Checkpoint =
+    Box<dyn Fn(&Snapshot, Option<(PendingCommit, &Snapshot)>) -> Result<()> + Send + Sync>;
 
 pub struct Session {
     serial: Mutex<()>,
     committed: RwLock<Snapshot>,
     next: AtomicU64,
     dirty: AtomicBool,
+    publishing: AtomicBool,
     pub(crate) checkpoint: Option<Checkpoint>,
 }
 impl Session {
@@ -324,11 +347,33 @@ impl Session {
             next: AtomicU64::new(snapshot.history.turn),
             committed: RwLock::new(snapshot),
             dirty: AtomicBool::new(false),
+            publishing: AtomicBool::new(false),
             checkpoint: None,
         }
     }
     pub(crate) fn next_turn(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    pub(crate) fn try_idle(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self
+            .serial
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("parent is busy"))?;
+        ensure!(
+            !self.publishing.load(Ordering::Acquire),
+            "previous publication needs recovery"
+        );
+        Ok(guard)
+    }
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.publishing.load(Ordering::Acquire) && self.serial.try_lock().is_ok()
+    }
+    pub(crate) fn search_base(&self) -> Option<HistoryVersion> {
+        let parent = self.committed.read().unwrap();
+        parent
+            .evidence
+            .allows_search()
+            .then_some(parent.history.version)
     }
     pub fn snapshot(&self) -> Snapshot {
         self.committed.read().unwrap().clone()
@@ -348,16 +393,38 @@ impl Session {
     pub(crate) async fn append(&self, role: &str, content: String) {
         let _lock = self.serial.lock().await;
         let mut s = self.snapshot();
-        s.history.append(role, content);
+        if role == "user" {
+            s.history.instruct(&content);
+        } else {
+            s.history.append(role, content);
+        }
         self.commit(&mut s);
     }
-    pub(crate) async fn submit(&self, raw: &str, expanded: String) {
+    pub(crate) async fn submit(
+        &self,
+        raw: &str,
+        expanded: String,
+        expected: Option<HistoryVersion>,
+    ) -> Result<()> {
         let _lock = self.serial.lock().await;
+        ensure!(
+            !self.publishing.load(Ordering::Acquire),
+            "previous publication needs recovery"
+        );
         let mut s = self.snapshot();
+        ensure!(
+            expected.is_none_or(|v| v == s.history.version),
+            "stale history version"
+        );
         s.evidence
             .begin(HistoryVersion(s.history.version.0 + 1), raw);
+        let original = (expanded != raw).then(|| Value::from(raw));
         s.history.append("user", expanded);
+        if let Some(original) = original {
+            s.history.messages.last_mut().unwrap()["original_request"] = original;
+        }
         self.commit(&mut s);
+        Ok(())
     }
     pub(crate) fn commit(&self, s: &mut Snapshot) {
         s.history.turn = self.next.load(Ordering::Relaxed);
@@ -366,7 +433,7 @@ impl Session {
         self.dirty.store(true, Ordering::Relaxed);
     }
     pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
+        self.dirty.load(Ordering::Relaxed) || self.publishing.load(Ordering::Acquire)
     }
     pub(crate) fn mark_saved(&self) {
         self.dirty.store(false, Ordering::Relaxed);
@@ -432,6 +499,7 @@ impl Default for Episode {
 fn may_mutate(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "write" | "edit" => true,
+        "bash" if call.arguments["probe"] == true => false,
         "bash" => !crate::commands::read_only_inspection(
             call.arguments["command"]
                 .as_str()
@@ -447,6 +515,22 @@ pub struct Agent<B> {
     pub scheduler: Arc<TurnScheduler>,
     pub max_turns: usize,
     pub deadline: Option<tokio::time::Instant>,
+}
+
+pub(crate) struct Prepared<'a> {
+    pub body: Value,
+    tokens: u32,
+    context: Option<(&'a Snapshot, bool)>,
+}
+
+impl From<(Value, u32)> for Prepared<'_> {
+    fn from((body, tokens): (Value, u32)) -> Self {
+        Self {
+            body,
+            tokens,
+            context: None,
+        }
+    }
 }
 impl<B: InferenceBackend> Agent<B> {
     pub fn new(backend: B) -> Self {
@@ -532,15 +616,15 @@ impl<B: InferenceBackend> Agent<B> {
         }
     }
 
-    pub(crate) async fn prepare(
+    pub(crate) async fn prepare<'s>(
         &self,
-        s: &mut Snapshot,
+        s: &'s mut Snapshot,
         defs: &[Value],
         progress: &Progress,
         cancel: &CancellationToken,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
-    ) -> Result<(Value, u32)> {
+    ) -> Result<Prepared<'s>> {
         let request = |h: &History| {
             let mut body = h.request(defs, progress.penalty);
             body["max_tokens"] = json!(progress.episode.max_tokens);
@@ -561,25 +645,18 @@ impl<B: InferenceBackend> Agent<B> {
         };
         if let Some(reason) = reason {
             if h.messages.len() > 2 {
-                let (handoff, usage, timings, handoff_reason, error) = if !progress
-                    .public_observations
-                    && u64::from(tokens) + u64::from(HANDOFF_HEADROOM) <= u64::from(WINDOW)
-                {
-                    self.try_handoff(h, &body, tokens, cancel, turn).await?
-                } else {
-                    (
-                        None,
-                        Value::Null,
-                        Value::Null,
-                        if progress.public_observations {
-                            "public observations"
-                        } else {
-                            "window"
-                        }
-                        .to_owned(),
-                        Value::Null,
-                    )
-                };
+                let (handoff, usage, timings, handoff_reason, error) =
+                    if u64::from(tokens) + u64::from(HANDOFF_HEADROOM) <= u64::from(WINDOW) {
+                        self.try_handoff(h, &body, tokens, cancel, turn).await?
+                    } else {
+                        (
+                            None,
+                            Value::Null,
+                            Value::Null,
+                            "window".to_owned(),
+                            Value::Null,
+                        )
+                    };
                 s.rebuild(handoff.as_deref());
                 emit(
                     turn,
@@ -595,10 +672,7 @@ impl<B: InferenceBackend> Agent<B> {
                 let removed = h
                     .messages
                     .drain(2..h.messages.len() - 2)
-                    .filter_map(|m| {
-                        (m["role"] == "user" && m["internal"] != true)
-                            .then(|| m["content"].as_str().unwrap_or_default().to_owned())
-                    })
+                    .filter_map(|m| History::user_request(&m).map(str::to_owned))
                     .collect::<Vec<_>>();
                 s.evidence.earlier.extend(removed.iter().cloned());
                 if let Some(summary) = h.messages.iter_mut().find(|m| m["tool_notes"].is_array()) {
@@ -617,29 +691,42 @@ impl<B: InferenceBackend> Agent<B> {
             tokens <= available,
             "prompt plus reserved output exceeds window"
         );
-        Ok((body, tokens))
+        let rebuilt = reason.is_some()
+            || body["messages"]
+                .as_array()
+                .is_some_and(|m| m.len() != s.history.messages.len());
+        Ok(Prepared {
+            body,
+            tokens,
+            context: Some((s, rebuilt)),
+        })
     }
 
-    pub(crate) async fn infer_turn(
+    pub(crate) async fn infer_turn<'s, P: Into<Prepared<'s>>>(
         &self,
         cancel: &CancellationToken,
         priority: Priority,
         output: u32,
         turn: &mut TurnEnvelope,
         observer: &mut Observer<'_>,
-        prepare: impl std::future::Future<Output = Result<(Value, u32)>>,
+        prepare: impl std::future::Future<Output = Result<P>>,
     ) -> Result<crate::stream_guard::Reply> {
         let pending = async move {
-            let (body, tokens) = prepare.await?;
-            let lane = self.scheduler.admit(priority, tokens, output).await?;
-            Ok::<_, anyhow::Error>((body, lane))
+            let input = prepare.await?.into();
+            let lane = self.scheduler.admit(priority, input.tokens, output).await?;
+            Ok::<_, anyhow::Error>((input, lane))
         };
-        let (body, _lane) = tokio::select! {
+        let (prepared, _lane) = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("cancelled"),
             result = pending => result?,
         };
-        self.backend.infer(body, turn, cancel, observer).await
+        if let Some((s, rebuilt)) = prepared.context {
+            ooda::event(s, Step::Infer(&prepared.body, prepared.tokens, rebuilt));
+        }
+        self.backend
+            .infer(prepared.body, turn, cancel, observer)
+            .await
     }
 
     pub async fn run<E: ToolExecutor>(
@@ -676,18 +763,50 @@ impl<B: InferenceBackend> Agent<B> {
         F: FnOnce(Snapshot) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
-        let uniform = search.is_some();
-        let (episode, mut anchor) = match search {
-            Some((episode, hook)) => (episode, Some(hook)),
-            None => (
-                Episode {
-                    max_turns: self.max_turns,
-                    deadline: self.deadline,
-                    ..Episode::default()
-                },
-                None,
-            ),
-        };
+        let run = search.map(|(episode, hook)| Run {
+            episode,
+            anchor: Some(move |s: &Snapshot| hook(s.clone())),
+            limit: None,
+        });
+        Ok(self
+            .drive(session, tools, prompt, cancel, observer, run)
+            .await?
+            .finished())
+    }
+
+    pub(crate) async fn drive<E, F, Fut>(
+        &self,
+        session: &Session,
+        tools: &E,
+        prompt: Option<String>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+        search: Option<Run<'_, F>>,
+    ) -> Result<EpisodeExit>
+    where
+        E: ToolExecutor,
+        F: FnOnce(&Snapshot) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        let isolated = search.is_some();
+        let uniform = isolated
+            && !matches!(
+                search.as_ref().and_then(|run| run.limit),
+                Some((_, Stage::Automatic | Stage::Confirm))
+            );
+        let Run {
+            episode,
+            mut anchor,
+            limit,
+        } = search.unwrap_or_else(|| Run {
+            episode: Episode {
+                max_turns: self.max_turns,
+                deadline: self.deadline,
+                ..Episode::default()
+            },
+            anchor: None,
+            limit: None,
+        });
         ensure!(
             (1..=vcm::MAX_OUTPUT).contains(&episode.max_tokens)
                 && episode.thinking_token_budget <= episode.max_tokens,
@@ -722,31 +841,90 @@ impl<B: InferenceBackend> Agent<B> {
         if let Some(roles) = episode.shared_roles {
             s.history.set_roles(roles);
         }
-        let mut defs = tools::definitions();
-        defs.extend(vcm::definitions());
-        if !uniform {
+        let confirming = matches!(limit, Some((_, Stage::Confirm)));
+        let mut defs = tools.tool_definitions();
+        if confirming {
+            defs.retain(|tool| tool["function"]["name"] == "bash" && !s.evidence.verified());
+        } else {
+            defs.extend(vcm::definitions());
+        }
+        if !isolated {
             defs.extend(tools.extra_tools());
         }
         let mut progress = Progress {
             episode,
             search: uniform,
+            isolated,
             ..Default::default()
         };
         let mut turns = 0;
         loop {
-            if turns >= episode.max_turns {
-                return Ok(s.outcome(Status::Partial, "turn_limit", "turn limit reached"));
-            }
+            ensure!(!cancel.is_cancelled(), "cancelled");
+            let mut checking_draft = None;
+            let deadline = if let Some((budget, stage)) = limit {
+                if stage.primary() && turns < episode.max_turns {
+                    match decide(
+                        &s.evidence,
+                        Proposal::Next {
+                            can_branch: budget.can_branch(tokio::time::Instant::now()),
+                            can_recheck: progress.unverified == 0 && turns + 1 < episode.max_turns,
+                        },
+                    ) {
+                        Decision::CheckDraft(reason) => {
+                            ooda::event(&s, Step::Recheck);
+                            checking_draft = Some(reason);
+                            progress.unverified += 1;
+                            s.history.instruct(&format!(
+                                "Verify only the missing conditions on the saved work using bash verify=true. Do not edit files or repeat successful checks or one-shot actions. Use a standalone test or a top-level assertion.\n{}",
+                                s.evidence.remaining_checks()
+                            ));
+                        }
+                        Decision::YieldSearch(reason) => {
+                            ooda::event(&s, Step::Yield);
+                            return Ok(EpisodeExit::YieldSearch {
+                                base: s.history.version,
+                                reason,
+                            });
+                        }
+                        Decision::Finish(status) => {
+                            return Ok(s
+                                .outcome(
+                                    status,
+                                    "verification_only",
+                                    "探索を終了し、最終検証に移ります。",
+                                )
+                                .into());
+                        }
+                        Decision::Continue => {}
+                        _ => unreachable!(),
+                    }
+                }
+                match budget.next(stage, &episode, turns, &s.evidence.progress) {
+                    Ok(deadline) => deadline,
+                    Err(reason) => return Ok(s.outcome(Status::Partial, reason, reason).into()),
+                }
+            } else {
+                if turns >= episode.max_turns {
+                    return Ok(s
+                        .outcome(Status::Partial, "turn_limit", "turn limit reached")
+                        .into());
+                }
+                episode.deadline
+            };
             turns += 1;
+            s.evidence.progress.turn();
+            s.history.turn = session.next_turn();
+            ooda::event(&s, Step::Observe);
             let h = &mut s.history;
-            h.turn = session.next_turn();
             let mut turn = TurnEnvelope::new(h.id.clone(), h.version, h.turn, h.salt.clone());
-            if let Some(deadline) = episode.deadline {
+            if let Some(deadline) = deadline {
                 let seconds = deadline
                     .saturating_duration_since(tokio::time::Instant::now())
                     .as_secs();
                 if seconds == 0 {
-                    return Ok(s.outcome(Status::Partial, "deadline", "deadline reached"));
+                    return Ok(s
+                        .outcome(Status::Partial, "deadline", "deadline reached")
+                        .into());
                 }
                 let stage = if seconds <= 180 {
                     2
@@ -765,10 +943,12 @@ impl<B: InferenceBackend> Agent<B> {
                             json!({"phase":"time_warning","episode_turn":turns,"seconds_left":seconds}),
                         );
                     }
-                    h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
+                    if episode.final_instruction.is_none() {
+                        h.instruct(&format!("Only {seconds} seconds remain. Preserve a working submission and verify it now. Avoid broad exploration or long runs."));
+                    }
                 }
             }
-            let remaining = episode.max_turns - turns + 1;
+            let remaining = episode.max_turns.saturating_sub(turns - 1);
             if uniform
                 && episode.final_instruction.is_none()
                 && (remaining == episode.max_turns / 2 || remaining == 4)
@@ -787,21 +967,34 @@ impl<B: InferenceBackend> Agent<B> {
             if let Some(instruction) = final_instruction {
                 h.instruct(instruction);
             }
-            progress.public_observations = episode.shared_roles.is_some() && anchor.is_some();
-            let prepared = self
-                .prepare(&mut s, &defs, &progress, cancel, &mut turn, observer)
-                .await?;
-            let h = &mut s.history;
-            let reply = self
-                .infer_turn(
+            let infer = async {
+                let priority = s.history.priority;
+                let prepared = self
+                    .prepare(&mut s, &defs, &progress, cancel, &mut turn, observer)
+                    .await?;
+                self.infer_turn(
                     cancel,
-                    h.priority,
+                    priority,
                     episode.max_tokens,
                     &mut turn,
                     observer,
                     async move { Ok::<_, anyhow::Error>(prepared) },
                 )
-                .await;
+                .await
+            };
+            let reply = if let Some(end) = deadline {
+                match tokio::time::timeout_at(end, infer).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Ok(s
+                            .outcome(Status::Partial, "deadline", "deadline reached")
+                            .into());
+                    }
+                }
+            } else {
+                infer.await
+            };
+            let h = &mut s.history;
             let reply = match reply {
                 Err(e)
                     if e.is::<crate::splash::RepeatedGeneration>()
@@ -811,6 +1004,7 @@ impl<B: InferenceBackend> Agent<B> {
                     progress.rebuilt = true;
                     progress.penalty = true;
                     s.rebuild(None);
+                    ooda::event(&s, Step::Rebuild);
                     s.history.instruct("Do not reproduce long sequences. Inspect the workspace and use a program to derive the answer. No interrupted tool call was executed.");
                     emit(
                         &mut turn,
@@ -823,6 +1017,27 @@ impl<B: InferenceBackend> Agent<B> {
                 }
                 r => r?,
             };
+            if let Some(reason) = checking_draft
+                && !s.evidence.checks_current_draft(&reply.calls)
+            {
+                ooda::event(&s, Step::Yield);
+                return Ok(EpisodeExit::YieldSearch {
+                    base: s.history.version,
+                    reason,
+                });
+            }
+            if confirming
+                && !reply.calls.is_empty()
+                && !s.evidence.checks_current_draft(&reply.calls)
+            {
+                return Ok(s
+                    .outcome(
+                        Status::Partial,
+                        "verification_only",
+                        "検証以外の操作は実行しません。",
+                    )
+                    .into());
+            }
             // Why: Only the main inference counts toward the early trigger; summary inferences are handled inside prepare.
             h.record_timings(&reply.timings);
             h.retain_interventions(&turn);
@@ -833,11 +1048,6 @@ impl<B: InferenceBackend> Agent<B> {
                 } else {
                     let error = reply.message["content"].as_str().unwrap_or("bad call");
                     emit(&mut turn, observer, "tool_rejected", json!({"error":error}));
-                    let error = if progress.public_observations {
-                        "invalid tool call"
-                    } else {
-                        error
-                    };
                     h.instruct(&format!("No tool was executed: {error}. Check the schema and retry only with valid arguments. For edit use path and an array edits of oldText, newText pairs."));
                 }
                 progress.penalty = true;
@@ -855,16 +1065,20 @@ impl<B: InferenceBackend> Agent<B> {
                 progress.penalty = true;
                 session.commit(&mut s);
                 if progress.cuts >= 2 {
-                    return Ok(s.outcome(Status::Partial, "output_limit", "output limit reached"));
+                    return Ok(s
+                        .outcome(Status::Partial, "output_limit", "output limit reached")
+                        .into());
                 }
                 continue;
             }
             if final_instruction.is_some() && !reply.calls.is_empty() {
-                return Ok(s.outcome(
-                    Status::Partial,
-                    "answer_only_tool_call",
-                    "tool call on answer-only turn",
-                ));
+                return Ok(s
+                    .outcome(
+                        Status::Partial,
+                        "answer_only_tool_call",
+                        "tool call on answer-only turn",
+                    )
+                    .into());
             }
             let mut message = reply.message;
             if h.reasoning == ReasoningPolicy::Lean {
@@ -875,26 +1089,27 @@ impl<B: InferenceBackend> Agent<B> {
             }
             // Why: Capture before the entire assistant message so mixed batches cannot leak a proposed edit or dangling tool calls.
             if anchor.is_some()
-                && reply.calls.iter().any(may_mutate)
+                && reply.calls.iter().any(|call| {
+                    if matches!(limit, Some((_, Stage::Automatic))) {
+                        !matches!(call.name.as_str(), "mem_read" | "mem_grep")
+                            && !tools.shared_read(&call.name, &call.arguments)
+                    } else {
+                        may_mutate(call)
+                    }
+                })
                 && let Some(capture) = anchor.take()
             {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => bail!("cancelled"),
-                    result = capture(s.clone()) => result?,
+                    result = capture(&s) => result?,
+                }
+                if matches!(limit, Some((_, Stage::Automatic))) {
+                    ooda::event(&s, Step::Isolate);
                 }
             }
             let h = &mut s.history;
-            progress.public_observations &= anchor.is_some();
-            let mut calls = reply.calls;
-            if progress.public_observations && !calls.is_empty() {
-                // Why: Commit the same public prefix the primary will actually use next. Never share model-authored ids, arguments, plans or reasoning.
-                let observations: Vec<_> = calls.iter_mut().enumerate().map(|(index,call)| {
-                    call.id=format!("observation-{}-{index}", h.turn);
-                    json!({"id":call.id, "type":"function", "function":{"name":call.name,"arguments":"{}"}})
-                }).collect();
-                message = json!({"role":"assistant","content":"","tool_calls":observations});
-            }
+            let calls = reply.calls;
             if calls.is_empty() {
                 h.messages.push(message);
                 if s.evidence.verified() {
@@ -912,21 +1127,20 @@ impl<B: InferenceBackend> Agent<B> {
                     },
                 );
                 if matches!(decision, Decision::Reobserve) {
+                    ooda::event(&s, Step::Recheck);
                     progress.unverified += 1;
-                    if progress.public_observations {
-                        h.messages.pop();
-                    }
-                    h.instruct(&format!(
+                    s.history.instruct(&format!(
                         "{}\nBefore finishing, respect all user constraints. Never repeat a one-shot command. \
                          If the user forbids additional tools, commands, or verification, call no additional tools and return the final answer immediately from the results already observed, even if unverified, preserving the specified format. \
-                         Otherwise, use bash with verify=true for an independent check. To report an observed result, \
+                         Otherwise, use bash with verify=true only for unresolved conditions. Keep passing checks and rerun stale or failed checks on the current version. To report an observed result, \
                          corroborate the recorded exit status by inspecting the script, logs or artifacts without rerunning it. \
                          For changes, test actual behavior and edge cases against the requirements and fix failures. \
                          Unrelated search is not verification. A printed claim or a build alone is insufficient. The previous answer was not delivered to the user. \
                          After verification, give a self-contained answer including all requested details and failures.",
-                        s.evidence.summary(),
+                        s.evidence.remaining_checks(),
                     ));
                     session.commit(&mut s);
+                    ooda::event(&s, Step::Commit);
                     continue;
                 }
                 let Decision::Finish(status) = decision else {
@@ -934,26 +1148,30 @@ impl<B: InferenceBackend> Agent<B> {
                 };
                 let unverified = status == Status::Partial;
                 let text = {
-                    let last = h.messages.last_mut().context("empty final reply")?;
+                    let last = s.history.messages.last_mut().context("empty final reply")?;
                     let text = last["content"]
                         .as_str()
                         .context("empty final reply")?
                         .to_owned();
                     ensure!(!text.trim().is_empty(), "empty final reply");
                     if unverified {
-                        let prefixed = format!("【未検証】{text}");
+                        let prefixed = format!("{UNVERIFIED_PREFIX}{text}");
                         last["content"] = json!(prefixed);
                         prefixed
                     } else {
                         text
                     }
                 };
+                ooda::event(&s, if unverified { Step::Hold } else { Step::Answer });
                 session.commit(&mut s);
-                return Ok(s.outcome(
-                    status,
-                    if unverified { "unverified" } else { "answer" },
-                    text,
-                ));
+                ooda::event(&s, Step::Commit);
+                return Ok(s
+                    .outcome(
+                        status,
+                        if unverified { "unverified" } else { "answer" },
+                        text,
+                    )
+                    .into());
             }
             let checkpoint = session
                 .checkpoint
@@ -961,7 +1179,7 @@ impl<B: InferenceBackend> Agent<B> {
                 .filter(|_| calls.iter().any(may_mutate));
             s.evidence.watch(&turn, &calls)?;
             if let Some(save) = checkpoint {
-                save(&s)?;
+                save(&s, None)?;
             }
             s.history.messages.push(message);
             let mut error = None;
@@ -1003,11 +1221,12 @@ impl<B: InferenceBackend> Agent<B> {
                 s.history.instruct("Switch strategy. Do not repeat blocked operations. Make progress using a different hypothesis, change, or test.");
             }
             session.commit(&mut s);
+            ooda::event(&s, Step::Commit);
             if let Some(save) = checkpoint {
-                save(&s)?;
+                save(&s, None)?;
             }
             if let Some(reason) = progress.blocked {
-                return Ok(s.outcome(Status::Blocked, "blocked", reason));
+                return Ok(s.outcome(Status::Blocked, "blocked", reason).into());
             }
             if let Some(e) = error {
                 return Err(e);
@@ -1019,8 +1238,8 @@ impl<B: InferenceBackend> Agent<B> {
 #[derive(Default)]
 pub(crate) struct Progress {
     episode: Episode,
-    public_observations: bool,
     search: bool,
+    isolated: bool,
     blocked: Option<String>,
     penalty: bool,
     cuts: u32,

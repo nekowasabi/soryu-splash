@@ -35,11 +35,12 @@ async fn replay() -> Result<()> {
     );
     history.set_roles(ROLES);
     let snapshot = Session::new(history, private.path())?.snapshot();
+    let input = BlindInput::capture(&snapshot, None, &workspace, &base).await?;
     let agent = Agent::new(Splash::new(env::var("SORYU_SPLASH_SOCKET")?));
-    let mut tools = tools::definitions();
+    let mut tools = blind::definitions();
     tools.extend(vcm::definitions());
     // Measure only the initial V0 fork. No solution history is replayed.
-    let mut body = snapshot.history.request(&tools, false);
+    let mut body = input.history.request(&tools, false);
     body["max_tokens"] = json!(32);
     body["thinking_token_budget"] = json!(16);
     let n = agent.backend.count(&body).await?;
@@ -54,22 +55,33 @@ async fn replay() -> Result<()> {
         "expected a cold V0"
     );
     let solver = SearchOrchestrator::new(&agent);
+    let mut turn = TurnEnvelope::new(
+        snapshot.history.id.clone(),
+        snapshot.history.version,
+        1,
+        snapshot.history.salt.clone(),
+    );
+    let cancel = CancellationToken::new();
+    let mut search = Search {
+        solver: &solver,
+        budget: solver.config.limits(None),
+        workspace: &workspace,
+        v0: &snapshot,
+        input: &input,
+        base: &base,
+        cancel: &cancel,
+        turn: &mut turn,
+    };
     let mut usage = vec![];
     let output = env::var("REPLAY_OUTPUT")?;
-    let suite = solver
-        .falsify(
-            &snapshot,
-            &workspace,
-            &base,
-            &CancellationToken::new(),
-            &mut |event| match event.kind {
-                "solver" => usage.push(event.data),
-                "usage" | "tool_end" => usage.push(json!({
-                    "phase":event.kind,"turn":event.turn.turn_id,"data":event.data
-                })),
-                _ => {}
-            },
-        )
+    let suite = search
+        .falsify(&mut |event| match event.kind {
+            "solver" => usage.push(event.data),
+            "usage" | "tool_end" => usage.push(json!({
+                "phase":event.kind,"turn":event.turn.turn_id,"data":event.data
+            })),
+            _ => {}
+        })
         .await;
     let mut suite = match suite {
         Ok(suite) => suite,
@@ -96,21 +108,6 @@ async fn replay() -> Result<()> {
     };
     let mut candidate =
         Candidate::new(&workspace, &base, snapshot.clone(), outcome, "saved".into()).await?;
-    let mut turn = TurnEnvelope::new(
-        snapshot.history.id.clone(),
-        snapshot.history.version,
-        1,
-        snapshot.history.salt.clone(),
-    );
-    let cancel = CancellationToken::new();
-    let mut search = Search {
-        solver: &solver,
-        workspace: &workspace,
-        v0: &snapshot,
-        base: &base,
-        cancel: &cancel,
-        turn: &mut turn,
-    };
     let original = evidence(&suite);
     let repair = search
         .verify_primary(&mut candidate, &mut suite, &mut |event| {

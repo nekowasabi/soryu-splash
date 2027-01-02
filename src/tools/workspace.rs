@@ -29,8 +29,30 @@ pub struct DiffStats {
 
 pub trait TransactionalWorkspace: ToolExecutor + Sized {
     type Isolated: ToolExecutor + Send + Sync + 'static;
+    fn set_deadline(&mut self, _deadline: Option<tokio::time::Instant>) {}
     fn checkpoint(&self) -> impl Future<Output = Result<WsCheckpointId>> + Send;
-    fn restore(&self, id: &WsCheckpointId) -> impl Future<Output = Result<()>> + Send;
+    fn public_checkpoint(
+        &self,
+        _base: &WsCheckpointId,
+        _paths: &[String],
+    ) -> impl Future<Output = Result<WsCheckpointId>> + Send {
+        async { anyhow::bail!("public input isolation unavailable") }
+    }
+    fn commit_cas(
+        &self,
+        base: &WsCheckpointId,
+        winner: &WsCheckpointId,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn recovery_store(&self) -> Option<&std::path::Path> {
+        None
+    }
+    fn preserve(
+        &self,
+        base: &WsCheckpointId,
+        winner: &WsCheckpointId,
+    ) -> impl Future<Output = Result<String>> + Send {
+        self.diff_text(base, winner)
+    }
     fn spawn_isolated(
         &self,
         id: &WsCheckpointId,
@@ -133,8 +155,85 @@ impl PatchStats {
     }
 }
 
-// Why: Both executors run the same transaction in the filesystem that owns the workspace.
-pub(crate) const TRANSACTION: &str = r#"
+// Why: APFS can clone a directory in one call. cp -c visits each file in a Cargo build.
+#[cfg(target_os = "macos")]
+pub(crate) fn try_clone_checkpoint(
+    work: &std::path::Path,
+    store: &std::path::Path,
+    key: &str,
+    dest: Option<&std::path::Path>,
+) -> Result<bool> {
+    use std::{ffi::CString, fs, os::unix::fs::MetadataExt, path::Path};
+
+    fn clone_entry(src: &Path, dst: &Path) -> Result<bool> {
+        const CLONE_NOFOLLOW: u32 = 1;
+        const CLONE_ACL: u32 = 4;
+        const CLONE_NOFOLLOW_ANY: u32 = 8;
+        let flags = CLONE_NOFOLLOW | CLONE_ACL | CLONE_NOFOLLOW_ANY;
+        let src = CString::new(src.as_os_str().as_encoded_bytes())?;
+        let dst = CString::new(dst.as_os_str().as_encoded_bytes())?;
+        Ok(unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), flags) } == 0)
+    }
+
+    if store.starts_with(work) || store.is_symlink() {
+        return Ok(false);
+    }
+    let saved = store.join(key);
+    if let Some(dest) = dest {
+        return Ok(saved.join("ready").is_file()
+            && clone_entry(&saved.join("work"), &dest.canonicalize()?.join("work"))?);
+    }
+    let origin = work.metadata()?;
+    let stage = tempfile::tempdir_in(store)?;
+    let output = stage.path().join("work");
+    fs::create_dir(&output)?;
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some(".git" | ".audit" | ".worktree")) {
+            continue;
+        }
+        if !clone_entry(&entry.path(), &output.join(name))? {
+            return Ok(false);
+        }
+    }
+    fs::write(
+        store.join(format!(".origin-{key}")),
+        format!("{}:{}\n", origin.dev(), origin.ino()),
+    )?;
+    fs::write(stage.path().join("ready"), [])?;
+    fs::rename(stage.path(), saved)?;
+    Ok(true)
+}
+
+pub(crate) fn transaction(operation: &str) -> &'static str {
+    if !matches!(operation, "commit" | "recover") {
+        return TRANSACTION;
+    }
+    concat!(
+        r#"
+set -eo pipefail
+[[ "$PWD" != / && "$store" != "$PWD"/* && -d "$store" && ! -L "$store" ]]
+publish() {
+    python3 -I -B - "$store/$key" "$store/$other" "$results" "$@" <<'SORYU_COMMIT'
+"#,
+        include_str!("commit.py"),
+        r#"
+SORYU_COMMIT
+}
+if [[ "$operation" == recover ]]; then
+    publish recover
+elif ! publish; then
+    journal="$store/.cas-$key-$other"
+    [[ -f "$journal/scratch" || -f "$journal/committed" ]] || exit 1
+    publish recover
+fi
+"#
+    )
+}
+
+// Why: Harbor and the local fallback must copy files on the filesystem that owns the workspace.
+const TRANSACTION: &str = r#"
 set -eo pipefail
 shopt -s nullglob dotglob
 export LC_ALL=C
@@ -158,8 +257,39 @@ snapshot() {
 }
 src="$store/$key"
 case "$operation" in
+    public)
+        [[ -f "$store/$other/ready" ]]
+        mkdir -p "$src/work"
+        cd "$store/$other/work"
+        while IFS= read -r path; do
+            [[ -n "$path" && "$path" != /* && "/$path" != */.* ]] || continue
+            parent="$path"
+            while [[ "$parent" == */* ]]; do
+                parent=${parent%/*}
+                [[ ! -L "$parent" ]] || continue 2
+            done
+            [[ -f "$path" && ! -L "$path" ]] || continue
+            mkdir -p "$(dirname "$src/work/$path")"
+            cp -pP "./$path" "$src/work/$path"
+        done <<< "$public_paths"
+        touch "$src/ready"
+        ;;
+    probe)
+        snapshot "$PWD" "$dest/work"
+        if [[ -n "$results" && -d "$results" ]]; then
+            [[ ! -L "$results" ]]
+            snapshot "$results" "$dest/root/results"
+        fi
+        ;;
     checkpoint)
         mkdir "$src"
+        roots=(.)
+        if [[ -n "$results" && -d "$results" ]]; then roots+=("$results"); fi
+        if [[ "$OSTYPE" == darwin* ]]; then
+            stat -f '%d:%i' "${roots[@]}" > "$store/.origin-$key"
+        else
+            stat -c '%d:%i' "${roots[@]}" > "$store/.origin-$key"
+        fi
         snapshot "$PWD" "$src/work"
         if [[ -n "$results" && -d "$results" ]]; then
             [[ ! -L "$results" ]]
@@ -174,49 +304,16 @@ case "$operation" in
             "${copy[@]}" "$src/results" "$dest/root/results"
         fi
         ;;
-    restore)
-        [[ -f "$src/ready" && -d "$src/work" ]]
-        stage=$(mktemp -d "$store/stage.XXXXXXXX")
-        "${copy[@]}" "$src/work" "$stage/work"
-        roots=("$PWD")
-        names=(work)
-        if [[ -n "$results" && ( -d "$src/results" || -d "$results" ) ]]; then
-            [[ ! -L "$results" ]]
-            if [[ -d "$src/results" ]]; then
-                "${copy[@]}" "$src/results" "$stage/results"
-            else
-                mkdir "$stage/results"
-            fi
-            mkdir -p "$results"
-            roots+=("$results")
-            names+=(results)
+    preserve)
+        [[ -f "$src/ready" && -f "$store/$other/ready" ]]
+        if [[ -n "$dest" ]]; then
+            "${copy[@]}" "$src" "$dest/base"
+            "${copy[@]}" "$store/$other" "$dest/winner"
+            printf '%s' "$dest"
+        else
+            tar -C "$store" -cf "$store/blocked.tar" "$key" "$other"
+            printf '%s' "$store/blocked.tar"
         fi
-        mkdir "$stage/old"
-        old=()
-        new=()
-        rollback() {
-            trap - EXIT
-            for ((j=${#new[@]}-1; j>=0; j--)); do mv "${new[j]}" "$stage/new$j"; done
-            for ((j=${#old[@]}-1; j>=0; j--)); do mv "$stage/old/$j" "${old[j]}"; done
-        }
-        trap rollback EXIT
-        for i in "${!roots[@]}"; do
-            root=${roots[i]}
-            entries "$root"
-            for path in "${files[@]}"; do
-                mv "$path" "$stage/old/${#old[@]}"
-                old+=("$path")
-            done
-            for path in "$stage/${names[i]}"/*; do
-                mv "$path" "$root/"
-                new+=("$root/${path##*/}")
-            done
-        done
-        if [[ -n "$results" && ! -d "$src/results" && -d "$results" ]]; then
-            rmdir "$results"
-        fi
-        trap - EXIT
-        rm -rf "$stage"
         ;;
     diff|stats)
         cd "$store"

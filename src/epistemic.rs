@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod once;
+mod progress;
 pub use once::OneShotLedger;
+pub(crate) use progress::{ProgressMark, StallReason};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Finding {
@@ -28,6 +30,8 @@ struct Condition {
     segment: SegmentId,
     strength: CheckStrength,
     finding: Finding,
+    #[serde(default)]
+    confirmed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +72,8 @@ pub struct EvidenceLedger {
     checks: BTreeMap<String, Condition>,
     pending: Vec<Pending>,
     task_failed: bool,
+    #[serde(default)]
+    pub(crate) progress: ProgressMark,
     pub(crate) files: BTreeMap<String, String>,
     pub(crate) indexed: bool,
     pub(crate) earlier: Vec<String>,
@@ -82,12 +88,33 @@ pub(crate) enum EffectClass {
     ExternalOrOneShot,
 }
 
+enum Verification {
+    Verified,
+    Missing,
+    Refuted,
+}
+
 pub(crate) enum Proposal<'a> {
     Tool(&'a ToolCall),
-    Answer { required: bool, retries: u32 },
+    Next {
+        can_branch: bool,
+        can_recheck: bool,
+    },
+    Answer {
+        required: bool,
+        retries: u32,
+    },
+    Adopt {
+        required: bool,
+        status: Status,
+        independent: bool,
+    },
 }
 
 pub(crate) enum Decision {
+    Continue,
+    CheckDraft(StallReason),
+    YieldSearch(StallReason),
     Execute(EffectClass),
     Refuse(&'static str),
     Reobserve,
@@ -95,7 +122,35 @@ pub(crate) enum Decision {
 }
 
 pub(crate) fn decide(ledger: &EvidenceLedger, proposal: Proposal<'_>) -> Decision {
+    let satisfied = |required: bool| {
+        ledger.pending.is_empty()
+            && !ledger.task_failed
+            && ((!required && ledger.need == Need::None) || ledger.verified())
+    };
     match proposal {
+        Proposal::Next {
+            can_branch,
+            can_recheck,
+        } => {
+            if ledger.allows_search()
+                && let Some(reason) = ledger.progress.stall()
+            {
+                match ledger.verification() {
+                    Verification::Verified => Decision::Continue,
+                    _ if !can_branch => Decision::Finish(Status::Partial),
+                    Verification::Missing
+                        if can_recheck
+                            && ledger.need != Need::None
+                            && (ledger.indexed || !ledger.checks.is_empty()) =>
+                    {
+                        Decision::CheckDraft(reason)
+                    }
+                    _ => Decision::YieldSearch(reason),
+                }
+            } else {
+                Decision::Continue
+            }
+        }
         Proposal::Tool(call) => {
             let effect = match call.name.as_str() {
                 "task" if call.arguments["wait"] == true => EffectClass::ReadOnly,
@@ -103,7 +158,7 @@ pub(crate) fn decide(ledger: &EvidenceLedger, proposal: Proposal<'_>) -> Decisio
                 "bash" => {
                     if ledger.no_extra_checks
                         && ledger.need != Need::None
-                        && call.arguments["verify"] == true
+                        && (call.arguments["verify"] == true || call.arguments["probe"] == true)
                     {
                         return Decision::Refuse(
                             "No tool ran. The request forbids additional checks. Answer from the observations already available.",
@@ -114,12 +169,20 @@ pub(crate) fn decide(ledger: &EvidenceLedger, proposal: Proposal<'_>) -> Decisio
                         .unwrap_or_default()
                         .trim();
                     let inspection = read_only_inspection(command);
+                    let probe = call.arguments["probe"] == true;
                     if ledger.one_shot && !inspection
                         || call.arguments["one_shot"] == true
                         || call.arguments["operation_id"].is_string()
                         || crate::commands::git_commit(command)
                     {
+                        if probe {
+                            return Decision::Refuse(
+                                "No operation ran. A one-shot action cannot be an experiment.",
+                            );
+                        }
                         EffectClass::ExternalOrOneShot
+                    } else if probe {
+                        EffectClass::EphemeralProbe
                     } else if inspection {
                         EffectClass::ReadOnly
                     } else {
@@ -130,11 +193,19 @@ pub(crate) fn decide(ledger: &EvidenceLedger, proposal: Proposal<'_>) -> Decisio
             };
             Decision::Execute(effect)
         }
+        Proposal::Adopt {
+            required,
+            status,
+            independent,
+        } => {
+            if status == Status::Complete && (!independent || !satisfied(required)) {
+                Decision::Finish(Status::Partial)
+            } else {
+                Decision::Finish(status)
+            }
+        }
         Proposal::Answer { required, retries } => {
-            if ledger.pending.is_empty()
-                && !ledger.task_failed
-                && ((!required && ledger.need == Need::None) || ledger.verified())
-            {
+            if satisfied(required) {
                 Decision::Finish(Status::Complete)
             } else if retries < 2 && !ledger.no_extra_checks {
                 Decision::Reobserve
@@ -146,6 +217,10 @@ pub(crate) fn decide(ledger: &EvidenceLedger, proposal: Proposal<'_>) -> Decisio
 }
 
 impl EvidenceLedger {
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.checks.len(), self.pending.len())
+    }
+
     pub(crate) fn new(lineage: SessionId) -> Self {
         Self {
             lineage,
@@ -157,14 +232,25 @@ impl EvidenceLedger {
             checks: BTreeMap::new(),
             pending: Vec::new(),
             task_failed: false,
+            progress: ProgressMark::default(),
             files: BTreeMap::new(),
             indexed: false,
             earlier: Vec::new(),
         }
     }
 
+    pub(crate) fn allows_search(&self) -> bool {
+        !self.one_shot && !self.no_extra_checks && self.pending.is_empty()
+    }
+
     pub(crate) fn independent(&self) -> Self {
-        Self::new(self.lineage.clone())
+        Self {
+            request: self.request,
+            one_shot: self.one_shot,
+            no_extra_checks: self.no_extra_checks,
+            earlier: self.earlier.clone(),
+            ..Self::new(self.lineage.clone())
+        }
     }
 
     pub(crate) fn watch(&mut self, turn: &TurnEnvelope, calls: &[ToolCall]) -> Result<()> {
@@ -234,6 +320,7 @@ impl EvidenceLedger {
 
     pub(crate) fn begin(&mut self, version: HistoryVersion, request: &str) {
         self.request = version;
+        self.progress = ProgressMark::default();
         let lower = request.to_ascii_lowercase();
         self.no_extra_checks = [
             "追加検証禁止",
@@ -290,17 +377,33 @@ impl EvidenceLedger {
     }
 
     pub(crate) fn verified(&self) -> bool {
-        if self.task_failed || self.tree.is_none() {
-            return false;
+        matches!(self.verification(), Verification::Verified)
+    }
+
+    pub(crate) fn require_behavior(&mut self) {
+        self.need = Need::Behavior;
+    }
+
+    pub(crate) fn can_confirm(&self) -> bool {
+        self.allows_search() && !matches!(self.verification(), Verification::Refuted)
+    }
+
+    fn verification(&self) -> Verification {
+        if self.task_failed {
+            return Verification::Refuted;
         }
+        let mut unresolved = false;
         let mut covered = false;
         for check in self.checks.values() {
             if matches!(
                 check.strength,
                 CheckStrength::Behavioral | CheckStrength::Assertion
-            ) && check.finding != Finding::Passed
-            {
-                return false;
+            ) {
+                match check.finding {
+                    Finding::Failed => return Verification::Refuted,
+                    Finding::Inconclusive | Finding::Stale => unresolved = true,
+                    Finding::Passed => {}
+                }
             }
             if check.finding == Finding::Passed {
                 covered |= match self.need {
@@ -313,7 +416,61 @@ impl EvidenceLedger {
                 };
             }
         }
-        covered
+        if covered && !unresolved && self.tree.is_some() {
+            Verification::Verified
+        } else {
+            Verification::Missing
+        }
+    }
+
+    pub(crate) fn checks_current_draft(&self, calls: &[ToolCall]) -> bool {
+        let required = |c: &Condition| {
+            matches!(
+                c.strength,
+                CheckStrength::Assertion | CheckStrength::Behavioral
+            ) && c.finding != Finding::Passed
+        };
+        let specific = self.checks.values().any(required);
+        !calls.is_empty()
+            && calls.iter().all(|call| {
+                if call.name != "bash"
+                    || call.arguments["verify"] != true
+                    || !matches!(
+                        decide(self, Proposal::Tool(call)),
+                        Decision::Execute(EffectClass::ReadOnly | EffectClass::WorkspaceWrite)
+                    )
+                {
+                    return false;
+                }
+                let Some(command) = call.arguments["command"].as_str() else {
+                    return false;
+                };
+                let check = classify_bash(command);
+                matches!(
+                    check.strength,
+                    CheckStrength::Assertion | CheckStrength::Behavioral
+                ) && (self.need != Need::Behavior || check.strength == CheckStrength::Behavioral)
+                    && check.subjects.iter().all(|key| match self.checks.get(key) {
+                        Some(c) => required(c),
+                        None => !specific,
+                    })
+            })
+    }
+
+    pub(crate) fn accept_original_test(&mut self, id: &str, segment: SegmentId, tree: &str) {
+        self.reconcile(tree);
+        self.tree = Some(tree.to_owned());
+        self.checks.insert(
+            format!("existing test: {id}"),
+            Condition {
+                request: self.request,
+                tree: tree.to_owned(),
+                segment,
+                strength: CheckStrength::Behavioral,
+                finding: Finding::Passed,
+                confirmed: true,
+            },
+        );
     }
 
     fn invalidate(&mut self) {
@@ -361,8 +518,11 @@ impl EvidenceLedger {
         let check = classify_bash(command);
         let strength = check.strength;
         let moved = tree.as_deref().is_some_and(|stamp| stamp != before);
-        if output.read_only && matches!(strength, DisplayOnly | Unknown) {
-            return String::new();
+        if matches!(strength, DisplayOnly | Unknown) {
+            self.progress.failed_command(command, output);
+            if output.read_only {
+                return String::new();
+            }
         }
         let inconclusive = inconclusive(output, strength);
         if strength == Behavioral && (output.code != 0 || inconclusive) {
@@ -380,7 +540,10 @@ impl EvidenceLedger {
             if output.code != 0 {
                 self.invalidate();
             }
-            return "Display or unrecognized command. Check an observable result with an assertion or test runner.".into();
+            if self.verified() {
+                return String::new();
+            }
+            return "No assertion or test runner was recognized. Run a separate test with verify=true. For Python use python3 -m unittest or a short python3 -c with top-level assert on actual behavior. Do not combine the check with edits, a pipeline or exit.".into();
         }
         let finding =
             if moved && matches!(strength, Assertion | Behavioral | Syntax) && output.code == 0 {
@@ -392,15 +555,19 @@ impl EvidenceLedger {
             } else {
                 Finding::Failed
             };
+        let passed = finding == Finding::Passed && matches!(strength, Assertion | Behavioral);
+        let mut repaired = false;
         for subject in check.subjects {
+            let previous = self.checks.get(&subject);
+            let gap = previous
+                .is_some_and(|c| matches!(c.finding, Finding::Failed | Finding::Inconclusive));
             if finding == Finding::Inconclusive
-                && self
-                    .checks
-                    .get(&subject)
-                    .is_some_and(|c| matches!(c.finding, Finding::Failed | Finding::Stale))
+                && previous.is_some_and(|c| matches!(c.finding, Finding::Failed | Finding::Stale))
             {
                 continue;
             }
+            let confirmed = previous.is_some_and(|c| c.request == self.request && c.confirmed);
+            repaired |= passed && gap && !confirmed;
             self.checks.insert(
                 subject,
                 Condition {
@@ -409,9 +576,17 @@ impl EvidenceLedger {
                     segment: id,
                     strength,
                     finding,
+                    confirmed: confirmed || passed,
                 },
             );
         }
+        self.progress.observe(
+            command,
+            output,
+            finding,
+            repaired,
+            passed && self.verified(),
+        );
         match finding {
             Finding::Stale => "Workspace changed while checking. Run a non-mutating check against the current files.".into(),
             Finding::Inconclusive => "The check did not establish a result. Inspect the test setup before changing the implementation.".into(),
@@ -429,6 +604,14 @@ impl EvidenceLedger {
     }
 
     pub(crate) fn summary(&self) -> String {
+        self.describe_checks(false)
+    }
+
+    pub(crate) fn remaining_checks(&self) -> String {
+        self.describe_checks(true)
+    }
+
+    fn describe_checks(&self, only_remaining: bool) -> String {
         use std::fmt::Write;
         let mut text = match self.need {
             Need::Behavior => "Test the changed behavior and edge cases. File existence, display and compilation alone do not count.",
@@ -439,6 +622,9 @@ impl EvidenceLedger {
             text.push_str(" A child task failed.");
         }
         for (command, check) in &self.checks {
+            if only_remaining && check.finding == Finding::Passed {
+                continue;
+            }
             let status = match check.finding {
                 Finding::Stale => "recheck after changes",
                 Finding::Passed => "preserve",
@@ -453,7 +639,7 @@ impl EvidenceLedger {
 }
 
 fn inconclusive(output: &ToolOutput, strength: CheckStrength) -> bool {
-    if matches!(output.code, 124 | 126 | 127) {
+    if matches!(output.code, 124 | 126 | 127 | 130 | 137 | 143) {
         return true;
     }
     if strength != CheckStrength::Behavioral {
